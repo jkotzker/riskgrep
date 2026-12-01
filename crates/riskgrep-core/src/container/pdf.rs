@@ -20,15 +20,20 @@
 //! as a page's content.
 //!
 //! Panics in hayro are caught: one while the document is parsed makes it
-//! unreadable, one while a page is drawn leaves that page unread. The deadline
-//! is checked between pages; drawing one page is not interrupted.
+//! unreadable, one while a page is drawn leaves that page unread. Drawing a
+//! page is bounded as it goes: the deadline is checked at every clip pushed
+//! (each form drawn pushes one), every string drawn, and every 256th other
+//! device call; clips nest at most as deep as [`NESTING_MEMORY`] holds the
+//! largest form decoded; and a document whose `Do` operators and annotations,
+//! each of which may decode a form without any device call, would decode more
+//! than [`FORM_WORK_MAX`] of forms is not read.
 
 use super::{ContainerError, Extractor, Flow, Hidden, Region, Walk, RATIO_FLOOR};
 use crate::classify::Source;
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use hayro_interpret::font::{Glyph, GlyphRun};
 use hayro_interpret::hayro_cmap::BfString;
-use hayro_interpret::hayro_syntax::object::Object;
+use hayro_interpret::hayro_syntax::object::{Array, Name, Object};
 use hayro_interpret::hayro_syntax::{Filter, LoadPdfError, Pdf as Document};
 use hayro_interpret::kurbo::{Affine, BezPath, Rect, Shape};
 use hayro_interpret::{
@@ -105,12 +110,34 @@ impl Extractor for Pdf {
         // Every stream once more, as the parsed document holds it: its own
         // filters and data, which a name escape, a repeated key, or a value
         // inside an object stream can hide from the first pass.
-        let largest = match catch_unwind(AssertUnwindSafe(|| check_objects(&doc, &*walk))) {
+        let forms = match catch_unwind(AssertUnwindSafe(|| check_objects(&doc, &*walk))) {
             Ok(r) => r?,
             Err(_) => return Err(ContainerError("pdf structure not readable".into())),
         };
+        let annotations: u64 = doc
+            .pages()
+            .iter()
+            .map(|p| {
+                p.raw()
+                    .get::<Array<'_>>(b"Annots")
+                    .map_or(0, |a| a.iter::<Object<'_>>().count() as u64)
+            })
+            .sum();
+        // A `Do` or an annotation may decode a form with no device call
+        // between, so the deadline cannot stop that work: bound it here.
+        if forms
+            .draws
+            .saturating_add(annotations)
+            .saturating_mul(forms.largest)
+            > FORM_WORK_MAX
+        {
+            return Err(ContainerError(format!(
+                "pdf draws forms past {} MiB of decoding",
+                FORM_WORK_MAX >> 20
+            )));
+        }
         // Each nested form holds its stream decoded while it is drawn.
-        let depth_max = u32::try_from(NESTING_MEMORY / largest.max(1))
+        let depth_max = u32::try_from(NESTING_MEMORY / forms.largest.max(1))
             .unwrap_or(u32::MAX)
             .clamp(4, 64);
         let pages = doc.pages();
@@ -196,6 +223,23 @@ const GUESSES: [&[u8]; 3] = [b"FlateDecode", b"LZWDecode", b"RunLengthDecode"];
 /// they may nest: four of the largest stream at least, 64 at most.
 const NESTING_MEMORY: u64 = 256 << 20;
 
+/// Bytes of forms the `Do` operators and annotations of a document may
+/// decode, counting the largest form for each.
+const FORM_WORK_MAX: u64 = 1 << 30;
+
+/// A `Do` operator.
+static DO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?-u)(?:^|[\x00\t\n\x0c\r ])Do(?:[\x00\t\n\x0c\r /\[<(%]|$)").expect("valid regex")
+});
+
+/// What drawing a document's forms may cost.
+struct Forms {
+    /// The most bytes one form (appearance streams included) decodes to.
+    largest: u64,
+    /// `Do` operators in the content and form streams.
+    draws: u64,
+}
+
 /// Object definitions indexed at most, which bounds the index's memory.
 const OBJECTS_MAX: usize = 200_000;
 
@@ -280,12 +324,15 @@ fn check_streams(data: &[u8], walk: &dyn Walk) -> Result<(), ContainerError> {
     Ok(())
 }
 
-/// Inflate every stream of the parsed document with its own filters and data;
-/// the most bytes one stream inflates to.
-fn check_objects(doc: &Document, walk: &dyn Walk) -> Result<u64, ContainerError> {
+/// Inflate every stream of the parsed document with its own filters and data,
+/// then size its forms and count the `Do` operators that draw them.
+fn check_objects(doc: &Document, walk: &dyn Walk) -> Result<Forms, ContainerError> {
     let ratio = walk.stream_limits().ratio;
     let mut total = 0u64;
-    let mut largest = 0u64;
+    let mut forms = Forms {
+        largest: 0,
+        draws: 0,
+    };
     for object in doc.objects() {
         if walk.expired() {
             return Err(ContainerError("timeout".into()));
@@ -300,13 +347,26 @@ fn check_objects(doc: &Document, walk: &dyn Walk) -> Result<u64, ContainerError>
             .collect();
         let raw = stream.raw_data();
         let n = count(vec![chain], &raw, raw.len(), ratio, walk)?;
-        largest = largest.max(n);
         total = total.saturating_add(n);
         if total > DOCUMENT_MAX {
             return Err(over_document());
         }
+        let dict = stream.dict();
+        let subtype = dict.get::<Name<'_>>(b"Subtype");
+        let form = subtype.as_ref().is_some_and(|t| t.as_ref() == b"Form");
+        if form {
+            forms.largest = forms.largest.max(n);
+        }
+        // Content streams have no type; forms are the other streams drawn.
+        let drawn = form || (subtype.is_none() && !dict.contains_key(b"Type"));
+        if drawn {
+            // Within the limits just checked, so decoding it is bounded.
+            if let Ok(data) = stream.decoded_data() {
+                forms.draws += DO.find_iter(&data).count() as u64;
+            }
+        }
     }
-    Ok(largest)
+    Ok(forms)
 }
 
 fn filter_name(f: Filter) -> &'static [u8] {
@@ -635,33 +695,50 @@ fn looks_like_zlib(b: &[u8]) -> bool {
     b.len() >= 2 && b[0] & 0x0F == 8 && (u16::from(b[0]) << 8 | u16::from(b[1])) % 31 == 0
 }
 
-/// Bytes a failed read may have decoded and dropped.
-const FAILED_SLACK: u64 = 64 << 10;
-
 /// Most bytes deflate can produce from one byte of input.
 const DEFLATE_RATIO: u64 = 1032;
 
+/// Bytes read from a decoder at a time; a read that fails drops at most this.
+const CHUNK: usize = 16 << 10;
+
+/// Read `r` into `out` a chunk at a time, stopping past `cap` bytes.
+fn read_capped(r: &mut impl Read, cap: u64, out: &mut Vec<u8>) -> Option<std::io::Error> {
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => return None,
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                if out.len() as u64 > cap {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Some(e),
+        }
+    }
+}
+
 /// Inflate `input` into `out`, as a zlib stream or else raw deflate. True when
-/// it would produce more than `cap` bytes. A stream that fails before the
-/// first `span` bytes are used is counted at its worst: hayro's decoder can
-/// go on past an error (a stored block's length check), so the bytes left
-/// could still inflate at deflate's largest ratio.
+/// it would produce more than `cap` bytes. hayro's decoder goes on past a
+/// stored block whose length check fails, and flate2 reports that failure in
+/// the same words as any other, so a stream that fails before its first
+/// `span` bytes are used is counted as if the rest inflated at deflate's
+/// largest ratio, plus the chunk the failure dropped.
 fn inflate(input: &[u8], span: usize, cap: u64, out: &mut Vec<u8>) -> bool {
-    let mut z = ZlibDecoder::new(input).take(cap + 1);
-    let mut failed = z.read_to_end(out).is_err();
-    let mut used = z.get_ref().total_in();
+    let mut z = ZlibDecoder::new(input);
+    let mut failed = read_capped(&mut z, cap, out);
+    let mut used = z.total_in();
     if out.is_empty() {
-        let mut d = DeflateDecoder::new(input).take(cap + 1);
-        failed = d.read_to_end(out).is_err();
-        used = d.get_ref().total_in();
+        let mut d = DeflateDecoder::new(input);
+        failed = read_capped(&mut d, cap, out);
+        used = d.total_in();
     }
     // The zlib trailer and slack for a decoder that reads ahead.
     let left = (span as u64).saturating_sub(used).saturating_sub(16);
-    // A read that fails also drops what it had decoded but not returned.
-    let worst = if failed {
-        left.saturating_mul(DEFLATE_RATIO) + FAILED_SLACK
-    } else {
-        0
+    let worst = match failed {
+        None => 0,
+        Some(_) => left.saturating_mul(DEFLATE_RATIO) + CHUNK as u64,
     };
     out.len() as u64 + worst > cap
 }
@@ -842,9 +919,9 @@ struct TextLayer<'w> {
     /// Clips pushed and not popped; each nested form pushes one.
     depth: u32,
     depth_max: u32,
-    /// The last run drawn filled, by its glyph count and first glyph's place,
-    /// so the stroke that follows it in render modes 2 and 6 is not read twice.
-    filled: Option<(usize, [f64; 6])>,
+    /// A hash of the last run drawn filled (each glyph's code and place), so
+    /// the stroke of the same run in render modes 2 and 6 is not read twice.
+    filled: Option<u64>,
     cap: usize,
     run: u32,
     last: Option<Placed>,
@@ -878,11 +955,18 @@ impl<'w> TextLayer<'w> {
         }
     }
 
-    /// Count a device call, and stop drawing once the deadline has passed.
+    /// Stop drawing once the deadline has passed.
+    fn check(&self) {
+        if self.walk.expired() {
+            std::panic::resume_unwind(Box::new(Halt::Deadline));
+        }
+    }
+
+    /// Count a device call, checking the deadline every 256th.
     fn tick(&mut self) {
         self.work = self.work.wrapping_add(1);
-        if self.work.is_multiple_of(256) && self.walk.expired() {
-            std::panic::resume_unwind(Box::new(Halt::Deadline));
+        if self.work.is_multiple_of(256) {
+            self.check();
         }
     }
 
@@ -938,7 +1022,7 @@ impl<'a> Device<'a> for TextLayer<'_> {
         self.tick();
     }
     fn push_clip_path(&mut self, _: &ClipPath) {
-        self.tick();
+        self.check();
         self.depth += 1;
         if self.depth > self.depth_max {
             std::panic::resume_unwind(Box::new(Halt::Depth));
@@ -956,17 +1040,21 @@ impl<'a> Device<'a> for TextLayer<'_> {
     fn pop_transparency_group(&mut self) {}
 
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
-        let place = run
-            .glyphs()
-            .first()
-            .map(|g| (props.transform * g.transform()).as_coeffs());
-        let print = place.map(|p| (run.glyphs().len(), p));
+        self.check();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for g in run.glyphs() {
+            std::hash::Hash::hash(&g.char_code(), &mut h);
+            for c in (props.transform * g.transform()).as_coeffs() {
+                std::hash::Hash::hash(&c.to_bits(), &mut h);
+            }
+        }
+        let print = std::hash::Hasher::finish(&h);
         match mode {
-            DrawMode::Stroke(_) if print.is_some() && print == self.filled => {
+            DrawMode::Stroke(_) if self.filled == Some(print) => {
                 self.filled = None;
                 return;
             }
-            DrawMode::Fill(_) => self.filled = print,
+            DrawMode::Fill(_) => self.filled = Some(print),
             _ => self.filled = None,
         }
         self.run += 1;
@@ -1095,5 +1183,18 @@ mod tests {
         whole[last] ^= 0xFF;
         out.clear();
         assert!(!inflate(&whole, whole.len(), 1 << 20, &mut out));
+    }
+
+    #[test]
+    fn a_flate_stream_with_a_bad_block_type_is_also_counted_at_its_worst() {
+        // flate2 words this failure as it does a stored block's, so it cannot
+        // be told from one that hayro would read past.
+        let mut data = vec![0x78, 0x01, 0x07];
+        data.resize(64 << 10, b'A');
+        let mut out = Vec::new();
+        assert!(inflate(&data, data.len(), 1 << 20, &mut out));
+        let small = [0x78, 0x01, 0x07];
+        out.clear();
+        assert!(!inflate(&small, small.len(), 1 << 20, &mut out));
     }
 }

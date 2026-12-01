@@ -563,3 +563,77 @@ fn colour_spaces_and_functions_that_refer_to_themselves_do_not_crash() {
         assert!(t[0].1.contains("RECURSE"), "{:?}", t[0].1);
     }
 }
+
+/// Runs `f` on its own thread and fails when it takes longer than `limit`.
+fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(limit).expect("did not finish in time")
+}
+
+#[test]
+fn a_form_drawn_many_times_without_device_calls_is_bounded() {
+    // A form with no bounding box is decoded on every `Do`, then not drawn,
+    // so no device call comes between the decodes.
+    let mut d = Doc::default();
+    let catalog = d.reserve();
+    let pages = d.reserve();
+    let font = d.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    let mut body = b"BT /F1 12 Tf 72 600 Td (X) Tj ET".to_vec();
+    body.resize(1000 << 10, b' ');
+    let form = d.stream(
+        " /Type /XObject /Subtype /Form /Filter /FlateDecode",
+        &deflate(&body),
+    );
+    let mut content = b"BT /F1 12 Tf 72 700 Td (PAGEBODY) Tj ET\n".to_vec();
+    content.extend(b"/X Do\n".repeat(150_000));
+    let c = d.stream(" /Filter /FlateDecode", &deflate(&content));
+    let page = d.add(format!(
+        "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {font} 0 R >> /XObject << /X {form} 0 R >> >> /Contents {c} 0 R >>"
+    ));
+    d.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    d.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
+    let doc = d.build(catalog, "");
+    let started = Instant::now();
+    let status = within(Duration::from_secs(60), move || extract(&doc).status());
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!matches!(status, TargetStatus::Scanned), "{status:?}");
+}
+
+#[test]
+fn a_stroked_string_after_a_filled_one_of_the_same_shape_is_read() {
+    let content = b"BT /F1 12 Tf 72 700 Td (DECOYDECOYDECOYDECOY) Tj 1 Tr 0 0 Td (SECRETSECRETSECRET99) Tj ET".to_vec();
+    let t = texts(&extract(&pages(&[content])));
+    assert!(t[0].1.contains("SECRETSECRETSECRET99"), "{:?}", t[0].1);
+}
+
+#[test]
+fn clips_nested_past_the_limit_leave_the_page_unread() {
+    let mut deep = b"BT /F1 12 Tf 72 700 Td (DEEPCLIP) Tj ET\n".to_vec();
+    // Each clip narrows the last, so each reaches the device.
+    for i in 0..70 {
+        deep.extend(format!("q 0 0 {} 792 re W n\n", 600 - i).as_bytes());
+    }
+    let x = extract(&pages(&[deep, lines(&["OTHERPAGE"])]));
+    assert!(
+        matches!(x.status(), TargetStatus::Partial { .. }),
+        "{:?}",
+        x.status()
+    );
+    let mut shallow = Vec::new();
+    for i in 0..20 {
+        shallow.extend(format!("q 0 0 {} 792 re W n\n", 600 - i).as_bytes());
+    }
+    shallow.extend(lines(&["SHALLOWCLIP"]));
+    let x = extract(&pages(&[shallow]));
+    assert_eq!(x.status(), TargetStatus::Scanned);
+}
