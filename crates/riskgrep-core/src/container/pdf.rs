@@ -179,6 +179,14 @@ static INT: LazyLock<Regex> =
 /// (a reference to an object inside an object stream).
 const GUESSES: [&[u8]; 3] = [b"FlateDecode", b"LZWDecode", b"RunLengthDecode"];
 
+/// Object definitions indexed at most, which bounds the index's memory.
+const OBJECTS_MAX: usize = 200_000;
+
+/// A reference anywhere in a value.
+static ANY_REF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?-u)\d+[\x00\t\n\x0c\r ]+\d+[\x00\t\n\x0c\r ]+R").expect("valid regex")
+});
+
 /// An object's number and generation, before `obj`.
 static OBJ: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?-u)(?:^|[^0-9])(\d+)[\x00\t\n\x0c\r ]+(\d+)[\x00\t\n\x0c\r ]+obj")
@@ -189,7 +197,11 @@ static OBJ: LazyLock<Regex> = LazyLock::new(|| {
 /// follows each definition's `obj`; an updated file defines some twice.
 fn index_objects(data: &[u8]) -> HashMap<(u32, u32), Vec<&[u8]>> {
     let mut objects: HashMap<(u32, u32), Vec<&[u8]>> = HashMap::new();
-    for c in OBJ.captures_iter(data) {
+    for (k, c) in OBJ.captures_iter(data).enumerate() {
+        // Past this many, an object is not found and is taken at its worst.
+        if k >= OBJECTS_MAX {
+            break;
+        }
         let num = |i: usize| std::str::from_utf8(&c[i]).ok()?.parse::<u32>().ok();
         if let (Some(n), Some(g)) = (num(1), num(2)) {
             let end = c.get(0).map_or(0, |m| m.end());
@@ -230,7 +242,16 @@ fn check_streams(data: &[u8], walk: &dyn Walk) -> Result<(), ContainerError> {
         let mut chains: Vec<Vec<Vec<u8>>> = vec![Vec::new()];
         for v in dict.map(|d| entries(d, b"Filter")).unwrap_or_default() {
             match resolve(&objects, v) {
-                Some(values) => chains.extend(values.iter().map(|v| names(v))),
+                Some(values) => {
+                    for v in values {
+                        chains.push(names(v));
+                        // An array of references names filters this pass
+                        // does not follow.
+                        if ANY_REF.is_match(v) {
+                            chains.extend(GUESSES.iter().map(|g| vec![g.to_vec()]));
+                        }
+                    }
+                }
                 None => chains.extend(GUESSES.iter().map(|g| vec![g.to_vec()])),
             }
         }
