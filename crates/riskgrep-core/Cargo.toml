@@ -21,13 +21,23 @@ toml = "1.1.8"
 libc = "0.2.191"
 regex = "1.13"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
-zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.6.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 serde_json = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 globset = "0.4"
 getrandom = "0.4"
 tar = { version = "0.4.46", default-features = false }
 hayro-interpret = "0.9.0"
+# The `agent` feature's dependencies.
+ignore = { version = "0.4", optional = true }
+glob = { version = "0.3.4", optional = true }
+# Pinned: two workarounds in src/agent/bash.rs depend on 0.4.0 parsing quirks.
+brush-parser = { version = "=0.4.0", optional = true }
+
+[features]
+# The harness-neutral parts of an agent hook (`riskgrep_core::agent`): which
+# files a tool call or shell command reads, and the decision on its report.
+agent = ["dep:ignore", "dep:glob", "dep:brush-parser"]
 
 [build-dependencies]
 blake3 = "1.8.7"

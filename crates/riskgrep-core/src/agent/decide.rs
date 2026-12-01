@@ -1,11 +1,18 @@
 //! The hook decision: a pure function of the scan report, the config, and
 //! the lines a `Read` call asks for.
 
-use crate::input::Lines;
-use crate::show::{masked_view_command, shell_word};
-use riskgrep_core::config::{Action, ClaudeCodeConfig};
-use riskgrep_core::model::{escape_controls, meets_threshold, round1};
-use riskgrep_core::{Category, Report, TargetReport, TargetStatus};
+use crate::agent::show::{masked_view_command, shell_word};
+use crate::config::{Action, ClaudeCodeConfig};
+use crate::model::{escape_controls, meets_threshold, round1};
+use crate::{Category, Report, TargetReport, TargetStatus};
+
+/// The lines a call asks to read: 1-based and inclusive, `last` `None` for
+/// the end of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lines {
+    pub first: u64,
+    pub last: Option<u64>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
@@ -260,9 +267,10 @@ fn guidance(
     }
 }
 
-/// The decision for `report`. `lines` is what a `Read` call asks for
-/// ([`crate::input::requested_lines`]): a category whose flagged lines it
-/// avoids, after widening by one line on each side, is dropped. A target
+/// The decision for `report`. `lines` is what a call asks to read (for
+/// Claude Code, a `Read` call's `offset` and `limit`): a category whose
+/// flagged lines it avoids, after widening by one line on each side, is
+/// dropped. A target
 /// whose flagged lines are not all known gets no such allowance.
 pub fn decide(
     report: &Report,
@@ -275,9 +283,9 @@ pub fn decide(
 
 /// [`decide`], with the reason also offering `riskgrep show` for a flagged
 /// text file. `show` returns the trusted `riskgrep` binary
-/// ([`crate::show::trusted_riskgrep`]) when the command would show the file
-/// it is given rather than refuse; it is called only for files a reason
-/// would offer the command for.
+/// ([`crate::agent::show::trusted_riskgrep`]) when the command would show
+/// the file it is given rather than refuse; it is called only for files a
+/// reason would offer the command for.
 pub fn decide_offering(
     report: &Report,
     unresolved: bool,
@@ -454,8 +462,8 @@ fn decide_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use riskgrep_core::config::Config;
-    use riskgrep_core::{Category, Evidence, Location, TargetReport};
+    use crate::config::Config;
+    use crate::{Category, Evidence, Location, TargetReport};
     use std::collections::BTreeMap;
 
     fn target(path: &str, cat: &str, score: f64) -> TargetReport {
@@ -643,13 +651,11 @@ mod tests {
         t.evidence.push(ev("pkcs12_file", "secret", &[]));
         cases.push(("location-free rule", t));
         let mut t = secret_at(&[(1, 1)]);
-        t.evidence[0]
-            .shape
-            .push(riskgrep_core::model::ShapeFacts::Tensor {
-                dtype: "F32".into(),
-                shape: vec![1, 192],
-                name: None,
-            });
+        t.evidence[0].shape.push(crate::model::ShapeFacts::Tensor {
+            dtype: "F32".into(),
+            shape: vec![1, 192],
+            name: None,
+        });
         cases.push(("structural shape", t));
         let mut t = secret_at(&[(1, 1)]);
         t.text = false;
@@ -921,7 +927,7 @@ mod tests {
     /// A zip target whose `members` hold `secret` evidence, with member
     /// scores in its member table.
     fn zip_target(members: &[(&str, f64)], status: TargetStatus) -> TargetReport {
-        use riskgrep_core::model::{ContainerReport, MemberReport};
+        use crate::model::{ContainerReport, MemberReport};
         let evidence = members
             .iter()
             .map(|(m, _)| {
@@ -1060,12 +1066,12 @@ mod tests {
                     .into()
             )
         );
-        cfg.on_partial = riskgrep_core::config::OnPartial::Allow;
+        cfg.on_partial = crate::config::OnPartial::Allow;
         assert_eq!(
             decide(&report(vec![t.clone()]), false, &cfg, None),
             Decision::NoOpinion
         );
-        cfg.on_partial = riskgrep_core::config::OnPartial::Deny;
+        cfg.on_partial = crate::config::OnPartial::Deny;
         assert!(matches!(
             decide(&report(vec![t]), false, &cfg, None),
             Decision::Deny(_)
@@ -1088,7 +1094,7 @@ mod tests {
             )
         );
         let mut allow = Config::default().claude_code;
-        allow.on_partial = riskgrep_core::config::OnPartial::Allow;
+        allow.on_partial = crate::config::OnPartial::Allow;
         assert_eq!(
             decide(&report(vec![gap]), false, &allow, None),
             Decision::NoOpinion
@@ -1190,7 +1196,7 @@ mod tests {
         let mut binary = located("/w/emb.npy", "biometric", 90.0);
         binary.text = false;
         let mut shaped = located("/w/t.txt", "biometric", 90.0);
-        shaped.evidence[0].shape = vec![riskgrep_core::model::ShapeFacts::Tensor {
+        shaped.evidence[0].shape = vec![crate::model::ShapeFacts::Tensor {
             dtype: "f4".into(),
             shape: vec![2, 3],
             name: None,
