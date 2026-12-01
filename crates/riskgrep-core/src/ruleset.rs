@@ -55,7 +55,7 @@ pub struct Ruleset {
     untrusted_dir: Option<PathBuf>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Manifest {
     id: String,
     version: String,
@@ -111,7 +111,7 @@ impl Ruleset {
                 }
             }
         }
-        let mut rs = Self::assemble(&manifest, sources, lists, None).map_err(|e| {
+        let mut rs = Self::assemble(&manifest, None, sources, lists, None).map_err(|e| {
             Error(if untrusted {
                 format!(
                     "{}: could not be read as a manifest",
@@ -132,14 +132,18 @@ impl Ruleset {
 
     /// Build a ruleset from its files' text. `digest` is the files' digest
     /// when already known (built-ins); otherwise it is computed here.
+    /// `parsed` is the manifest when the caller has already parsed it.
     fn assemble(
         manifest: &str,
+        parsed: Option<Manifest>,
         mut sources: Vec<(String, Cow<'static, str>)>,
         lists: Vec<(String, Cow<'static, str>)>,
         digest: Option<[u8; 32]>,
     ) -> Result<Ruleset> {
-        let m: Manifest =
-            toml::from_str(manifest).map_err(|e| Error(format!("ruleset.toml: {e}")))?;
+        let m: Manifest = match parsed {
+            Some(m) => m,
+            None => toml::from_str(manifest).map_err(|e| Error(format!("ruleset.toml: {e}")))?,
+        };
         sources.sort();
         let digest = digest.unwrap_or_else(|| {
             files_digest(
@@ -192,7 +196,11 @@ fn embedded_text(f: &'static include_dir::File<'static>) -> Cow<'static, str> {
 
 /// The ruleset embedded in `dir` with `digest` (`None`: compute it from the
 /// text), or `None` when `dir` holds no `ruleset.toml`.
-fn embedded(dir: &'static Dir<'static>, digest: Option<[u8; 32]>) -> Option<Ruleset> {
+fn embedded(
+    dir: &'static Dir<'static>,
+    parsed: Option<Manifest>,
+    digest: Option<[u8; 32]>,
+) -> Option<Ruleset> {
     let manifest = dir.get_file(dir.path().join("ruleset.toml"))?;
     let sources = dir
         .files()
@@ -213,7 +221,7 @@ fn embedded(dir: &'static Dir<'static>, digest: Option<[u8; 32]>) -> Option<Rule
         })
         .collect();
     Some(
-        Ruleset::assemble(&embedded_text(manifest), sources, lists, digest)
+        Ruleset::assemble(&embedded_text(manifest), parsed, sources, lists, digest)
             .unwrap_or_else(|e| panic!("embedded ruleset {}: {e}", dir.path().display())),
     )
 }
@@ -226,22 +234,59 @@ fn build_digest(name: &str) -> Option<[u8; 32]> {
         .map(|(_, digest)| *digest)
 }
 
-/// Rulesets embedded from the crate's `rulesets/` directory: every
-/// subdirectory that contains a `ruleset.toml`. Their digests come from the
-/// build script, so nothing is hashed here.
-pub fn builtin_rulesets() -> Vec<Ruleset> {
-    let mut out: Vec<Ruleset> = BUILTIN
+/// The manifest of an embedded ruleset, read without assembling the ruleset
+/// (its sources and stopword lists), so a run can decide which rulesets to
+/// build: assembling one costs more than reading its manifest, most of all
+/// for long stopword lists.
+#[derive(Debug, Clone)]
+pub struct BuiltinManifest {
+    pub id: String,
+    pub categories: Vec<Category>,
+    pub enabled_by_default: bool,
+    manifest: Manifest,
+    dir: &'static Dir<'static>,
+}
+
+impl BuiltinManifest {
+    /// Assemble the ruleset this manifest belongs to.
+    pub fn load(&self) -> Ruleset {
+        let name = self.dir.path().to_str().unwrap_or_default();
+        let digest = build_digest(name)
+            .unwrap_or_else(|| panic!("embedded ruleset {name} has no build-time digest"));
+        embedded(self.dir, Some(self.manifest.clone()), Some(digest))
+            .unwrap_or_else(|| panic!("embedded ruleset {name} has no manifest"))
+    }
+}
+
+/// The manifests of the embedded rulesets, sorted by id.
+pub fn builtin_manifests() -> Vec<BuiltinManifest> {
+    let mut out: Vec<BuiltinManifest> = BUILTIN
         .dirs()
-        .filter(|dir| dir.get_file(dir.path().join("ruleset.toml")).is_some())
         .filter_map(|dir| {
-            let name = dir.path().to_str().unwrap_or_default();
-            let digest = build_digest(name)
-                .unwrap_or_else(|| panic!("embedded ruleset {name} has no build-time digest"));
-            embedded(dir, Some(digest))
+            let file = dir.get_file(dir.path().join("ruleset.toml"))?;
+            let m: Manifest = toml::from_str(&embedded_text(file))
+                .unwrap_or_else(|e| panic!("embedded ruleset {}: {e}", dir.path().display()));
+            Some(BuiltinManifest {
+                id: m.id.clone(),
+                categories: m.categories.iter().cloned().map(Category).collect(),
+                enabled_by_default: m.enabled_by_default,
+                manifest: m,
+                dir,
+            })
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
+}
+
+/// Rulesets embedded from the crate's `rulesets/` directory: every
+/// subdirectory that contains a `ruleset.toml`. Their digests come from the
+/// build script, so nothing is hashed here.
+pub fn builtin_rulesets() -> Vec<Ruleset> {
+    builtin_manifests()
+        .iter()
+        .map(BuiltinManifest::load)
+        .collect()
 }
 
 /// The test cases of one embedded ruleset directory, as raw bytes.
@@ -293,12 +338,25 @@ mod tests {
     }
 
     #[test]
+    fn manifests_describe_the_rulesets_they_load() {
+        let manifests = builtin_manifests();
+        let rulesets = builtin_rulesets();
+        assert_eq!(manifests.len(), rulesets.len());
+        for (m, r) in manifests.iter().zip(&rulesets) {
+            assert_eq!(m.id, r.id);
+            assert_eq!(m.categories, r.categories);
+            assert_eq!(m.enabled_by_default, r.enabled_by_default);
+            assert_eq!(m.load(), *r);
+        }
+    }
+
+    #[test]
     fn runtime_digest_matches_the_build_time_one() {
         // The digest computed from the embedded text (as for a ruleset loaded
         // at run time) equals the build script's, for every built-in.
         let mut checked = 0;
         for dir in BUILTIN.dirs() {
-            let Some(computed) = embedded(dir, None) else {
+            let Some(computed) = embedded(dir, None, None) else {
                 continue;
             };
             let name = dir.path().to_str().unwrap();

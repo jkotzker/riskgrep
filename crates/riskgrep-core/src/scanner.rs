@@ -16,7 +16,7 @@ use crate::model::{
     Category, ContainerReport, Evidence, MemberReport, Report, TargetReport, TargetStatus,
 };
 use crate::repo::SearchEnv;
-use crate::ruleset::{builtin_rulesets, Ruleset};
+use crate::ruleset::{builtin_manifests, BuiltinManifest, Ruleset};
 use crate::score::{score_container, score_target};
 use crate::suppress::{self, Baseline};
 use std::cell::RefCell;
@@ -450,7 +450,23 @@ pub fn available_rulesets(
     cfg: &Config,
     base: Option<&Path>,
 ) -> Result<Vec<Ruleset>, RiskGrepError> {
-    let mut all = builtin_rulesets();
+    rulesets_with(cfg, base, |_| true)
+}
+
+/// The built-in rulesets `keep` accepts (the others are not assembled),
+/// then every `extra_ruleset_dirs` ruleset. An extra ruleset may not reuse
+/// any built-in's id, assembled or not.
+fn rulesets_with(
+    cfg: &Config,
+    base: Option<&Path>,
+    keep: impl Fn(&BuiltinManifest) -> bool,
+) -> Result<Vec<Ruleset>, RiskGrepError> {
+    let manifests = builtin_manifests();
+    let mut all: Vec<Ruleset> = manifests
+        .iter()
+        .filter(|m| keep(m))
+        .map(BuiltinManifest::load)
+        .collect();
     for d in &cfg.extra_ruleset_dirs {
         let dir = match base {
             Some(b) if d.is_relative() => b.join(d),
@@ -462,7 +478,7 @@ pub fn available_rulesets(
             Ruleset::load_dir
         };
         let rs = load(&dir).map_err(|e| error(format!("ruleset: {e}")))?;
-        if all.iter().any(|r| r.id == rs.id) {
+        if manifests.iter().any(|m| m.id == rs.id) || all.iter().any(|r| r.id == rs.id) {
             return Err(error(format!(
                 "ruleset id `{}` in {} is already defined",
                 rs.id,
@@ -481,7 +497,17 @@ pub fn available_rulesets(
 /// ([`Ruleset::enabled_by_default`]): naming a category or a ruleset is
 /// what turns on one that is off by default.
 pub fn resolve_rulesets(cfg: &Config, base: Option<&Path>) -> Result<Vec<Ruleset>, RiskGrepError> {
-    let all = available_rulesets(cfg, base)?;
+    // Built-ins the selection below would drop are not assembled at all.
+    let all = rulesets_with(cfg, base, |m| {
+        if !cfg.rulesets.is_empty() {
+            cfg.rulesets.contains(&m.id)
+        } else {
+            match &cfg.categories {
+                Some(cats) => m.categories.iter().any(|c| cats.contains(c)),
+                None => m.enabled_by_default,
+            }
+        }
+    })?;
     let mut selected = if cfg.rulesets.is_empty() {
         all
     } else {
