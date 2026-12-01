@@ -441,12 +441,15 @@ fn new_scanner<'r>(engine: &'r Engine, cfg: &Config) -> yara_x::Scanner<'r> {
     s
 }
 
-/// Resolve the enabled rulesets: built-ins plus `extra_ruleset_dirs`, narrowed
-/// to `cfg.rulesets` when it names any, then to rulesets scoring an enabled
-/// category. [`config::load`] makes every directory absolute (relative to
-/// the config file that named it); `base` anchors a relative directory only
-/// in a configuration built by hand.
-pub fn resolve_rulesets(cfg: &Config, base: Option<&Path>) -> Result<Vec<Ruleset>, RiskGrepError> {
+/// Every ruleset this configuration can enable: the built-ins, then the
+/// `extra_ruleset_dirs` rulesets, whether or not they are enabled by default
+/// or selected by `rulesets` and `categories`. [`config::load`] makes every
+/// directory absolute (relative to the config file that named it); `base`
+/// anchors a relative directory only in a configuration built by hand.
+pub fn available_rulesets(
+    cfg: &Config,
+    base: Option<&Path>,
+) -> Result<Vec<Ruleset>, RiskGrepError> {
     let mut all = builtin_rulesets();
     for d in &cfg.extra_ruleset_dirs {
         let dir = match base {
@@ -468,6 +471,17 @@ pub fn resolve_rulesets(cfg: &Config, base: Option<&Path>) -> Result<Vec<Ruleset
         }
         all.push(rs);
     }
+    Ok(all)
+}
+
+/// Resolve the enabled rulesets from [`available_rulesets`]: those named in
+/// `cfg.rulesets` when it names any, else every one, narrowed to rulesets
+/// scoring a category in `cfg.categories` when that is set. With neither
+/// set, only the rulesets enabled by default run
+/// ([`Ruleset::enabled_by_default`]): naming a category or a ruleset is
+/// what turns on one that is off by default.
+pub fn resolve_rulesets(cfg: &Config, base: Option<&Path>) -> Result<Vec<Ruleset>, RiskGrepError> {
+    let all = available_rulesets(cfg, base)?;
     let mut selected = if cfg.rulesets.is_empty() {
         all
     } else {
@@ -484,8 +498,10 @@ pub fn resolve_rulesets(cfg: &Config, base: Option<&Path>) -> Result<Vec<Ruleset
         }
         out
     };
-    if let Some(cats) = &cfg.categories {
-        selected.retain(|r| r.categories.iter().any(|c| cats.contains(c)));
+    match &cfg.categories {
+        Some(cats) => selected.retain(|r| r.categories.iter().any(|c| cats.contains(c))),
+        None if cfg.rulesets.is_empty() => selected.retain(|r| r.enabled_by_default),
+        None => {}
     }
     if selected.is_empty() {
         return Err(error("no rulesets enabled"));
@@ -1394,6 +1410,7 @@ impl RiskGrep {
                 e.weight = m.weight;
             }
             e.line_complete = m.is_some_and(|m| m.line_complete);
+            e.low_entropy = m.is_some_and(|m| m.low_entropy);
         }
         let rel = raw.rel;
         suppress::apply(

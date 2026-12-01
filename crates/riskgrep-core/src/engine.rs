@@ -262,6 +262,7 @@ impl Engine {
                 shape: Vec::new(),
                 fingerprints: Vec::new(),
                 line_complete: false,
+                low_entropy: meta.low_entropy,
                 member: None,
             };
             if has_anchor {

@@ -472,6 +472,7 @@ mod tests {
                 shape: vec![],
                 fingerprints: vec![],
                 line_complete: false,
+                low_entropy: false,
                 member: None,
             }],
             suppressed: 0,
@@ -507,6 +508,7 @@ mod tests {
             shape: vec![],
             fingerprints: vec![],
             line_complete: true,
+            low_entropy: false,
             member: None,
         }
     }

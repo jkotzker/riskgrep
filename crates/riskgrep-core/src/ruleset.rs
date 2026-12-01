@@ -35,6 +35,11 @@ pub struct Ruleset {
     pub licence: String,
     pub description: String,
     pub categories: Vec<Category>,
+    /// Manifest `enabled_by_default` (default `true`): whether a run that
+    /// names neither categories nor rulesets enables this ruleset. A ruleset
+    /// that is off by default runs only when its id is in `rulesets` or one
+    /// of its categories is in `categories`.
+    pub enabled_by_default: bool,
     /// `(file name, source text)`, sorted by file name. Built-in sources
     /// borrow the embedded text.
     pub sources: Vec<(String, Cow<'static, str>)>,
@@ -57,6 +62,12 @@ struct Manifest {
     licence: String,
     description: String,
     categories: Vec<String>,
+    #[serde(default = "enabled")]
+    enabled_by_default: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl Ruleset {
@@ -159,6 +170,7 @@ impl Ruleset {
             licence: m.licence,
             description: m.description,
             categories: m.categories.into_iter().map(Category).collect(),
+            enabled_by_default: m.enabled_by_default,
             sources,
             stopwords,
             digest,
@@ -271,7 +283,10 @@ mod tests {
         let files = builtin_test_files();
         let mut dirs: Vec<&str> = files.iter().map(|f| f.dir).collect();
         dirs.sort();
-        assert_eq!(dirs, ["biometric-embeddings", "secrets-core"]);
+        assert_eq!(
+            dirs,
+            ["biometric-embeddings", "financial-core", "secrets-core"]
+        );
         assert!(files
             .iter()
             .all(|f| f.manifest.is_some() && !f.tests.is_empty()));

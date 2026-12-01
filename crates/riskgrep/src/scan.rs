@@ -4,7 +4,7 @@ use crate::cli::{threshold_map, BaselineArgs, Format, OnError, OnPartial, ScanAr
 use crate::{text, CliError};
 use riskgrep_core::config::{self, Config, Mode, Overrides};
 use riskgrep_core::model::meets_threshold;
-use riskgrep_core::scanner::resolve_rulesets;
+use riskgrep_core::scanner::available_rulesets;
 use riskgrep_core::suppress::{Baseline, IgnoreRules};
 use riskgrep_core::{Category, Report, RiskGrep, TargetStatus};
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,14 +56,13 @@ pub fn load_config(overrides: Overrides) -> Result<(Config, Option<PathBuf>), Cl
     Ok((cfg, root))
 }
 
-/// Category names scored by the rulesets this configuration enables, ignoring
-/// any category filter.
+/// Category names scored by the rulesets this configuration can enable,
+/// ignoring any category or ruleset filter and whether a ruleset is on by
+/// default, so `--category` can name a category that is off by default.
 fn known_categories(cfg: &Config, root: Option<&Path>) -> Result<BTreeSet<String>, CliError> {
-    let mut all = cfg.clone();
-    all.categories = None;
     let cwd = std::env::current_dir().ok();
     let base = root.map(Path::to_path_buf).or(cwd);
-    let sets = resolve_rulesets(&all, base.as_deref())?;
+    let sets = available_rulesets(cfg, base.as_deref())?;
     Ok(sets
         .iter()
         .flat_map(|r| r.categories.iter().map(|c| c.0.clone()))

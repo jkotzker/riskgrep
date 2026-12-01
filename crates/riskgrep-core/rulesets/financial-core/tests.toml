@@ -1,0 +1,151 @@
+# Cases for `riskgrep rules test`; the generator language is in ../README.md.
+# Card, IBAN, and routing numbers are generated with valid check digits.
+
+[[case]]
+# A labelled number: the bare-number rule fires too, in the same family.
+rule = "payment_card_labelled"
+synth = "financial:card_labelled"
+expect = 88.8
+
+[[case]]
+rule = "payment_card_labelled"
+synth = "financial:card_json:3"
+expect = 88.8
+
+[[case]]
+# Three rows of number, expiry, and code: 85, with the bare-number rule's
+# 2-99 tier (40) in the same family.
+rule = "payment_card_with_expiry"
+synth = "financial:card_with_expiry"
+path = "cards.csv"
+expect = 91
+
+[[case]]
+# Five bare numbers: the 2-99 tier.
+rule = "payment_card_number"
+synth = "financial:cards_bare"
+expect = 40
+
+[[case]]
+rule = "payment_card_number"
+synth = "financial:near_card_bad_check"
+expect = "none"
+
+[[case]]
+rule = "payment_card_number"
+synth = "financial:near_float_digits"
+expect = "none"
+
+[[case]]
+rule = "payment_card_labelled"
+synth = "financial:near_card_bad_check:5"
+expect = "none"
+
+[[case]]
+rule = "iban"
+synth = "financial:iban_text"
+expect = 75
+
+[[case]]
+rule = "iban"
+synth = "financial:iban_csv"
+path = "payees.csv"
+expect = 80
+
+[[case]]
+rule = "iban"
+synth = "financial:near_iban_bad_check"
+expect = "none"
+
+[[case]]
+rule = "us_routing_number"
+synth = "financial:routing_account"
+expect = 67
+
+[[case]]
+rule = "bank_account_number"
+synth = "financial:routing_account:4"
+expect = 67
+
+[[case]]
+rule = "ofx_statement"
+synth = "financial:ofx_sgml"
+path = "statement.ofx"
+expect = 85
+
+[[case]]
+rule = "ofx_statement"
+synth = "financial:ofx_xml"
+path = "statement.qfx"
+expect = 85
+
+[[case]]
+# A document that names the format without being one.
+rule = "ofx_statement"
+synth = "financial:plain_ofx_mention"
+expect = "none"
+
+[[case]]
+rule = "qif_file"
+synth = "financial:qif_bank"
+path = "checking.qif"
+expect = 85
+
+[[case]]
+rule = "qif_file"
+synth = "financial:qif_ccard"
+path = "card.qif"
+expect = 85
+
+[[case]]
+rule = "statement_csv_header"
+synth = "financial:statement_csv_en"
+path = "statement.csv"
+expect = 70
+
+[[case]]
+rule = "statement_csv_header"
+synth = "financial:statement_csv_de"
+path = "umsaetze.csv"
+expect = 70
+
+[[case]]
+rule = "statement_csv_header"
+synth = "financial:statement_csv_nl"
+path = "transacties.csv"
+expect = 70
+
+[[case]]
+rule = "statement_csv_header"
+synth = "financial:statement_csv_fintech"
+path = "account-statement.csv"
+expect = 70
+
+[[case]]
+# Date, category, and amount columns, but no description or balance.
+rule = "statement_csv_header"
+synth = "financial:plain_expense_csv"
+path = "expenses.csv"
+expect = "none"
+
+[[case]]
+rule = "statement_csv_header"
+synth = "financial:plain_sales_csv"
+path = "sales.csv"
+expect = "none"
+
+[[case]]
+rule = "tax_payroll_labels"
+synth = "financial:tax_w2"
+expect = 35
+
+[[case]]
+rule = "tax_payroll_labels"
+synth = "financial:payslip"
+expect = 35
+
+[[case]]
+# One label in prose: the first tier.
+rule = "tax_payroll_labels"
+synth = "financial:near_tax_article"
+expect = 10

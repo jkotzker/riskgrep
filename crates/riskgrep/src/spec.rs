@@ -136,6 +136,16 @@ pub fn generate(spec: &str) -> Result<Vec<u8>, String> {
             }
             Ok(synth::credential_file(name, seed))
         }
+        "financial" => {
+            let (name, seed) = split_seed(rest).map_err(|e| bad(&e))?;
+            if !synth::FINANCIAL_FILE_KINDS.contains(&name) {
+                return Err(bad(&format!(
+                    "unknown financial kind `{name}` (known: {})",
+                    synth::FINANCIAL_FILE_KINDS.join(", ")
+                )));
+            }
+            Ok(synth::financial_file(name, seed))
+        }
         "text" => Ok(rest.replace("\\n", "\n").replace("\\t", "\t").into_bytes()),
         "zip" => {
             let (member, inner) = rest
@@ -249,6 +259,16 @@ mod tests {
             assert_eq!(generate(&spec), generate(&spec), "{spec}");
         }
         assert!(generate("file:nonsense").is_err());
+    }
+
+    #[test]
+    fn every_financial_file_kind_generates() {
+        for kind in synth::FINANCIAL_FILE_KINDS {
+            let spec = format!("financial:{kind}:2");
+            assert!(!generate(&spec).unwrap().is_empty(), "{spec}");
+            assert_eq!(generate(&spec), generate(&spec), "{spec}");
+        }
+        assert!(generate("financial:nonsense").is_err());
     }
 
     #[test]

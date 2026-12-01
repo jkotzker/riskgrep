@@ -46,6 +46,21 @@ pub enum PostSpec {
     AllowRegex {
         regex: String,
     },
+    /// `checksum` (`card`, `iban`, or `aba`), and `checksum_allow`, the name
+    /// of a list of values that pass the check but are published examples.
+    Checksum {
+        scheme: String,
+        #[serde(default)]
+        allow: Option<String>,
+        /// `checksum_find = true`: find card numbers or IBANs in one pass
+        /// instead of using the rule's matches.
+        #[serde(default)]
+        find: bool,
+        /// `checksum_expiry = true`: keep a card number only when an expiry
+        /// date follows it on its line.
+        #[serde(default)]
+        expiry: bool,
+    },
     FloatRun {
         min_floats: u64,
     },
@@ -96,6 +111,13 @@ pub struct RuleMeta {
     /// ([`crate::engine::Scan::path_allowlisted`]).
     #[serde(default)]
     pub path_allowlist: bool,
+    /// Meta `low_entropy = true`: a match can take few enough values (a card
+    /// or account number) that a keyed hash of it, with the key beside it in
+    /// the baseline file, could be reversed by trying them all. Evidence of
+    /// such a rule is never written to a baseline
+    /// ([`crate::suppress::Baseline::create`]).
+    #[serde(default)]
+    pub low_entropy: bool,
 }
 
 struct Raw<'a> {
@@ -252,6 +274,7 @@ impl RuleMeta {
             post,
             line_complete: raw.boolean("line_complete")?.unwrap_or(false),
             path_allowlist: raw.boolean("path_allowlist")?.unwrap_or(false),
+            low_entropy: raw.boolean("low_entropy")?.unwrap_or(false),
         })
     }
 
@@ -271,6 +294,30 @@ impl RuleMeta {
             "allow_regex" => PostSpec::AllowRegex {
                 regex: raw.need(raw.string("allow_regex")?, "allow_regex", name)?,
             },
+            "checksum" => {
+                let scheme = raw.need(raw.string("checksum")?, "checksum", name)?;
+                if crate::post::Scheme::parse(&scheme).is_none() {
+                    return Err(raw.err(format_args!(
+                        "`checksum` must be \"card\", \"iban\", or \"aba\""
+                    )));
+                }
+                let find = raw.boolean("checksum_find")?.unwrap_or(false);
+                if find && scheme == "aba" {
+                    return Err(
+                        raw.err("`checksum_find` requires `checksum = \"card\"` or `\"iban\"`")
+                    );
+                }
+                let expiry = raw.boolean("checksum_expiry")?.unwrap_or(false);
+                if expiry && scheme != "card" {
+                    return Err(raw.err("`checksum_expiry` requires `checksum = \"card\"`"));
+                }
+                PostSpec::Checksum {
+                    scheme,
+                    allow: raw.string("checksum_allow")?,
+                    find,
+                    expiry,
+                }
+            }
             "code_lines" => PostSpec::CodeLines {
                 min_codes: raw.need(raw.uint("min_codes")?, "min_codes", name)?,
             },

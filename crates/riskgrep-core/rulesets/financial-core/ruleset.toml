@@ -1,0 +1,6 @@
+id = "financial_core"
+version = "0.1.0"
+licence = "MIT OR Apache-2.0"
+description = "Financial data: payment card numbers, IBANs, US bank routing and account numbers, OFX, QFX, and QIF exports, statement CSV exports, and tax and payroll forms"
+categories = ["financial"]
+enabled_by_default = false

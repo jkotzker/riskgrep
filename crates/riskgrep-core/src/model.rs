@@ -115,6 +115,11 @@ pub struct Evidence {
     /// rule metadata when the target is scored; never stored.
     #[serde(skip)]
     pub line_complete: bool,
+    /// The rule is marked `low_entropy`: its matches can take few values, so
+    /// [`crate::suppress::Baseline::create`] leaves this evidence out. Set
+    /// from the rule metadata when the target is scored; never stored.
+    #[serde(skip)]
+    pub low_entropy: bool,
     /// For evidence found in a container member: the member's path inside
     /// the container (`config/.env`, nested `inner.zip!/x`). Its locations
     /// are offsets and lines in that member. Absent for evidence about the
