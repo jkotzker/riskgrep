@@ -13,17 +13,16 @@ use riskgrep_claude::decide::{decide, decide_names, decide_offering, error_decis
 use riskgrep_claude::input::{self, HookInput};
 use riskgrep_claude::mcp;
 use riskgrep_claude::resolve;
-use riskgrep_claude::show::{masked_view, reports_version, trusted_riskgrep, MaskedView};
+use riskgrep_claude::show::{masked_view, trusted_riskgrep};
+use riskgrep_core::agent::scan::{plan_job, scan_within, Job};
+use riskgrep_core::agent::view::{masked_view_decision, masked_view_for};
 use riskgrep_core::config::{self, Action, Config, Mode, Overrides};
-use riskgrep_core::mcp::McpPlan;
-use riskgrep_core::show::{show_file, RefusalKind, ShowOptions};
-use riskgrep_core::{Report, RiskGrep};
+use riskgrep_core::Report;
 use serde_json::json;
 use std::cell::OnceCell;
 use std::io::{Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 /// Standard input beyond this many bytes is not read.
@@ -35,7 +34,8 @@ const MAX_BUDGET: Duration = Duration::from_secs(3600);
 /// [`MIN_BASH_BUDGET`].
 const BASH_SHARE: u32 = 4;
 const MIN_BASH_BUDGET: Duration = Duration::from_millis(50);
-const WORKER_STACK: usize = 16 << 20;
+/// This build's version, which the `riskgrep` a reason offers must report.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The `print-config` matcher. A matcher with characters other than
 /// letters, digits, `_`, `-`, spaces, `,`, and `|` is an unanchored
 /// regular expression in Claude Code, so it is anchored here.
@@ -179,115 +179,6 @@ fn config_error_summary(msg: &str) -> String {
     }
 }
 
-/// The reason given when an agent asks to run the masked view.
-const MASKED_VIEW_ASK: &str = "RiskGrep: this prints the file with every detected match masked; \
-                               values the rules do not detect are printed.";
-
-/// What `riskgrep show` would do with a file.
-#[derive(PartialEq, Eq)]
-enum Preview {
-    Shows,
-    Refuses,
-    /// Not known: the view could not be made, or ran out of time.
-    Unknown,
-}
-
-/// What `riskgrep show` on `target` would do, found by making the view here
-/// and dropping it, in what is left of the hook's budget. A refusal counts
-/// only when the file and the rules decided it ([`RefusalKind::File`]),
-/// since anything else may go the other way when the command runs, and
-/// only when it came before this check's budget ran out: the command has
-/// its own, longer budget.
-fn preview(target: &str, opts: ShowOptions, root: Option<&Path>, deadline: Instant) -> Preview {
-    // With either set, `riskgrep` asks git for the repository whose
-    // configuration it reads, which the hook does not.
-    if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some() {
-        return Preview::Unknown;
-    }
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Preview::Unknown;
-    }
-    let Ok(mut cfg) = config::load_show(root) else {
-        return Preview::Unknown;
-    };
-    cfg.time_budget = cfg.time_budget.min(left);
-    let budget = cfg.time_budget;
-    let path = PathBuf::from(target);
-    let started = Instant::now();
-    let (tx, rx) = mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("riskgrep-show".into())
-        .stack_size(WORKER_STACK)
-        .spawn(move || {
-            let shown = show_file(&cfg, &path, &opts, riskgrep_core::paths::cache_dir())
-                .map(|_| ())
-                .map_err(|r| r.kind);
-            let _ = tx.send(shown);
-        });
-    if spawned.is_err() {
-        return Preview::Unknown;
-    }
-    match rx.recv_timeout(left) {
-        Ok(Ok(())) => Preview::Shows,
-        Ok(Err(RefusalKind::File)) if started.elapsed() < budget => Preview::Refuses,
-        _ => Preview::Unknown,
-    }
-}
-
-/// Whether the binary at `bin` is this build's version, checked in what is
-/// left of the hook's budget.
-fn same_version(bin: &str, deadline: Instant) -> bool {
-    let left = deadline.saturating_duration_since(Instant::now());
-    reports_version(bin, env!("CARGO_PKG_VERSION"), left)
-}
-
-/// The trusted `riskgrep` binary, when `riskgrep show` on `target` gives a
-/// view instead of refusing, so a reason never offers a command that would
-/// refuse. `bin` holds the binary once its version has been checked, which
-/// is done once per decision.
-fn masked_view_for(
-    target: &str,
-    root: Option<&Path>,
-    deadline: Instant,
-    bin: &OnceCell<Option<String>>,
-) -> Option<String> {
-    let bin = bin
-        .get_or_init(|| trusted_riskgrep().filter(|b| same_version(b, deadline)))
-        .clone()?;
-    (preview(target, ShowOptions::default(), root, deadline) == Preview::Shows).then_some(bin)
-}
-
-/// The decision for a masked view by the trusted binary: no decision when
-/// it would refuse, since it then prints only the refusal, and otherwise
-/// the user's. A `riskgrep` of another version may not do what this build
-/// expects, so it always asks.
-fn masked_view_decision(view: &MaskedView, root: Option<&Path>, deadline: Instant) -> Decision {
-    if same_version(&view.binary, deadline)
-        && preview(&view.file, view.options(), root, deadline) == Preview::Refuses
-    {
-        return Decision::NoOpinion;
-    }
-    Decision::Ask(MASKED_VIEW_ASK.to_string())
-}
-
-/// What the worker thread scans.
-enum Job {
-    Files(Vec<PathBuf>),
-    Grep {
-        glob: Option<String>,
-        kind: Option<String>,
-    },
-    /// The files under these paths (an MCP content search).
-    Walk(Vec<PathBuf>),
-    /// The names under these paths, judged without their content.
-    Names {
-        roots: Vec<PathBuf>,
-        glob: Option<String>,
-        max_depth: Option<usize>,
-    },
-}
-
 fn work(
     hook: &HookInput,
     cfg: Config,
@@ -309,7 +200,7 @@ fn work(
             // analysed, which would deny the flagged file it names.
             if let Some(view) = masked_view(cmd) {
                 if trusted_riskgrep().is_some_and(|t| t == view.binary) {
-                    return masked_view_decision(&view, root.as_deref(), deadline);
+                    return masked_view_decision(&view, VERSION, root.as_deref(), deadline);
                 }
             }
             let budget = (total / BASH_SHARE).max(MIN_BASH_BUDGET);
@@ -326,6 +217,7 @@ fn work(
             Job::Files(t.files)
         }
         "Grep" => Job::Grep {
+            path: hook.str_field("path").map(str::to_string),
             glob: hook.str_field("glob").map(str::to_string),
             kind: hook.str_field("type").map(str::to_string),
         },
@@ -350,183 +242,32 @@ fn work(
             None => return Decision::NoOpinion,
         },
     };
-    let names = matches!(job, Job::Names { .. });
+    let names = job.names();
     let show_root = root.clone();
     let show_bin = OnceCell::new();
-    let (tx, rx) = mpsc::channel();
-    let spawned = {
-        let hook = hook.clone();
-        let cwd = cwd.to_path_buf();
-        std::thread::Builder::new()
-            .name("riskgrep-scan".into())
-            .stack_size(WORKER_STACK)
-            .spawn(move || {
-                let _ = tx.send(scan(&hook, cfg, root.as_deref(), &cwd, job));
-            })
-    };
-    if spawned.is_err() {
-        return error_decision(cc.on_error, "RiskGrep: could not start scan");
-    }
-    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(Ok(report)) if names => decide_names(&report, &cc),
-        Ok(Ok(report)) => decide_offering(
+    match scan_within(cfg, root, cwd, job, deadline) {
+        Ok(report) if names => decide_names(&report, &cc),
+        Ok(report) => decide_offering(
             &report,
             unresolved,
             &cc,
             input::requested_lines(hook),
-            &|target| masked_view_for(target, show_root.as_deref(), deadline, &show_bin),
+            &|target| masked_view_for(target, VERSION, show_root.as_deref(), deadline, &show_bin),
         ),
-        Ok(Err(reason)) => error_decision(cc.on_error, &format!("RiskGrep: {reason}")),
-        Err(RecvTimeoutError::Timeout) => {
-            error_decision(cc.on_error, "RiskGrep: scan exceeded time budget")
-        }
-        Err(RecvTimeoutError::Disconnected) => {
-            error_decision(cc.on_error, "RiskGrep: scan failed unexpectedly")
-        }
+        Err(reason) => error_decision(cc.on_error, &reason),
     }
 }
 
-/// The job for an MCP call: `Ok(None)` when it reads nothing, `Err` with
-/// the decision when its files cannot be determined or its entry sets one.
+/// The job for an MCP call ([`plan_job`]), with its entry found by Claude
+/// Code's name for the tool.
 fn mcp_job(hook: &HookInput, cfg: &Config, cwd: &Path) -> Result<Option<Job>, Decision> {
-    let name = &hook.tool_name;
-    let unresolved = |a| {
-        error_decision(
-            a,
-            &format!("RiskGrep: could not determine the files {name} reads"),
-        )
-    };
     let table = mcp::table(cfg);
     let home = std::env::var("HOME").ok();
-    Ok(Some(
-        match table.plan_entry(
-            mcp::entry(cfg, &table, name),
-            &hook.tool_input,
-            cwd,
-            home.as_deref(),
-        ) {
-            McpPlan::Nothing => return Ok(None),
-            McpPlan::Read(files) => Job::Files(files),
-            McpPlan::Walk(roots) => Job::Walk(roots),
-            McpPlan::Names { roots, max_depth } => Job::Names {
-                roots,
-                glob: None,
-                max_depth,
-            },
-            McpPlan::Unresolved(a) => return Err(unresolved(a)),
-            McpPlan::Decision(a) => {
-                let what = if a == Action::Ask {
-                    format!("asks before {name}")
-                } else {
-                    format!("denies {name}")
-                };
-                return Err(error_decision(
-                    a,
-                    &format!("RiskGrep: the MCP configuration {what}"),
-                ));
-            }
-            // A plan this build does not know cannot be resolved to paths.
-            _ => return Err(unresolved(table.on_unresolved.unwrap_or(Action::Allow))),
-        },
-    ))
-}
-
-/// Scores each name with the path rules alone (`RiskGrep::scan_names`). Names are
-/// relative to `cwd`, as the scanner names files it reads.
-fn scan_names(
-    cfg: Config,
-    root: Option<&Path>,
-    cwd: &Path,
-    names: &[PathBuf],
-) -> Result<Report, String> {
-    if names.is_empty() {
-        return Ok(Report::from_targets("", "", Vec::new()));
-    }
-    let cfg = Config {
-        no_cache: true,
-        ..cfg
-    };
-    let mut rg =
-        RiskGrep::new(cfg, root).map_err(|e| format!("could not start scanner ({})", e.0))?;
-    let names: Vec<String> = names
-        .iter()
-        .map(|p| {
-            p.strip_prefix(cwd)
-                .unwrap_or(p)
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    let report = rg.scan_names(&names);
-    std::mem::forget(rg);
-    Ok(report)
-}
-
-fn scan(
-    hook: &HookInput,
-    cfg: Config,
-    root: Option<&Path>,
-    cwd: &Path,
-    job: Job,
-) -> Result<Report, String> {
-    let limit = cfg.limits.walk_files;
-    let mut limit_hit = None;
-    let files = match job {
-        Job::Files(f) => f,
-        Job::Grep { glob, kind } => {
-            let g = resolve::grep_files(hook, cwd, glob.as_deref(), kind.as_deref(), limit);
-            if g.limit_hit {
-                limit_hit = Some(
-                    hook.str_field("path")
-                        .map_or_else(|| cwd.display().to_string(), |p| p.to_string()),
-                );
-            }
-            g.files
-        }
-        Job::Walk(roots) => {
-            let w = resolve::walk_entries(&roots, None, None, true, limit);
-            limit_hit = w.limit_at.map(|r| r.display().to_string());
-            w.entries
-        }
-        Job::Names {
-            roots,
-            glob,
-            max_depth,
-        } => {
-            let w = resolve::walk_entries(&roots, glob.as_deref(), max_depth, false, limit);
-            return scan_names(cfg, root, cwd, &w.entries);
-        }
-    };
-    let mut report = if files.is_empty() {
-        Report::from_targets("", "", Vec::new())
-    } else {
-        let mut rg =
-            RiskGrep::new(cfg, root).map_err(|e| format!("could not start scanner ({})", e.0))?;
-        let report = rg.scan_paths(&files);
-        // Close the evidence cache normally (the SQLite close checkpoints
-        // the WAL), then skip the rules and scanner destructors: the process
-        // exits right after the decision and the OS reclaims their memory.
-        rg.close_cache();
-        std::mem::forget(rg);
-        report
-    };
-    if let Some(dir) = limit_hit {
-        use riskgrep_core::{TargetReport, TargetStatus};
-        let mut targets = report.targets;
-        targets.push(TargetReport {
-            target: dir,
-            status: TargetStatus::Unscanned {
-                reason: "walk limit".to_string(),
-            },
-            scores: Default::default(),
-            evidence: Vec::new(),
-            suppressed: 0,
-            text: false,
-            container: None,
-            read_failed: false,
-            path_allowlisted: false,
-        });
-        report = Report::from_targets(&report.riskgrep_version, &report.rules_bundle, targets);
-    }
-    Ok(report)
+    let plan = table.plan_entry(
+        mcp::entry(cfg, &table, &hook.tool_name),
+        &hook.tool_input,
+        cwd,
+        home.as_deref(),
+    );
+    plan_job(plan, &hook.tool_name)
 }

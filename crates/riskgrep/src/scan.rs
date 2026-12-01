@@ -1,7 +1,7 @@
 //! The `scan` and `baseline` commands.
 
-use crate::cli::{threshold_map, BaselineArgs, Format, OnError, OnPartial, ScanArgs, Switch};
-use crate::{text, CliError};
+use crate::cli::{threshold_map, BaselineArgs, Format, OnError, ScanArgs, Switch};
+use crate::{sarif, text, CliError};
 use riskgrep_core::config::{self, Config, Mode, Overrides};
 use riskgrep_core::model::meets_threshold;
 use riskgrep_core::scanner::{available_categories, resolve_rulesets};
@@ -168,24 +168,29 @@ pub fn scan(a: ScanArgs) -> Result<i32, CliError> {
     }
     let report = merge(parts);
 
-    let mut stdout = io::stdout().lock();
-    let written = match a.format {
-        Format::Json => serde_json::to_writer_pretty(&mut stdout, &report)
-            .map_err(io::Error::from)
-            .and_then(|()| writeln!(stdout)),
-        Format::Text => stdout.write_all(text::render(&report).as_bytes()),
-    };
-    let on_partial = match a.on_partial {
-        OnPartial::Error => on_error,
-        OnPartial::Allow => OnError::Allow,
-        OnPartial::Block => OnError::Block,
-    };
+    let on_partial = a.on_partial.action(on_error);
     let actions = Actions {
         on_error,
         on_partial,
         on_skipped: a.on_skipped,
     };
     let code = exit_code(&report, &thresholds, actions);
+    let mut stdout = io::stdout().lock();
+    let written = match a.format {
+        Format::Json => write_json(&mut stdout, &report),
+        Format::Text => stdout.write_all(text::render(&report).as_bytes()),
+        Format::Sarif => {
+            let cx = sarif::Context {
+                base: base_dir(root.as_deref()),
+                rules: rg.scoring_rules(),
+                thresholds: &thresholds,
+                actions,
+                exit_code: code,
+                stdin,
+            };
+            write_json(&mut stdout, &sarif::log(&report, &cx))
+        }
+    };
     match written.and_then(|()| stdout.flush()) {
         // The reader closed the pipe on purpose: no message, and the exit
         // code the scan computed still applies (a gate must not pass).
@@ -193,6 +198,19 @@ pub fn scan(a: ScanArgs) -> Result<i32, CliError> {
         r => r?,
     }
     Ok(code)
+}
+
+fn write_json(out: &mut impl Write, value: &impl serde::Serialize) -> io::Result<()> {
+    serde_json::to_writer_pretty(&mut *out, value)?;
+    writeln!(out)
+}
+
+/// The canonical repository root, else the canonical working directory: what
+/// baselines and SARIF paths are relative to.
+fn base_dir(root: Option<&Path>) -> Option<PathBuf> {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    root.map(canon)
+        .or_else(|| std::env::current_dir().ok().map(|d| canon(&d)))
 }
 
 fn merge(mut parts: Vec<Report>) -> Report {
@@ -270,11 +288,7 @@ pub fn baseline(a: BaselineArgs) -> Result<i32, CliError> {
     } else {
         a.paths.iter().map(PathBuf::from).collect()
     };
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let base = root
-        .as_deref()
-        .map(canon)
-        .or_else(|| std::env::current_dir().ok().map(|d| canon(&d)));
+    let base = base_dir(root.as_deref());
     let out = match &a.out {
         Some(p) => p.clone(),
         None => root

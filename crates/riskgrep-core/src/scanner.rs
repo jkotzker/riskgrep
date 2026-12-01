@@ -789,6 +789,26 @@ impl RiskGrep {
         }
     }
 
+    /// Every rule that scores in this scanner, keyed `namespace:rule` (the
+    /// namespace is the ruleset id), in key order, with weight overrides
+    /// applied: the enabled rulesets' rules in the scored categories. Path
+    /// allowlist rules, which yield no evidence, are left out. Loads the
+    /// rules if no scan has; empty when they cannot be loaded.
+    pub fn scoring_rules(&mut self) -> Vec<(String, RuleMeta)> {
+        self.ensure_meta();
+        let MetaState::Loaded(sm) = &self.meta else {
+            return Vec::new();
+        };
+        let mut rules: Vec<(String, RuleMeta)> = sm
+            .meta
+            .iter()
+            .filter(|(_, m)| !m.path_allowlist && self.categories.contains(&m.category))
+            .map(|(k, m)| (k.clone(), m.clone()))
+            .collect();
+        rules.sort_by(|a, b| a.0.cmp(&b.0));
+        rules
+    }
+
     /// Score file names without their content: each name is scanned as an
     /// empty text file of that name, so only rules that need no content
     /// (path rules) can match. One scan engine serves every name; never
