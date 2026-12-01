@@ -554,7 +554,7 @@ fn pin_ruleset(dir: &std::path::Path, low: bool, bare: bool) -> Config {
 }
 
 #[test]
-fn a_custom_low_entropy_rule_keeps_its_file_out_of_the_cache() {
+fn a_file_matched_by_a_custom_low_entropy_rule_is_not_cached() {
     let rules_dir = tempfile::tempdir().unwrap();
     for (low, expect) in [(true, (0, 0)), (false, (1, 1))] {
         let cfg = pin_ruleset(rules_dir.path(), low, false);
@@ -565,7 +565,7 @@ fn a_custom_low_entropy_rule_keeps_its_file_out_of_the_cache() {
 }
 
 #[test]
-fn location_free_low_entropy_evidence_covers_the_whole_content() {
+fn location_free_low_entropy_evidence_is_not_cached() {
     let rules_dir = tempfile::tempdir().unwrap();
     let cfg = pin_ruleset(rules_dir.path(), true, true);
     let (rows, fired, _) = cached_after_scan(&cfg, "p.txt", PROSE.repeat(4).as_bytes());
