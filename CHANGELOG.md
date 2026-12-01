@@ -4,6 +4,8 @@ All notable changes to RiskGrep are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [1.4.0] – 2026-12-01
+
 ### Upgrading
 
 - Any non-empty file named `<name>-wal` is now taken to be a SQLite write-ahead log, whatever it holds, and is reported `unscanned` (`sqlite write-ahead log not read`) unless it starts with a database's header. A binary file so named was `skipped`, and `riskgrep scan --on-error block` exited 0 for it; it now exits 2. A text file so named was scanned and now is not read. How a file is read when its name and its content disagree is decided in general in #146; see `docs/known-limitations.md`, "Any non-empty file named `<name>-wal` is taken to be a SQLite write-ahead log".
@@ -186,7 +188,8 @@ p95 latency targets, checked by `cargo xtask bench` on the release build with a 
 | `riskgrep scan -`, 1 MB | 50 ms | 17.05 ms |
 | `riskgrep git pre-commit`, 20 staged text files, uncached | 100 ms | 90.15 ms |
 
-[Unreleased]: https://github.com/jkotzker/riskgrep/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/jkotzker/riskgrep/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/jkotzker/riskgrep/releases/tag/v1.4.0
 [1.3.0]: https://github.com/jkotzker/riskgrep/releases/tag/v1.3.0
 [1.2.0]: https://github.com/jkotzker/riskgrep/releases/tag/v1.2.0
 [1.1.0]: https://github.com/jkotzker/riskgrep/releases/tag/v1.1.0
