@@ -68,6 +68,8 @@ nothing to mask); 3 usage or configuration error."
 pub enum Format {
     Json,
     Text,
+    /// SARIF 2.1.0, for code scanning
+    Sarif,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
