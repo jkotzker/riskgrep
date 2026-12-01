@@ -48,7 +48,7 @@ cat notes.txt | riskgrep scan -                 # standard input
 riskgrep scan . --fail-at secret=80,biometric=75
 riskgrep baseline .                             # record current findings as known
 riskgrep show config/app.env                    # the file with every match masked
-riskgrep rules list                             # every rule, category, and weight
+riskgrep rules list                             # every enabled rule, category, and weight
 riskgrep rules test                             # run the rulesets' own test cases
 riskgrep cache prune --dry-run                  # what pruning the cache would remove
 ```
