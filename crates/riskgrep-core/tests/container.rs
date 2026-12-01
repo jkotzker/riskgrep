@@ -537,6 +537,57 @@ fn a_large_prefix_is_not_searched_past_the_directory_budget() {
     );
 }
 
+/// `zip` with zip64 end records: a zip64 end record and its locator after
+/// the directory, and the zip32 end record's counts, size, and offset set to
+/// their maximum so that readers take them from the zip64 record.
+fn with_zip64_end(zip: &[u8]) -> Vec<u8> {
+    let end = *headers(zip, b"PK\x05\x06").last().unwrap();
+    let le16 = |at: usize| u64::from(u16::from_le_bytes([zip[at], zip[at + 1]]));
+    let le32 = |at: usize| u64::from(u32::from_le_bytes(zip[at..at + 4].try_into().unwrap()));
+    let (entries, size, offset) = (le16(end + 10), le32(end + 12), le32(end + 16));
+    let mut z = zip[..end].to_vec();
+    let record = z.len() as u64;
+    z.extend(b"PK\x06\x06");
+    z.extend(44u64.to_le_bytes());
+    z.extend([45, 0, 45, 0]);
+    z.extend([0u8; 8]);
+    for v in [entries, entries, size, offset] {
+        z.extend(v.to_le_bytes());
+    }
+    z.extend(b"PK\x06\x07");
+    z.extend([0u8; 4]);
+    z.extend(record.to_le_bytes());
+    z.extend(1u32.to_le_bytes());
+    z.extend(b"PK\x05\x06");
+    z.extend([0u8; 4]);
+    z.extend([0xff; 4]);
+    z.extend([0xff; 8]);
+    z.extend(&zip[end + 20..]);
+    z
+}
+
+#[test]
+fn a_large_prefix_ahead_of_zip64_end_records_is_not_searched_past_the_budget() {
+    let d = tempfile::tempdir().unwrap();
+    let inner = with_zip64_end(&synth::zip(&[("config.ini", aws_file(34))]));
+    // Control: with nothing ahead of it, the archive is read whole.
+    let p = write(d.path(), "plain64.zip", &inner);
+    let t = only(&scan(&mut scanner(), &p)).clone();
+    assert_eq!(t.status, TargetStatus::Scanned, "{:?}", t.status);
+    assert_eq!(t.scores[&secret()], 95.0);
+    // Behind more than the budget, the directory a zip64 end record states
+    // is searched for forward through the prefix.
+    let z = behind_unlisted_entry(&vec![0u8; 9 << 20], &inner, false);
+    let p = write(d.path(), "padded64.zip", &z);
+    let t = only(&scan(&mut scanner(), &p)).clone();
+    assert_eq!(
+        t.status,
+        TargetStatus::Unscanned {
+            reason: "zip central directory not read within 8388608 bytes".into()
+        }
+    );
+}
+
 #[test]
 fn a_zip_behind_a_stub_is_skipped_as_an_unknown_binary() {
     let d = tempfile::tempdir().unwrap();
