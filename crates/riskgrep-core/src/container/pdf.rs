@@ -23,7 +23,8 @@ use crate::classify::Source;
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use hayro_interpret::font::{Glyph, GlyphRun};
 use hayro_interpret::hayro_cmap::BfString;
-use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf as Document};
+use hayro_interpret::hayro_syntax::object::Object;
+use hayro_interpret::hayro_syntax::{Filter, LoadPdfError, Pdf as Document};
 use hayro_interpret::kurbo::{Affine, BezPath, Rect, Shape};
 use hayro_interpret::{
     interpret_page, BlendMode, CacheKey, ClipPath, Context, Device, DrawMode, DrawProps, Image,
@@ -96,6 +97,13 @@ impl Extractor for Pdf {
             }
             Ok(Err(_)) | Err(_) => return Err(ContainerError("pdf structure not readable".into())),
         };
+        // Every stream once more, as the parsed document holds it: its own
+        // filters and data, which a name escape, a repeated key, or a value
+        // inside an object stream can hide from the first pass.
+        match catch_unwind(AssertUnwindSafe(|| check_objects(&doc, &*walk))) {
+            Ok(r) => r?,
+            Err(_) => return Err(ContainerError("pdf structure not readable".into())),
+        }
         let pages = doc.pages();
         let n = pages.len();
         let mut cache = InterpreterCache::new();
@@ -167,60 +175,146 @@ static REF: LazyLock<Regex> = LazyLock::new(|| {
 static INT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?-u)^[\x00\t\n\x0c\r ]*(\d+)").expect("valid regex"));
 
-/// Inflate every stream in `data` as its filters ask, within the limits.
+/// Filters tried on a stream whose `/Filter` cannot be found in the file
+/// (a reference to an object inside an object stream).
+const GUESSES: [&[u8]; 3] = [b"FlateDecode", b"LZWDecode", b"RunLengthDecode"];
+
+/// An object's number and generation, before `obj`.
+static OBJ: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?-u)(?:^|[^0-9])(\d+)[\x00\t\n\x0c\r ]+(\d+)[\x00\t\n\x0c\r ]+obj")
+        .expect("valid regex")
+});
+
+/// Every object defined in the file, by number and generation, with what
+/// follows each definition's `obj`; an updated file defines some twice.
+fn index_objects(data: &[u8]) -> HashMap<(u32, u32), Vec<&[u8]>> {
+    let mut objects: HashMap<(u32, u32), Vec<&[u8]>> = HashMap::new();
+    for c in OBJ.captures_iter(data) {
+        let num = |i: usize| std::str::from_utf8(&c[i]).ok()?.parse::<u32>().ok();
+        if let (Some(n), Some(g)) = (num(1), num(2)) {
+            let end = c.get(0).map_or(0, |m| m.end());
+            objects.entry((n, g)).or_default().push(&data[end..]);
+        }
+    }
+    objects
+}
+
+/// Inflate every stream in `data` as its filters may ask, within the limits.
+/// What cannot be resolved is taken at its worst: every guessed filter, and
+/// data running to the end of the file.
 fn check_streams(data: &[u8], walk: &dyn Walk) -> Result<(), ContainerError> {
     let ratio = walk.stream_limits().ratio;
+    let objects = index_objects(data);
     let mut total = 0u64;
     for m in STREAM.find_iter(data) {
         if walk.expired() {
             return Err(ContainerError("timeout".into()));
         }
         let keyword = m.start() + usize::from(!data[m.start()..].starts_with(b"stream"));
-        let start = m.end();
-        let rest = &data[start..];
+        let rest = &data[m.end()..];
         let dict = dictionary(data, keyword);
         let by_keyword = find(rest, b"endstream").unwrap_or(rest.len());
-        let declared = dict
-            .and_then(|d| entry(d, b"Length"))
-            .and_then(|v| resolve(data, v))
-            .and_then(|v| int(&v))
-            .map_or(0, |n| n.min(rest.len()));
-        let encoded = by_keyword.max(declared);
-        let cap = (encoded as u64)
-            .saturating_mul(ratio)
-            .clamp(RATIO_FLOOR, STREAM_MAX);
+        let mut declared = 0;
+        for v in dict.map(|d| entries(d, b"Length")).unwrap_or_default() {
+            match resolve(&objects, v) {
+                Some(values) => {
+                    declared = values
+                        .iter()
+                        .filter_map(|v| int(v))
+                        .fold(declared, usize::max);
+                }
+                None => declared = rest.len(),
+            }
+        }
+        let encoded = by_keyword.max(declared.min(rest.len()));
         let mut chains: Vec<Vec<Vec<u8>>> = vec![Vec::new()];
-        if let Some(value) = dict.and_then(|d| entry(d, b"Filter")) {
-            if let Some(v) = resolve(data, value) {
-                chains.push(names(&v));
+        for v in dict.map(|d| entries(d, b"Filter")).unwrap_or_default() {
+            match resolve(&objects, v) {
+                Some(values) => chains.extend(values.iter().map(|v| names(v))),
+                None => chains.extend(GUESSES.iter().map(|g| vec![g.to_vec()])),
             }
         }
-        let mut most = 0u64;
-        for chain in &chains {
-            match decode_chain(chain, rest, encoded, cap) {
-                Some(n) => most = most.max(n),
-                None if cap == STREAM_MAX => {
-                    return Err(ContainerError(format!(
-                        "pdf stream inflates past {} MiB",
-                        STREAM_MAX >> 20
-                    )))
-                }
-                None => {
-                    return Err(ContainerError(
-                        "pdf stream inflates past limits.container_ratio".into(),
-                    ))
-                }
-            }
-        }
-        total = total.saturating_add(most);
+        total = total.saturating_add(count(&chains, rest, encoded, ratio)?);
         if total > DOCUMENT_MAX {
-            return Err(ContainerError(format!(
-                "pdf streams inflate past {} MiB",
-                DOCUMENT_MAX >> 20
-            )));
+            return Err(over_document());
         }
     }
     Ok(())
+}
+
+/// Inflate every stream of the parsed document with its own filters and data.
+fn check_objects(doc: &Document, walk: &dyn Walk) -> Result<(), ContainerError> {
+    let ratio = walk.stream_limits().ratio;
+    let mut total = 0u64;
+    for object in doc.objects() {
+        if walk.expired() {
+            return Err(ContainerError("timeout".into()));
+        }
+        let Object::Stream(stream) = object else {
+            continue;
+        };
+        let chain: Vec<Vec<u8>> = stream
+            .filters()
+            .iter()
+            .map(|f| filter_name(*f).to_vec())
+            .collect();
+        let raw = stream.raw_data();
+        total = total.saturating_add(count(&[chain], &raw, raw.len(), ratio)?);
+        if total > DOCUMENT_MAX {
+            return Err(over_document());
+        }
+    }
+    Ok(())
+}
+
+fn filter_name(f: Filter) -> &'static [u8] {
+    match f {
+        Filter::AsciiHexDecode => b"ASCIIHexDecode",
+        Filter::Ascii85Decode => b"ASCII85Decode",
+        Filter::LzwDecode => b"LZWDecode",
+        Filter::FlateDecode => b"FlateDecode",
+        Filter::RunLengthDecode => b"RunLengthDecode",
+        // Image filters and encryption: decoding stops there.
+        _ => b"",
+    }
+}
+
+fn over_document() -> ContainerError {
+    ContainerError(format!(
+        "pdf streams inflate past {} MiB",
+        DOCUMENT_MAX >> 20
+    ))
+}
+
+/// The most bytes one stream inflates to under any of `chains`, or the
+/// reason it is refused.
+fn count(
+    chains: &[Vec<Vec<u8>>],
+    data: &[u8],
+    encoded: usize,
+    ratio: u64,
+) -> Result<u64, ContainerError> {
+    let cap = (encoded as u64)
+        .saturating_mul(ratio)
+        .clamp(RATIO_FLOOR, STREAM_MAX);
+    let mut most = 0u64;
+    for chain in chains {
+        match decode_chain(chain, data, encoded, cap) {
+            Some(n) => most = most.max(n),
+            None if cap == STREAM_MAX => {
+                return Err(ContainerError(format!(
+                    "pdf stream inflates past {} MiB",
+                    STREAM_MAX >> 20
+                )))
+            }
+            None => {
+                return Err(ContainerError(
+                    "pdf stream inflates past limits.container_ratio".into(),
+                ))
+            }
+        }
+    }
+    Ok(most)
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -261,8 +355,10 @@ fn dictionary(data: &[u8], keyword: usize) -> Option<&[u8]> {
     None
 }
 
-/// The value of the top-level key `key` in a dictionary's inside, as written.
-fn entry<'a>(dict: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+/// The values of the top-level key `key` in a dictionary's inside, as written
+/// (a key may repeat), each running to the end of the dictionary.
+fn entries<'a>(dict: &'a [u8], key: &[u8]) -> Vec<&'a [u8]> {
+    let mut found = Vec::new();
     let mut depth = 0usize;
     let mut i = 0;
     while i < dict.len() {
@@ -282,10 +378,14 @@ fn entry<'a>(dict: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
                 i += 2;
             }
             b'/' if depth == 0 => {
-                let m = NAME.find_at(dict, i).filter(|m| m.start() == i)?;
+                let Some(m) = NAME.find_at(dict, i).filter(|m| m.start() == i) else {
+                    // An empty name.
+                    i += 1;
+                    continue;
+                };
                 i = m.end();
-                if &dict[m.start() + 1..m.end()] == key {
-                    return Some(&dict[i..]);
+                if decode_name(&dict[m.start() + 1..m.end()]) == key {
+                    found.push(&dict[i..]);
                 }
                 // Skip the value, so a name inside it is never taken for a key.
                 i = skip_value(dict, i);
@@ -293,7 +393,7 @@ fn entry<'a>(dict: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
             _ => i += 1,
         }
     }
-    None
+    found
 }
 
 /// The index just past the literal string starting at `i`.
@@ -361,23 +461,18 @@ fn skip_value(s: &[u8], mut i: usize) -> usize {
     }
 }
 
-/// A value as written, or the object an indirect reference names.
-fn resolve<'a>(data: &'a [u8], value: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+/// A value as written, or every definition of the object an indirect
+/// reference names; `None` for a reference to an object not in the file.
+fn resolve<'a>(
+    objects: &HashMap<(u32, u32), Vec<&'a [u8]>>,
+    value: &'a [u8],
+) -> Option<Vec<&'a [u8]>> {
     let Some(c) = REF.captures(value) else {
-        let end = skip_value(value, 0);
-        return Some(Cow::Borrowed(&value[..end]));
+        return Some(vec![&value[..skip_value(value, 0)]]);
     };
-    let (num, gen) = (&c[1], &c[2]);
-    let pattern = format!(
-        r"(?-u)(?:^|[^0-9]){}[\x00\t\n\x0c\r ]+{}[\x00\t\n\x0c\r ]+obj",
-        std::str::from_utf8(num).ok()?,
-        std::str::from_utf8(gen).ok()?
-    );
-    let re = Regex::new(&pattern).ok()?;
-    // The last definition wins, as in an updated file.
-    let at = re.find_iter(data).last()?.end();
-    let end = skip_value(data, at);
-    Some(Cow::Owned(data[at..end].to_vec()))
+    let num = |i: usize| std::str::from_utf8(&c[i]).ok()?.parse::<u32>().ok();
+    let defs = objects.get(&(num(1)?, num(2)?))?;
+    Some(defs.iter().map(|d| &d[..skip_value(d, 0)]).collect())
 }
 
 fn int(value: &[u8]) -> Option<usize> {
@@ -385,30 +480,57 @@ fn int(value: &[u8]) -> Option<usize> {
     std::str::from_utf8(&c[1]).ok()?.parse().ok()
 }
 
+/// The names in a value, with `#xx` escapes decoded.
 fn names(value: &[u8]) -> Vec<Vec<u8>> {
-    NAME.captures_iter(value).map(|c| c[1].to_vec()).collect()
+    NAME.captures_iter(value)
+        .map(|c| decode_name(&c[1]))
+        .collect()
+}
+
+/// A name with its `#xx` escapes decoded, as PDF readers decode them.
+fn decode_name(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let hex = raw
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (raw[i], hex) {
+            (b'#', Some(b)) => {
+                out.push(b);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// The most bytes any step of decoding `data` with `filters` produces, then
 /// inflating while the result looks like a zlib stream, or `None` past `cap`.
 /// Filters that end at a marker or the end of their data read up to `encoded`
-/// bytes; inflating reads to the end of the file, since a deflate stream
-/// ends by itself however much the file says it holds.
+/// bytes; inflating reads to the end of `data`, since a deflate stream ends by
+/// itself however much the file says it holds. Every declared filter is
+/// followed; only the guessed zlib layers after them are limited.
 fn decode_chain(filters: &[Vec<u8>], data: &[u8], encoded: usize, cap: u64) -> Option<u64> {
     let mut cur: Cow<[u8]> = Cow::Borrowed(data);
     let mut first = true;
     let mut most = 0u64;
-    let mut layers = 0;
+    let mut guessed = 0;
     let mut steps = filters.iter().map(Vec::as_slice);
     loop {
-        let step = steps
-            .next()
-            .or_else(|| looks_like_zlib(&cur).then_some(b"FlateDecode".as_slice()));
-        let Some(step) = step else { break };
-        layers += 1;
-        if layers > LAYERS_MAX {
-            break;
-        }
+        let step = match steps.next() {
+            Some(s) => s,
+            None if guessed < LAYERS_MAX && looks_like_zlib(&cur) => {
+                guessed += 1;
+                b"FlateDecode".as_slice()
+            }
+            None => break,
+        };
         let input: &[u8] = if first && step != b"FlateDecode" && step != b"Fl" {
             &cur[..encoded.min(cur.len())]
         } else {
@@ -417,7 +539,15 @@ fn decode_chain(filters: &[Vec<u8>], data: &[u8], encoded: usize, cap: u64) -> O
         let mut out = Vec::new();
         let over = match step {
             b"FlateDecode" | b"Fl" => inflate(input, cap, &mut out),
-            b"LZWDecode" | b"LZW" => lzw(input, cap, &mut out),
+            b"LZWDecode" | b"LZW" => {
+                // Early change is a decode parameter; count the larger.
+                let mut late = Vec::new();
+                let over = lzw(input, cap, &mut out, true) | lzw(input, cap, &mut late, false);
+                if late.len() > out.len() {
+                    out = late;
+                }
+                over
+            }
             b"RunLengthDecode" | b"RL" => run_length(input, cap, &mut out),
             b"ASCIIHexDecode" | b"AHx" => {
                 ascii_hex(input, &mut out);
@@ -456,8 +586,8 @@ fn inflate(input: &[u8], cap: u64, out: &mut Vec<u8>) -> bool {
     out.len() as u64 > cap
 }
 
-/// LZW with early change, as PDF writes it by default.
-fn lzw(input: &[u8], cap: u64, out: &mut Vec<u8>) -> bool {
+/// LZW, with early change (as PDF writes it by default) or without.
+fn lzw(input: &[u8], cap: u64, out: &mut Vec<u8>, early: bool) -> bool {
     const NONE: u16 = u16::MAX;
     let reset = || -> Vec<(u16, u8)> {
         let mut t: Vec<(u16, u8)> = (0..=255u8).map(|b| (NONE, b)).collect();
@@ -522,7 +652,7 @@ fn lzw(input: &[u8], cap: u64, out: &mut Vec<u8>) -> bool {
             }
         }
         prev = Some(code);
-        if table.len() + 1 >= 1 << width && width < 12 {
+        if table.len() + usize::from(early) >= 1 << width && width < 12 {
             width += 1;
         }
     }
@@ -603,7 +733,7 @@ fn ascii_85(input: &[u8], out: &mut Vec<u8>) {
 
 // The text layer.
 
-/// One glyph as drawn: where, how big, and the text it stands for.
+/// The last glyph drawn: where, how big, and what it stands for.
 struct Placed {
     x: f64,
     y: f64,
@@ -616,64 +746,57 @@ struct Placed {
     /// Type 3 glyph.
     ink: Option<f64>,
     run: u32,
-    text: (usize, usize),
     space: bool,
 }
 
-/// A device that keeps only where glyphs are drawn and what they stand for.
+/// A device that writes the text glyphs stand for as they are drawn: a line
+/// feed where the line changes, and a space where the gap after a glyph is
+/// wider than its advance. A glyph's advance is the smallest step seen after
+/// it inside one string so far, or else where its ink ends plus a margin. Only
+/// the last glyph is kept, so memory grows with the text alone.
 struct TextLayer {
-    glyphs: Vec<Placed>,
-    text: String,
+    out: String,
     cap: usize,
     run: u32,
+    last: Option<Placed>,
+    step: HashMap<u128, f64>,
     ink: HashMap<u128, f64>,
 }
 
 impl TextLayer {
     fn new(cap: usize) -> Self {
         TextLayer {
-            glyphs: Vec::new(),
-            text: String::new(),
+            out: String::new(),
             cap,
             run: 0,
+            last: None,
+            step: HashMap::new(),
             ink: HashMap::new(),
         }
     }
 
-    /// The page's text: glyphs in drawing order, a line feed where the line
-    /// changes, and a space where the gap after a glyph is wider than its
-    /// advance. A glyph's advance is the smallest step seen after it inside
-    /// one string, or else where its ink ends plus a margin.
     fn finish(self) -> String {
-        let mut step: HashMap<u128, f64> = HashMap::new();
-        for w in self.glyphs.windows(2) {
-            if let Some((along, across)) = offset(&w[0], &w[1]) {
-                if w[0].run == w[1].run && across.abs() < 0.1 && along > 0.0 {
-                    let s = step.entry(w[0].key).or_insert(along);
+        self.out
+    }
+
+    /// What goes between the last glyph and `g`, learning from the step.
+    fn separate(&mut self, g: &Placed) {
+        let Some(p) = &self.last else { return };
+        match offset(p, g) {
+            None => self.out.push('\n'),
+            Some((along, across)) if across.abs() > 0.5 || along < -0.5 => self.out.push('\n'),
+            Some((along, across)) => {
+                let ink = p.ink.map_or(0.5, |e| e + 0.08);
+                let advance = self.step.get(&p.key).map_or(ink, |s| s.min(ink));
+                if along - advance > 0.15 && !p.space && !g.space {
+                    self.out.push(' ');
+                }
+                if p.run == g.run && across.abs() < 0.1 && along > 0.0 {
+                    let s = self.step.entry(p.key).or_insert(along);
                     *s = s.min(along);
                 }
             }
         }
-        let mut out = String::with_capacity(self.text.len() + self.glyphs.len() / 4);
-        for (i, g) in self.glyphs.iter().enumerate() {
-            if let Some(p) = i.checked_sub(1).map(|j| &self.glyphs[j]) {
-                match offset(p, g) {
-                    None => out.push('\n'),
-                    Some((along, across)) if across.abs() > 0.5 || along < -0.5 => {
-                        out.push('\n');
-                    }
-                    Some((along, _)) => {
-                        let ink = p.ink.map_or(0.5, |e| e + 0.08);
-                        let advance = step.get(&p.key).map_or(ink, |s| s.min(ink));
-                        if along - advance > 0.15 && !p.space && !g.space {
-                            out.push(' ');
-                        }
-                    }
-                }
-            }
-            out.push_str(&self.text[g.text.0..g.text.1]);
-        }
-        out
     }
 }
 
@@ -710,7 +833,7 @@ impl<'a> Device<'a> for TextLayer {
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
         self.run += 1;
         for g in run.glyphs() {
-            if self.text.len() > self.cap {
+            if self.out.len() > self.cap {
                 return;
             }
             let [a, b, _, _, x, y] = (props.transform * g.transform()).as_coeffs();
@@ -723,15 +846,12 @@ impl<'a> Device<'a> for TextLayer {
                 }
                 Glyph::Type3(t) => (CacheKey::cache_key(&**t), None),
             };
-            let start = self.text.len();
-            match g.as_unicode() {
-                Some(BfString::Char(c)) => self.text.push(c),
-                Some(BfString::String(s)) => self.text.push_str(&s),
-                None => self.text.push('\u{FFFD}'),
-            }
-            let text = (start, self.text.len());
-            let space = self.text[start..].chars().all(char::is_whitespace);
-            self.glyphs.push(Placed {
+            let text: Cow<str> = match g.as_unicode() {
+                Some(BfString::Char(c)) => Cow::Owned(c.to_string()),
+                Some(BfString::String(s)) => Cow::Owned(s.to_string()),
+                None => Cow::Borrowed("\u{FFFD}"),
+            };
+            let placed = Placed {
                 x,
                 y,
                 dir: if scale > 0.0 {
@@ -743,9 +863,11 @@ impl<'a> Device<'a> for TextLayer {
                 key,
                 ink,
                 run: self.run,
-                text,
-                space,
-            });
+                space: text.chars().all(char::is_whitespace),
+            };
+            self.separate(&placed);
+            self.out.push_str(&text);
+            self.last = Some(placed);
         }
     }
 }
@@ -758,10 +880,10 @@ mod tests {
     fn lzw_decodes_the_example_in_the_pdf_reference() {
         let mut out = Vec::new();
         let input = [0x80, 0x0B, 0x60, 0x50, 0x22, 0x0C, 0x0C, 0x85, 0x01];
-        assert!(!lzw(&input, 1 << 20, &mut out));
+        assert!(!lzw(&input, 1 << 20, &mut out, true));
         assert_eq!(out, b"-----A---B");
         out.clear();
-        assert!(lzw(&input, 4, &mut out), "past the cap");
+        assert!(lzw(&input, 4, &mut out, true), "past the cap");
     }
 
     #[test]
@@ -782,15 +904,39 @@ mod tests {
     }
 
     #[test]
-    fn only_top_level_keys_are_read_from_a_dictionary() {
-        let d = b" /Length 5 /DecodeParms << /Filter /Decoy >> /Filter [/AHx /FlateDecode] ";
-        assert_eq!(entry(d, b"Length").and_then(int), Some(5));
-        let f = entry(d, b"Filter").unwrap();
-        assert_eq!(
-            names(&f[..skip_value(f, 0)]),
-            vec![b"AHx".to_vec(), b"FlateDecode".to_vec()]
-        );
-        let only_nested = b" /Length 5 /X << /Filter /FlateDecode >> ";
-        assert_eq!(entry(only_nested, b"Filter"), None);
+    fn only_top_level_keys_are_read_from_a_dictionary_with_escapes_and_repeats() {
+        let d = b" / /Length 5 /DecodeParms << /Filter /Decoy >> /Fil#74er [/AHx /Fl#61teDecode] /Filter /LZW ";
+        let lengths = entries(d, b"Length");
+        assert_eq!(lengths.len(), 1);
+        assert_eq!(int(lengths[0]), Some(5));
+        let filters = entries(d, b"Filter");
+        assert_eq!(filters.len(), 2);
+        let first = &filters[0][..skip_value(filters[0], 0)];
+        assert_eq!(names(first), vec![b"AHx".to_vec(), b"FlateDecode".to_vec()]);
+        assert!(entries(b" /Length 5 /X << /Filter /FlateDecode >> ", b"Filter").is_empty());
+    }
+
+    #[test]
+    fn a_reference_resolves_to_every_definition_and_a_missing_one_to_none() {
+        let data = b"7 0 obj [/LZWDecode] endobj 7 0 obj /FlateDecode endobj";
+        let objects = index_objects(data);
+        let defs = resolve(&objects, b" 7 0 R").unwrap();
+        assert_eq!(defs.len(), 2);
+        assert_eq!(names(defs[0]), vec![b"LZWDecode".to_vec()]);
+        assert_eq!(resolve(&objects, b" 8 0 R"), None);
+    }
+
+    #[test]
+    fn a_long_declared_chain_is_followed_to_its_end() {
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+        let mut data = vec![b' '; 4 << 20];
+        for _ in 0..10 {
+            let mut e = ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+            e.write_all(&data).unwrap();
+            data = e.finish().unwrap();
+        }
+        let chain = vec![b"FlateDecode".to_vec(); 10];
+        assert_eq!(decode_chain(&chain, &data, data.len(), 1 << 20), None);
     }
 }

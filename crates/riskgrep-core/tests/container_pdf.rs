@@ -393,3 +393,14 @@ fn a_secret_on_a_page_is_found_and_named_by_its_page() {
     assert!(members.iter().any(|m| m == "page/2"), "{members:?}");
     assert!(members.iter().all(|m| m != "page/1"), "{members:?}");
 }
+
+#[test]
+fn a_filter_named_with_escapes_is_still_counted() {
+    let mut big = lines(&["BOMBTOKEN"]);
+    big.resize(24 << 20, b' ');
+    let doc = pages_with(&[deflate(&big)], false, " /Fil#74er /Fl#61teDecode", "");
+    assert_eq!(
+        unscanned(&extract(&doc)),
+        "pdf stream inflates past limits.container_ratio"
+    );
+}
