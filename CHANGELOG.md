@@ -10,6 +10,7 @@ All notable changes to RiskGrep are recorded here. The format follows [Keep a Ch
 
 ### Added
 
+- `riskgrep scan --format sarif` writes a SARIF 2.1.0 log for GitHub code scanning and other CI tools: one rule per enabled RiskGrep rule with its category and weight, one result per match with a repository-relative location and lines (byte offsets in the region's properties), per-category scores in properties, and the targets that were not read as tool execution notifications. A result is an `error` when its score met `--fail-at`. A result in an archive member points at the archive and names the member. Exit statuses are unchanged, and the log holds no matched values. See the README, "SARIF output" (`cargo test -p riskgrep --test sarif`). `riskgrep-core`: new method `RiskGrep::scoring_rules` (#25).
 - `riskgrep scan --on-skipped allow|block`: what a `skipped` target (an image, a binary of unknown format, an archive holding nothing else, a symbolic link met in a directory walk, or a file that is not regular) does to the exit status, as `on_skipped` does in the hooks. `block` exits 2, as an unscanned target does under `--on-error block`, unless a score met `--fail-at`, which exits 1. The default, `allow`, keeps the earlier behaviour, under `--fail-at` too, so an archive of unknown binaries still exits 0 by default (`cargo test -p riskgrep --test cli a_skipped_target_follows_on_skipped` and `links_and_non_regular_files_in_a_directory_walk_follow_on_skipped`).
 
 ### Fixed

@@ -15,6 +15,7 @@ mod cache;
 mod cli;
 mod git;
 mod rules;
+mod sarif;
 mod scan;
 mod show;
 mod spec;
