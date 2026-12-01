@@ -369,7 +369,7 @@ fn unclosed_heredoc_substitutions_stay_within_budget() {
 }
 
 /// The 55-byte input from review (k = 17), in release:
-/// `cargo test --release -p riskgrep-claude --test bash -- --ignored`.
+/// `cargo test --release -p riskgrep-core --features agent --test agent_bash -- --ignored`.
 #[test]
 #[ignore]
 fn unclosed_heredoc_substitutions_55_bytes_release() {
@@ -413,7 +413,7 @@ fn garbage_input_never_panics() {
 
 /// Median wall time of `bash_targets` over the fixture set (files created
 /// beforehand, so the figure includes the filesystem checks but not setup).
-/// Run with `cargo test --release -p riskgrep-claude --test bash -- --ignored --nocapture`.
+/// Run with `cargo test --release -p riskgrep-core --features agent --test agent_bash -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn timing_median_over_cases() {

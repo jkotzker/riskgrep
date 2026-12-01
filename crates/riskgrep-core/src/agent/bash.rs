@@ -2603,7 +2603,7 @@ mod stress {
     //! command-size cap: the worst nesting shapes, parsed with the size and
     //! nesting shortcuts disabled, at the cap and at twice the cap. Run in
     //! release:
-    //! `cargo test --release -p riskgrep-claude --lib -- --ignored --nocapture`.
+    //! `cargo test --release -p riskgrep-core --features agent --lib agent::bash::stress -- --ignored --nocapture`.
 
     use super::{run_isolated, MAX_COMMAND_BYTES};
     use std::time::{Duration, Instant};
