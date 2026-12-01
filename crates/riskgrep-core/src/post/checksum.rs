@@ -133,8 +133,9 @@ impl Post for Checksum {
 /// separators of one kind (space or `-`), starting where no letter, digit, or
 /// `_` precedes it. For each token, the longest leading run of whole groups
 /// holding 14 to 19 digits that is a valid card number is the candidate (so
-/// `<number> 123`, a code after the number, still yields the number); a token
-/// with no such prefix yields nothing.
+/// `<number> 123`, a code after the number, still yields the number), unless
+/// a group of four or more digits follows it (a longer grouped number); a
+/// token with no such prefix yields nothing.
 pub fn card_candidates(content: &[u8]) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -172,13 +173,19 @@ pub fn card_candidates(content: &[u8]) -> Vec<Range<usize>> {
         }
         let token_end = ends.last().map_or(i + 1, |e| e.0);
         let card = Checksum::new(Scheme::Card, &[]);
-        if let Some(&(end, _)) = ends
+        if let Some((k, &(end, _))) = ends
             .iter()
+            .enumerate()
             .rev()
-            .filter(|(_, d)| (14..=19).contains(d))
-            .find(|(end, _)| card.valid(&content[i..*end]).is_some())
+            .filter(|(_, (_, d))| (14..=19).contains(d))
+            .find(|(_, (end, _))| card.valid(&content[i..*end]).is_some())
         {
-            out.push(i..end);
+            // A group of four or more digits after it makes it the start of
+            // a longer grouped number; a shorter one (a code) does not.
+            let next_group = ends.get(k + 1).map(|&(_, d)| d - ends[k].1);
+            if next_group.is_none_or(|g| g < 4) {
+                out.push(i..end);
+            }
         }
         i = token_end.max(i + 1);
     }
@@ -662,6 +669,9 @@ mod tests {
             .collect();
         let dashed = spaced.replace(' ', "-");
         assert_eq!(found, [n.as_str(), spaced.as_str(), dashed.as_str()]);
+        // The leading groups of a longer grouped number are not a card.
+        let longer = format!("{spaced} 1234\n{n} 1234\n");
+        assert!(c.runs(longer.as_bytes()).unwrap().is_empty());
         // Without `find` the rule's own matches are used.
         assert!(Checksum::new(Scheme::Card, &[])
             .runs(text.as_bytes())

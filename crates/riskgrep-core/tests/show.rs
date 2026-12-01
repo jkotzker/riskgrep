@@ -208,6 +208,22 @@ fn every_finding_is_masked_regardless_of_score_or_category() {
 }
 
 #[test]
+fn rules_of_a_ruleset_off_by_default_are_masked_too() {
+    // `financial_core` does not run in a default scan, but the masked view
+    // masks every built-in rule's matches.
+    let dir = tempfile::tempdir().unwrap();
+    let card = synth::fake_card("visa", 31);
+    let p = write(
+        &dir,
+        "order.txt",
+        format!("Card number: {card}\n").as_bytes(),
+    );
+    let (out, masks) = masked(&p);
+    assert!(masks >= 1, "masks: {masks}");
+    assert!(!contains(&out, card.as_bytes()));
+}
+
+#[test]
 fn line_selection_counts_lines_after_masking() {
     let dir = tempfile::tempdir().unwrap();
     let pem = synth::fake_secret("pem_private_key", 15);

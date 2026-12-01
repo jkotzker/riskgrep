@@ -108,7 +108,10 @@ fn baseline_leaves_out_card_and_account_numbers() {
         .args(["baseline", "order.txt", "statement.ofx"])
         .assert()
         .code(0)
-        .stdout(predicate::str::contains("wrote 1 fingerprint "));
+        .stdout(predicate::str::contains("wrote 1 fingerprint "))
+        .stderr(predicate::str::contains(
+            "finding(s) of card, IBAN, routing, or account number rules are not in the baseline",
+        ));
     riskgrep(home.path(), dir.path())
         .args([
             "scan",
@@ -136,4 +139,21 @@ fn rules_test_runs_the_cases_of_a_ruleset_off_by_default() {
         .stdout(predicate::str::contains(
             "ok  financial_core  statement_csv_header",
         ));
+}
+
+#[test]
+fn a_named_ruleset_limits_the_categories_a_threshold_may_name() {
+    let (home, dir) = work();
+    riskgrep(home.path(), dir.path())
+        .args([
+            "scan",
+            "order.txt",
+            "--ruleset",
+            "secrets_core",
+            "--fail-at",
+            "financial=60",
+        ])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("unknown category `financial`"));
 }
