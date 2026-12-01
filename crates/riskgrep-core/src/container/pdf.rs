@@ -1,0 +1,796 @@
+//! PDF documents. The text layer of each page, as hayro-interpret draws it, is
+//! one region named by the page's number, counting from 1
+//! (`statement.pdf!/page/3`). Pages with no text are not regions, and a
+//! document with no text on any page is not scanned: text in images needs OCR
+//! and is not read, and images are never decoded. Annotations, form fields,
+//! attached files, and metadata are not read. An encrypted document is not
+//! read, even one that opens without a password.
+//!
+//! hayro has no limit on how far a stream may inflate, so before the document
+//! is parsed every stream in the file is inflated here, counted, and stopped
+//! at the limits: each stream within `limits.container_ratio` (past
+//! [`RATIO_FLOOR`]) and [`STREAM_MAX`], all of them within [`DOCUMENT_MAX`]. A
+//! document past them is not read. Every stream counts, image or not, since
+//! nothing in the file stops a stream that says it is an image from being drawn
+//! as a page's content.
+//!
+//! Panics in hayro are caught: one while the document is parsed makes it
+//! unreadable, one while a page is drawn leaves that page unread. The deadline
+//! is checked between pages; drawing one page is not interrupted.
+
+use super::{ContainerError, Extractor, Flow, Hidden, Region, Walk, RATIO_FLOOR};
+use crate::classify::Source;
+use flate2::read::{DeflateDecoder, ZlibDecoder};
+use hayro_interpret::font::{Glyph, GlyphRun};
+use hayro_interpret::hayro_cmap::BfString;
+use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf as Document};
+use hayro_interpret::kurbo::{Affine, BezPath, Rect, Shape};
+use hayro_interpret::{
+    interpret_page, BlendMode, CacheKey, ClipPath, Context, Device, DrawMode, DrawProps, Image,
+    ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask,
+};
+use regex::bytes::Regex;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::io::Read;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::LazyLock;
+
+/// Largest file read, in bytes.
+pub const FILE_MAX: u64 = 64 << 20;
+
+/// Bytes one stream may inflate to, whatever its ratio.
+pub const STREAM_MAX: u64 = 64 << 20;
+
+/// Bytes all of a document's streams may inflate to together.
+pub const DOCUMENT_MAX: u64 = 256 << 20;
+
+/// The reason a document with no text on any page gets.
+pub const NO_TEXT: &str = "pdf has no text layer (text in images is not read)";
+
+/// Opens no encrypted document: every one, even one with an empty user
+/// password, fails to open with it.
+const NOT_A_PASSWORD: &str = "\u{0}riskgrep: not a password\u{0}";
+
+/// Filter layers followed in one stream, as a filter array may name.
+const LAYERS_MAX: usize = 8;
+
+/// How far before a `stream` keyword its dictionary is looked for.
+const DICT_SPAN: usize = 1 << 20;
+
+pub struct Pdf;
+
+pub static PDF: Pdf = Pdf;
+
+impl Extractor for Pdf {
+    fn id(&self) -> &'static str {
+        "pdf"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn extract(
+        &self,
+        src: &dyn Source,
+        size: u64,
+        walk: &mut dyn Walk,
+    ) -> Result<(), ContainerError> {
+        if size > FILE_MAX {
+            return Err(ContainerError(format!(
+                "pdf larger than {} MiB not read",
+                FILE_MAX >> 20
+            )));
+        }
+        let data = src
+            .range(0, size)
+            .map_err(|_| ContainerError("pdf not readable".into()))?;
+        check_streams(&data, &*walk)?;
+        let doc = match catch_unwind(AssertUnwindSafe(|| {
+            Document::new_with_password(data, NOT_A_PASSWORD)
+        })) {
+            Ok(Ok(doc)) => doc,
+            Ok(Err(LoadPdfError::Decryption(_))) => {
+                return Err(ContainerError("encrypted pdf not read".into()))
+            }
+            Ok(Err(_)) | Err(_) => return Err(ContainerError("pdf structure not readable".into())),
+        };
+        let pages = doc.pages();
+        let n = pages.len();
+        let mut cache = InterpreterCache::new();
+        let mut regions = 0u64;
+        for (i, page) in pages.iter().enumerate() {
+            if walk.expired() {
+                walk.rest((n - i) as u64);
+                return Ok(());
+            }
+            let cap = usize::try_from(walk.bytes_left())
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            let drawn = catch_unwind(AssertUnwindSafe(|| {
+                let mut layer = TextLayer::new(cap);
+                let mut ctx = Context::new(
+                    Affine::IDENTITY,
+                    Rect::new(-1e9, -1e9, 1e9, 1e9),
+                    &cache,
+                    page.xref(),
+                    InterpreterSettings::default(),
+                );
+                interpret_page(page, &mut ctx, &mut layer);
+                layer.finish()
+            }));
+            let name = format!("page/{}", i + 1);
+            let flow = match drawn {
+                Ok(text) if text.trim().is_empty() => continue,
+                Ok(text) => walk.region(Region::Stored(&name), &mut text.as_bytes()),
+                Err(_) => {
+                    // The cache may hold state the panic left half-made.
+                    cache = InterpreterCache::new();
+                    let flow = walk.region(Region::Stored(&name), &mut &[][..]);
+                    walk.hidden(Hidden::PagesUnreadable);
+                    flow
+                }
+            };
+            regions += 1;
+            if flow == Flow::Stop {
+                walk.rest((n - i - 1) as u64);
+                return Ok(());
+            }
+        }
+        if regions == 0 {
+            return Err(ContainerError(NO_TEXT.into()));
+        }
+        Ok(())
+    }
+}
+
+// Streams, counted before the document is parsed.
+
+/// A `stream` keyword, not part of a longer word, with what may follow it
+/// before the data.
+static STREAM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?-u)(?:^|[^A-Za-z0-9_])stream[ \t]*(?:\r\n|\r|\n)?").expect("valid regex")
+});
+
+/// A name, without its slash.
+static NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?-u)/([^\x00\t\n\x0c\r /\[\]<>(){}%]+)").expect("valid regex"));
+
+/// An indirect reference.
+static REF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?-u)^[\x00\t\n\x0c\r ]*(\d+)[\x00\t\n\x0c\r ]+(\d+)[\x00\t\n\x0c\r ]+R")
+        .expect("valid regex")
+});
+
+/// An integer.
+static INT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?-u)^[\x00\t\n\x0c\r ]*(\d+)").expect("valid regex"));
+
+/// Inflate every stream in `data` as its filters ask, within the limits.
+fn check_streams(data: &[u8], walk: &dyn Walk) -> Result<(), ContainerError> {
+    let ratio = walk.stream_limits().ratio;
+    let mut total = 0u64;
+    for m in STREAM.find_iter(data) {
+        if walk.expired() {
+            return Err(ContainerError("timeout".into()));
+        }
+        let keyword = m.start() + usize::from(!data[m.start()..].starts_with(b"stream"));
+        let start = m.end();
+        let rest = &data[start..];
+        let dict = dictionary(data, keyword);
+        let by_keyword = find(rest, b"endstream").unwrap_or(rest.len());
+        let declared = dict
+            .and_then(|d| entry(d, b"Length"))
+            .and_then(|v| resolve(data, v))
+            .and_then(|v| int(&v))
+            .map_or(0, |n| n.min(rest.len()));
+        let encoded = by_keyword.max(declared);
+        let cap = (encoded as u64)
+            .saturating_mul(ratio)
+            .clamp(RATIO_FLOOR, STREAM_MAX);
+        let mut chains: Vec<Vec<Vec<u8>>> = vec![Vec::new()];
+        if let Some(value) = dict.and_then(|d| entry(d, b"Filter")) {
+            if let Some(v) = resolve(data, value) {
+                chains.push(names(&v));
+            }
+        }
+        let mut most = 0u64;
+        for chain in &chains {
+            match decode_chain(chain, rest, encoded, cap) {
+                Some(n) => most = most.max(n),
+                None if cap == STREAM_MAX => {
+                    return Err(ContainerError(format!(
+                        "pdf stream inflates past {} MiB",
+                        STREAM_MAX >> 20
+                    )))
+                }
+                None => {
+                    return Err(ContainerError(
+                        "pdf stream inflates past limits.container_ratio".into(),
+                    ))
+                }
+            }
+        }
+        total = total.saturating_add(most);
+        if total > DOCUMENT_MAX {
+            return Err(ContainerError(format!(
+                "pdf streams inflate past {} MiB",
+                DOCUMENT_MAX >> 20
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The dictionary just before the `stream` keyword at `keyword`, between
+/// its `<<` and `>>`.
+fn dictionary(data: &[u8], keyword: usize) -> Option<&[u8]> {
+    let from = keyword.saturating_sub(DICT_SPAN);
+    let before = &data[from..keyword];
+    let end = before
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace() && *b != 0)?;
+    if end == 0 || &before[end - 1..=end] != b">>" {
+        return None;
+    }
+    // Back to the matching `<<`; strings holding `<<` or `>>` can mislead
+    // this, which only changes which filters are tried.
+    let mut depth = 0usize;
+    let mut i = end + 1;
+    while i >= 2 {
+        match &before[i - 2..i] {
+            b">>" => {
+                depth += 1;
+                i -= 2;
+            }
+            b"<<" => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&before[i..end - 1]);
+                }
+                i -= 2;
+            }
+            _ => i -= 1,
+        }
+    }
+    None
+}
+
+/// The value of the top-level key `key` in a dictionary's inside, as written.
+fn entry<'a>(dict: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < dict.len() {
+        match dict[i] {
+            b'(' => i = skip_string(dict, i),
+            b'%' => {
+                while i < dict.len() && dict[i] != b'\n' && dict[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'<' if dict.get(i + 1) == Some(&b'<') => {
+                depth += 1;
+                i += 2;
+            }
+            b'>' if dict.get(i + 1) == Some(&b'>') => {
+                depth = depth.saturating_sub(1);
+                i += 2;
+            }
+            b'/' if depth == 0 => {
+                let m = NAME.find_at(dict, i).filter(|m| m.start() == i)?;
+                i = m.end();
+                if &dict[m.start() + 1..m.end()] == key {
+                    return Some(&dict[i..]);
+                }
+                // Skip the value, so a name inside it is never taken for a key.
+                i = skip_value(dict, i);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// The index just past the literal string starting at `i`.
+fn skip_string(s: &[u8], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    while i < s.len() {
+        match s[i] {
+            b'\\' => i += 1,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    s.len()
+}
+
+/// The index just past the value starting at or after `i`.
+fn skip_value(s: &[u8], mut i: usize) -> usize {
+    while i < s.len() && s[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let Some(&c) = s.get(i) else { return i };
+    match c {
+        b'(' => skip_string(s, i),
+        b'[' | b'<' => {
+            let (open, close) = if c == b'[' {
+                (b'[', b']')
+            } else {
+                (b'<', b'>')
+            };
+            let mut depth = 0usize;
+            while i < s.len() {
+                if s[i] == b'(' {
+                    i = skip_string(s, i);
+                    continue;
+                }
+                if s[i] == open {
+                    depth += 1;
+                } else if s[i] == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                i += 1;
+            }
+            i
+        }
+        b'/' => NAME.find_at(s, i).map_or(i + 1, |m| m.end()),
+        _ => {
+            if let Some(m) = REF.find(&s[i..]) {
+                return i + m.end();
+            }
+            while i < s.len() && !s[i].is_ascii_whitespace() && !b"/[<(".contains(&s[i]) {
+                i += 1;
+            }
+            i
+        }
+    }
+}
+
+/// A value as written, or the object an indirect reference names.
+fn resolve<'a>(data: &'a [u8], value: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+    let Some(c) = REF.captures(value) else {
+        let end = skip_value(value, 0);
+        return Some(Cow::Borrowed(&value[..end]));
+    };
+    let (num, gen) = (&c[1], &c[2]);
+    let pattern = format!(
+        r"(?-u)(?:^|[^0-9]){}[\x00\t\n\x0c\r ]+{}[\x00\t\n\x0c\r ]+obj",
+        std::str::from_utf8(num).ok()?,
+        std::str::from_utf8(gen).ok()?
+    );
+    let re = Regex::new(&pattern).ok()?;
+    // The last definition wins, as in an updated file.
+    let at = re.find_iter(data).last()?.end();
+    let end = skip_value(data, at);
+    Some(Cow::Owned(data[at..end].to_vec()))
+}
+
+fn int(value: &[u8]) -> Option<usize> {
+    let c = INT.captures(value)?;
+    std::str::from_utf8(&c[1]).ok()?.parse().ok()
+}
+
+fn names(value: &[u8]) -> Vec<Vec<u8>> {
+    NAME.captures_iter(value).map(|c| c[1].to_vec()).collect()
+}
+
+/// The most bytes any step of decoding `data` with `filters` produces, then
+/// inflating while the result looks like a zlib stream, or `None` past `cap`.
+/// Filters that end at a marker or the end of their data read up to `encoded`
+/// bytes; inflating reads to the end of the file, since a deflate stream
+/// ends by itself however much the file says it holds.
+fn decode_chain(filters: &[Vec<u8>], data: &[u8], encoded: usize, cap: u64) -> Option<u64> {
+    let mut cur: Cow<[u8]> = Cow::Borrowed(data);
+    let mut first = true;
+    let mut most = 0u64;
+    let mut layers = 0;
+    let mut steps = filters.iter().map(Vec::as_slice);
+    loop {
+        let step = steps
+            .next()
+            .or_else(|| looks_like_zlib(&cur).then_some(b"FlateDecode".as_slice()));
+        let Some(step) = step else { break };
+        layers += 1;
+        if layers > LAYERS_MAX {
+            break;
+        }
+        let input: &[u8] = if first && step != b"FlateDecode" && step != b"Fl" {
+            &cur[..encoded.min(cur.len())]
+        } else {
+            &cur
+        };
+        let mut out = Vec::new();
+        let over = match step {
+            b"FlateDecode" | b"Fl" => inflate(input, cap, &mut out),
+            b"LZWDecode" | b"LZW" => lzw(input, cap, &mut out),
+            b"RunLengthDecode" | b"RL" => run_length(input, cap, &mut out),
+            b"ASCIIHexDecode" | b"AHx" => {
+                ascii_hex(input, &mut out);
+                false
+            }
+            b"ASCII85Decode" | b"A85" => {
+                ascii_85(input, &mut out);
+                false
+            }
+            // Image filters, which content is never decoded with, and
+            // filters hayro does not know.
+            _ => break,
+        };
+        if over {
+            return None;
+        }
+        most = most.max(out.len() as u64);
+        cur = Cow::Owned(out);
+        first = false;
+    }
+    Some(most)
+}
+
+fn looks_like_zlib(b: &[u8]) -> bool {
+    b.len() >= 2 && b[0] & 0x0F == 8 && (u16::from(b[0]) << 8 | u16::from(b[1])) % 31 == 0
+}
+
+/// Inflate `input` into `out`, as a zlib stream or else raw deflate. True when
+/// it would produce more than `cap` bytes.
+fn inflate(input: &[u8], cap: u64, out: &mut Vec<u8>) -> bool {
+    // A read error ends the stream; what was read before it is kept.
+    let _ = ZlibDecoder::new(input).take(cap + 1).read_to_end(out);
+    if out.is_empty() {
+        let _ = DeflateDecoder::new(input).take(cap + 1).read_to_end(out);
+    }
+    out.len() as u64 > cap
+}
+
+/// LZW with early change, as PDF writes it by default.
+fn lzw(input: &[u8], cap: u64, out: &mut Vec<u8>) -> bool {
+    const NONE: u16 = u16::MAX;
+    let reset = || -> Vec<(u16, u8)> {
+        let mut t: Vec<(u16, u8)> = (0..=255u8).map(|b| (NONE, b)).collect();
+        t.extend([(NONE, 0), (NONE, 0)]);
+        t
+    };
+    let mut table = reset();
+    let (mut acc, mut nbits, mut width, mut pos) = (0u32, 0u32, 9u32, 0usize);
+    let mut prev: Option<u16> = None;
+    let mut s = Vec::new();
+    loop {
+        while nbits < width {
+            let Some(&b) = input.get(pos) else {
+                return false;
+            };
+            acc = (acc << 8) | u32::from(b);
+            pos += 1;
+            nbits += 8;
+        }
+        let code = ((acc >> (nbits - width)) & ((1 << width) - 1)) as u16;
+        nbits -= width;
+        acc &= (1 << nbits) - 1;
+        match code {
+            256 => {
+                table = reset();
+                width = 9;
+                prev = None;
+                continue;
+            }
+            257 => return false,
+            _ => {}
+        }
+        let string_of = |c: u16, s: &mut Vec<u8>| {
+            s.clear();
+            let mut c = c;
+            loop {
+                let (p, b) = table[usize::from(c)];
+                s.push(b);
+                if p == NONE {
+                    break;
+                }
+                c = p;
+            }
+            s.reverse();
+        };
+        if usize::from(code) < table.len() {
+            string_of(code, &mut s);
+        } else if usize::from(code) == table.len() {
+            let Some(p) = prev else { return false };
+            string_of(p, &mut s);
+            s.push(s[0]);
+        } else {
+            return false;
+        }
+        if (out.len() + s.len()) as u64 > cap {
+            return true;
+        }
+        out.extend_from_slice(&s);
+        if let Some(p) = prev {
+            if table.len() < 4096 {
+                table.push((p, s[0]));
+            }
+        }
+        prev = Some(code);
+        if table.len() + 1 >= 1 << width && width < 12 {
+            width += 1;
+        }
+    }
+}
+
+fn run_length(input: &[u8], cap: u64, out: &mut Vec<u8>) -> bool {
+    let mut i = 0;
+    while let Some(&l) = input.get(i) {
+        i += 1;
+        if l == 128 {
+            break;
+        }
+        let n = if l < 128 {
+            usize::from(l) + 1
+        } else {
+            257 - usize::from(l)
+        };
+        if (out.len() + n) as u64 > cap {
+            return true;
+        }
+        if l < 128 {
+            let end = (i + n).min(input.len());
+            out.extend_from_slice(&input[i..end]);
+            i = end;
+        } else {
+            let Some(&b) = input.get(i) else { break };
+            i += 1;
+            out.resize(out.len() + n, b);
+        }
+    }
+    false
+}
+
+fn ascii_hex(input: &[u8], out: &mut Vec<u8>) {
+    let mut high = None;
+    for &b in input {
+        if b == b'>' {
+            break;
+        }
+        let Some(v) = (b as char).to_digit(16) else {
+            continue;
+        };
+        let v = v as u8;
+        match high.take() {
+            None => high = Some(v),
+            Some(h) => out.push(h << 4 | v),
+        }
+    }
+    if let Some(h) = high {
+        out.push(h << 4);
+    }
+}
+
+fn ascii_85(input: &[u8], out: &mut Vec<u8>) {
+    let mut group = [0u8; 5];
+    let mut n = 0;
+    let word = |g: &[u8; 5]| g.iter().fold(0u64, |a, &d| a * 85 + u64::from(d)) as u32;
+    for &b in input {
+        match b {
+            b'~' => break,
+            b'z' if n == 0 => out.extend_from_slice(&[0; 4]),
+            b'!'..=b'u' => {
+                group[n] = b - b'!';
+                n += 1;
+                if n == 5 {
+                    out.extend_from_slice(&word(&group).to_be_bytes());
+                    n = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+    if n > 1 {
+        group[n..].fill(84);
+        out.extend_from_slice(&word(&group).to_be_bytes()[..n - 1]);
+    }
+}
+
+// The text layer.
+
+/// One glyph as drawn: where, how big, and the text it stands for.
+struct Placed {
+    x: f64,
+    y: f64,
+    /// Unit vector along the baseline.
+    dir: (f64, f64),
+    /// The em in device units.
+    em: f64,
+    key: u128,
+    /// Where the glyph's ink ends along the baseline, in ems; unknown for a
+    /// Type 3 glyph.
+    ink: Option<f64>,
+    run: u32,
+    text: (usize, usize),
+    space: bool,
+}
+
+/// A device that keeps only where glyphs are drawn and what they stand for.
+struct TextLayer {
+    glyphs: Vec<Placed>,
+    text: String,
+    cap: usize,
+    run: u32,
+    ink: HashMap<u128, f64>,
+}
+
+impl TextLayer {
+    fn new(cap: usize) -> Self {
+        TextLayer {
+            glyphs: Vec::new(),
+            text: String::new(),
+            cap,
+            run: 0,
+            ink: HashMap::new(),
+        }
+    }
+
+    /// The page's text: glyphs in drawing order, a line feed where the line
+    /// changes, and a space where the gap after a glyph is wider than its
+    /// advance. A glyph's advance is the smallest step seen after it inside
+    /// one string, or else where its ink ends plus a margin.
+    fn finish(self) -> String {
+        let mut step: HashMap<u128, f64> = HashMap::new();
+        for w in self.glyphs.windows(2) {
+            if let Some((along, across)) = offset(&w[0], &w[1]) {
+                if w[0].run == w[1].run && across.abs() < 0.1 && along > 0.0 {
+                    let s = step.entry(w[0].key).or_insert(along);
+                    *s = s.min(along);
+                }
+            }
+        }
+        let mut out = String::with_capacity(self.text.len() + self.glyphs.len() / 4);
+        for (i, g) in self.glyphs.iter().enumerate() {
+            if let Some(p) = i.checked_sub(1).map(|j| &self.glyphs[j]) {
+                match offset(p, g) {
+                    None => out.push('\n'),
+                    Some((along, across)) if across.abs() > 0.5 || along < -0.5 => {
+                        out.push('\n');
+                    }
+                    Some((along, _)) => {
+                        let ink = p.ink.map_or(0.5, |e| e + 0.08);
+                        let advance = step.get(&p.key).map_or(ink, |s| s.min(ink));
+                        if along - advance > 0.15 && !p.space && !g.space {
+                            out.push(' ');
+                        }
+                    }
+                }
+            }
+            out.push_str(&self.text[g.text.0..g.text.1]);
+        }
+        out
+    }
+}
+
+/// Where `g` sits from `p`, along `p`'s baseline and across it, in `p`'s ems;
+/// `None` when they run in different directions or have no size.
+fn offset(p: &Placed, g: &Placed) -> Option<(f64, f64)> {
+    if p.em <= 0.0 || g.em <= 0.0 || p.dir.0 * g.dir.0 + p.dir.1 * g.dir.1 < 0.99 {
+        return None;
+    }
+    let (dx, dy) = (g.x - p.x, g.y - p.y);
+    let along = (dx * p.dir.0 + dy * p.dir.1) / p.em;
+    let across = (dy * p.dir.0 - dx * p.dir.1) / p.em;
+    Some((along, across))
+}
+
+/// Where a glyph outline's ink ends, in ems (outlines are 1000 units to the em).
+fn ink_end(path: &BezPath) -> f64 {
+    let r = path.bounding_box();
+    if r.x1.is_finite() {
+        (r.x1 / 1000.0).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+impl<'a> Device<'a> for TextLayer {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+    fn pop_clip(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
+
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
+        self.run += 1;
+        for g in run.glyphs() {
+            if self.text.len() > self.cap {
+                return;
+            }
+            let [a, b, _, _, x, y] = (props.transform * g.transform()).as_coeffs();
+            let scale = a.hypot(b);
+            let (key, ink) = match &**g {
+                Glyph::Outline(o) => {
+                    let key = o.identifier().cache_key();
+                    let ink = *self.ink.entry(key).or_insert_with(|| ink_end(&o.outline()));
+                    (key, Some(ink))
+                }
+                Glyph::Type3(t) => (CacheKey::cache_key(&**t), None),
+            };
+            let start = self.text.len();
+            match g.as_unicode() {
+                Some(BfString::Char(c)) => self.text.push(c),
+                Some(BfString::String(s)) => self.text.push_str(&s),
+                None => self.text.push('\u{FFFD}'),
+            }
+            let text = (start, self.text.len());
+            let space = self.text[start..].chars().all(char::is_whitespace);
+            self.glyphs.push(Placed {
+                x,
+                y,
+                dir: if scale > 0.0 {
+                    (a / scale, b / scale)
+                } else {
+                    (1.0, 0.0)
+                },
+                em: scale * 1000.0,
+                key,
+                ink,
+                run: self.run,
+                text,
+                space,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lzw_decodes_the_example_in_the_pdf_reference() {
+        let mut out = Vec::new();
+        let input = [0x80, 0x0B, 0x60, 0x50, 0x22, 0x0C, 0x0C, 0x85, 0x01];
+        assert!(!lzw(&input, 1 << 20, &mut out));
+        assert_eq!(out, b"-----A---B");
+        out.clear();
+        assert!(lzw(&input, 4, &mut out), "past the cap");
+    }
+
+    #[test]
+    fn run_length_and_ascii_filters_decode() {
+        let mut out = Vec::new();
+        assert!(!run_length(
+            &[2, b'a', b'b', b'c', 254, b'x', 128],
+            100,
+            &mut out
+        ));
+        assert_eq!(out, b"abcxxx");
+        out.clear();
+        ascii_hex(b"41 42 4>", &mut out);
+        assert_eq!(out, b"AB@");
+        out.clear();
+        ascii_85(b"87cURD]j7BEbo80~>", &mut out);
+        assert_eq!(out, b"Hello world!");
+    }
+
+    #[test]
+    fn only_top_level_keys_are_read_from_a_dictionary() {
+        let d = b" /Length 5 /DecodeParms << /Filter /Decoy >> /Filter [/AHx /FlateDecode] ";
+        assert_eq!(entry(d, b"Length").and_then(int), Some(5));
+        let f = entry(d, b"Filter").unwrap();
+        assert_eq!(
+            names(&f[..skip_value(f, 0)]),
+            vec![b"AHx".to_vec(), b"FlateDecode".to_vec()]
+        );
+        let only_nested = b" /Length 5 /X << /Filter /FlateDecode >> ";
+        assert_eq!(entry(only_nested, b"Filter"), None);
+    }
+}

@@ -22,6 +22,7 @@ use std::path::Path;
 use std::time::Instant;
 
 pub mod gzip;
+pub mod pdf;
 pub mod sqlite;
 pub mod tar;
 pub mod zip;
@@ -96,7 +97,8 @@ pub fn extractor(kind: ContainerKind) -> Option<&'static dyn Extractor> {
         ContainerKind::Tar => Some(&tar::TAR),
         ContainerKind::Gzip => Some(&gzip::GZIP),
         ContainerKind::Sqlite => Some(&sqlite::SQLITE),
-        ContainerKind::SevenZ | ContainerKind::Pdf | ContainerKind::Compressed(_) => None,
+        ContainerKind::Pdf => Some(&pdf::PDF),
+        ContainerKind::SevenZ | ContainerKind::Compressed(_) => None,
     }
 }
 

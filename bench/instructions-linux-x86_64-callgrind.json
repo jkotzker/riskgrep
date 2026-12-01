@@ -1,5 +1,6 @@
 {
   "claude_read_cached": 10817329,
+  "claude_read_pdf_uncached": 1,
   "claude_read_tar_gz_uncached": 211453050,
   "claude_read_uncached": 52326653,
   "claude_read_zip_uncached": 226945030,
