@@ -13,7 +13,10 @@ use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 
 /// The fingerprint of each location of a `low_entropy` rule's evidence, the
-/// same for every match, so nothing derived from the matched bytes is kept.
+/// same for every match, so no digest of a matched value is kept. The
+/// evidence cache is still keyed by a digest of the whole file content (and
+/// location-free evidence carries one), which for a small or templated file
+/// can be as guessable as the value it holds (#38).
 pub const LOW_ENTROPY_PLACEHOLDER: [u8; 32] = [0; 32];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

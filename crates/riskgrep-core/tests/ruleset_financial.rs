@@ -387,7 +387,8 @@ fn the_cache_holds_no_digest_of_a_low_entropy_match() {
             "the cache holds a digest of the {what}"
         );
     }
-    // A cached run reports the same findings.
+    // A second run is answered from the cache (a hit needs no rules
+    // bundle) and reports the same findings.
     let cfg = Config {
         categories: Some(vec![
             Category("financial".into()),
@@ -397,5 +398,6 @@ fn the_cache_holds_no_digest_of_a_low_entropy_match() {
     };
     let mut g = RiskGrep::with_cache_dir(cfg, None, Some(cache.path().into())).unwrap();
     let again = g.scan_paths(&[path]);
+    assert!(!g.bundle_loaded(), "the second scan was not a cache hit");
     assert_eq!(rules(&again.targets[0].evidence), fired);
 }

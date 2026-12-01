@@ -34,12 +34,12 @@ fn ruleset_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// `id`, `categories`, and `enabled_by_default` (default `true`) of the
-/// ruleset in `dir`, which the library also reads at run time when it
-/// assembles the ruleset; a unit test checks the two agree.
 /// A manifest's `id`, `categories`, and `enabled_by_default`.
 type ManifestFields = (String, Vec<String>, bool);
 
+/// `id`, `categories`, and `enabled_by_default` (default `true`) of the
+/// ruleset in `dir`, which the library also reads at run time when it
+/// assembles the ruleset; a unit test checks the two agree.
 fn manifest_fields(dir: &Path) -> ManifestFields {
     let text = fs::read_to_string(dir.join("ruleset.toml")).expect("read ruleset.toml");
     let t: toml::Table = toml::from_str(&text).expect("parse ruleset.toml");
