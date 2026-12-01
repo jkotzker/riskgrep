@@ -1,9 +1,9 @@
 {
-  "claude_read_cached": 10817329,
-  "claude_read_tar_gz_uncached": 211453050,
-  "claude_read_uncached": 52326653,
-  "claude_read_zip_uncached": 226945030,
-  "git_pre_commit_20_files": 366096223,
-  "scan_stdin_1mb": 214764353,
-  "scan_stdin_4kb": 50336183
+  "claude_read_cached": 10961623,
+  "claude_read_tar_gz_uncached": 211561394,
+  "claude_read_uncached": 52417027,
+  "claude_read_zip_uncached": 226948855,
+  "git_pre_commit_20_files": 366307022,
+  "scan_stdin_1mb": 211436295,
+  "scan_stdin_4kb": 47058313
 }
