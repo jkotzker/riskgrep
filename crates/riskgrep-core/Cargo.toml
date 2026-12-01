@@ -27,6 +27,7 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 globset = "0.4"
 getrandom = "0.4"
 tar = { version = "0.4.46", default-features = false }
+hayro-interpret = "0.9.0"
 # The `agent` feature's dependencies.
 ignore = { version = "0.4", optional = true }
 glob = { version = "0.3.4", optional = true }

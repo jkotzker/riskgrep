@@ -121,6 +121,18 @@ fn zip_fixture() -> Vec<u8> {
     riskgrep_core::synth::zip(&borrowed(&archive_members()))
 }
 
+/// Pages of the `claude_read_pdf_uncached` document.
+const PDF_PAGES: usize = 20;
+
+/// A PDF of [`PDF_PAGES`] pages of filler text, about 64 KiB of text in all.
+fn pdf_fixture() -> Vec<u8> {
+    let pages: Vec<String> = (0..PDF_PAGES)
+        .map(|i| filler((64 << 10) / PDF_PAGES, 300 + i))
+        .collect();
+    let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+    riskgrep_core::synth::pdf(&pages)
+}
+
 /// A gzip-compressed tar of [`archive_members`].
 fn tar_gz_fixture() -> Vec<u8> {
     let tar = riskgrep_core::synth::tar(&borrowed(&archive_members()));
@@ -366,7 +378,7 @@ fn hook_input(tool_cwd: &Path, file: &Path) -> String {
 
 /// The cases, in run order. Every case in `bench/targets.toml` must be here,
 /// and nothing else (`cases_match_targets` checks it).
-pub(crate) const CASE_NAMES: [&str; 7] = [
+pub(crate) const CASE_NAMES: [&str; 8] = [
     "claude_read_cached",
     "claude_read_uncached",
     "claude_read_zip_uncached",
@@ -374,6 +386,7 @@ pub(crate) const CASE_NAMES: [&str; 7] = [
     "scan_stdin_4kb",
     "scan_stdin_1mb",
     "git_pre_commit_20_files",
+    "claude_read_pdf_uncached",
 ];
 
 /// One benchmark case: a release binary run in `cwd` with `args`, standard
@@ -463,22 +476,26 @@ pub(crate) fn prepare(build: bool) -> Result<Prepared, String> {
     let read_uncached = b.work.join("uncached.rs");
     let read_zip = b.work.join("uncached.zip");
     let read_tar_gz = b.work.join("uncached.tar.gz");
+    let read_pdf = b.work.join("uncached.pdf");
     let stdin_4k = b.work.join("stdin-4kb.txt");
     let stdin_1m = b.work.join("stdin-1mb.txt");
     fs::write(&read_cached, filler(8 * 1024, 2)).map_err(|e| e.to_string())?;
     fs::write(&read_uncached, filler(64 * 1024, 3)).map_err(|e| e.to_string())?;
     fs::write(&read_zip, zip_fixture()).map_err(|e| e.to_string())?;
     fs::write(&read_tar_gz, tar_gz_fixture()).map_err(|e| e.to_string())?;
+    fs::write(&read_pdf, pdf_fixture()).map_err(|e| e.to_string())?;
     fs::write(&stdin_4k, filler(4 * 1024, 4)).map_err(|e| e.to_string())?;
     fs::write(&stdin_1m, filler(1024 * 1024, 5)).map_err(|e| e.to_string())?;
     let hook_cached = b.out.join("hook-cached.json");
     let hook_uncached = b.out.join("hook-uncached.json");
     let hook_zip = b.out.join("hook-zip.json");
     let hook_tar_gz = b.out.join("hook-tar-gz.json");
+    let hook_pdf = b.out.join("hook-pdf.json");
     fs::write(&hook_cached, hook_input(&b.work, &read_cached)).map_err(|e| e.to_string())?;
     fs::write(&hook_uncached, hook_input(&b.work, &read_uncached)).map_err(|e| e.to_string())?;
     fs::write(&hook_zip, hook_input(&b.work, &read_zip)).map_err(|e| e.to_string())?;
     fs::write(&hook_tar_gz, hook_input(&b.work, &read_tar_gz)).map_err(|e| e.to_string())?;
+    fs::write(&hook_pdf, hook_input(&b.work, &read_pdf)).map_err(|e| e.to_string())?;
 
     let git = |args: &[&str]| -> Result<(), String> {
         let mut c = Command::new("git");
@@ -568,6 +585,14 @@ pub(crate) fn prepare(build: bool) -> Result<Prepared, String> {
             &b.riskgrep,
             &["git", "pre-commit"],
             None,
+            true,
+        ),
+        case(
+            CASE_NAMES[7],
+            &b.work,
+            &b.claude,
+            &[],
+            Some(&hook_pdf),
             true,
         ),
     ];
@@ -749,6 +774,22 @@ mod tests {
             total <= 1 << 20 && total > (1 << 20) - ZIP_MEMBERS * 256,
             "{total}"
         );
+        assert!(x.members.iter().all(|m| m.text));
+    }
+
+    #[test]
+    fn pdf_fixture_is_read_whole_within_the_container_limits() {
+        use riskgrep_core::classify::Limits;
+        let z = pdf_fixture();
+        let x = riskgrep_core::container::extract(
+            &riskgrep_core::container::pdf::PDF,
+            &&z[..],
+            z.len() as u64,
+            &Limits::default(),
+            Instant::now() + Duration::from_secs(60),
+        );
+        assert_eq!(x.status(), riskgrep_core::TargetStatus::Scanned);
+        assert_eq!(x.members.len(), PDF_PAGES);
         assert!(x.members.iter().all(|m| m.text));
     }
 

@@ -18,6 +18,10 @@ p95_ms = 25.0
 description = "riskgrep-claude Read, uncached .tar.gz of 100 text members, about 1 MiB uncompressed (evidence cache wiped before each run)"
 p95_ms = 25.0
 
+[case.claude_read_pdf_uncached]
+description = "riskgrep-claude Read, uncached PDF of 20 pages, about 64 KiB of text (evidence cache wiped before each run)"
+p95_ms = 50.0
+
 [case.scan_stdin_4kb]
 description = "riskgrep scan - with 4 KB on standard input"
 p95_ms = 15.0
