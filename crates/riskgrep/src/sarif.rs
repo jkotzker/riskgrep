@@ -436,15 +436,17 @@ struct Artifacts {
 }
 
 impl Artifacts {
+    /// The index of the artifact `key` names under `parent`: a target's URI,
+    /// or a member's name as written.
     fn add(
         &mut self,
         parent: Option<usize>,
-        uri: &str,
+        key: &str,
         new: impl FnOnce() -> Map<String, Value>,
     ) -> usize {
         *self
             .index
-            .entry((parent, uri.to_string()))
+            .entry((parent, key.to_string()))
             .or_insert_with(|| {
                 self.list.push(Value::Object(new()));
                 self.list.len() - 1
@@ -452,24 +454,34 @@ impl Artifacts {
     }
 
     /// Add the member at `member`, a path as in [`Evidence::member`], and the
-    /// nested archives holding it; its URI and index.
+    /// nested archives holding it; its URI and index. Members are told apart
+    /// by the names as written, since the name a stored member is written for
+    /// can be one the scanner gives (`comment!`).
     fn add_member(&mut self, archive: usize, t: &TargetReport, member: &str) -> (String, usize) {
         let mut parent = archive;
         let mut uri = String::new();
-        let parts = member_parts(member);
-        for (i, part) in parts.iter().enumerate() {
-            uri = member_uri(part);
-            parent = self.add(Some(parent), &uri, || {
+        let parts = split_member(member);
+        for (i, &written) in parts.iter().enumerate() {
+            let name = unescape_name(written);
+            uri = member_uri(&name);
+            parent = self.add(Some(parent), written, || {
                 let mut a = object([
                     ("location", json!({"uri": uri})),
                     ("parentIndex", json!(parent)),
                 ]);
+                let mut properties = Map::new();
+                if name != written {
+                    properties.insert("writtenName".into(), json!(written));
+                }
                 let listed = (i + 1 == parts.len())
                     .then_some(t.container.as_ref())
                     .flatten()
                     .and_then(|c| c.listed.iter().find(|m| m.path == member));
                 if let Some(m) = listed {
-                    a.insert("properties".into(), json!({"scores": scores(&m.scores)}));
+                    properties.insert("scores".into(), scores(&m.scores));
+                }
+                if !properties.is_empty() {
+                    a.insert("properties".into(), Value::Object(properties));
                 }
                 a
             });
@@ -488,14 +500,12 @@ fn member_uri(name: &str) -> String {
     }
 }
 
-/// The names along a member path, outermost archive first, undoing
-/// [`riskgrep_core::container::escape_name`] (control characters stay escaped,
-/// as the report shows them). `!/` joins names; a `!/` inside a name is
-/// written `!!/`, and a name ending in `!` gets one more. So `!/` after any
-/// other character separates two names, and `!!/` is part of one. A longer run
+/// The names along a member path, outermost archive first, as written. `!/`
+/// joins names, and a `!/` inside a name is written `!!/`, so `!/` after any
+/// other character separates two names and `!!/` is part of one. A longer run
 /// of `!` is written both by a name holding one and by an archive whose name
 /// ends in `!`; it is read as part of a name.
-fn member_parts(member: &str) -> Vec<String> {
+fn split_member(member: &str) -> Vec<&str> {
     let b = member.as_bytes();
     let mut parts = Vec::new();
     let mut from = 0;
@@ -506,12 +516,17 @@ fn member_parts(member: &str) -> Vec<String> {
         }
     }
     parts.push(&member[from..]);
-    parts.into_iter().map(unescape_name).collect()
+    parts
 }
 
+/// The name `written` stands for, undoing
+/// [`riskgrep_core::container::escape_name`] (control characters stay escaped,
+/// as the report shows them). A stored name ending in `!` is written with one
+/// more, so with two or more; the names the scanner gives comments and unused
+/// database space end in exactly one and are as written.
 fn unescape_name(written: &str) -> String {
     let mut name = written.replace("!!/", "!/");
-    if name.ends_with('!') {
+    if name.ends_with("!!") {
         name.pop();
     }
     name
@@ -591,7 +606,17 @@ mod schema;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use riskgrep_core::container::escape_name;
+    use riskgrep_core::container::sqlite::UNUSED_MEMBER;
+    use riskgrep_core::container::{escape_name, COMMENT_MEMBER, ENTRY_COMMENT};
+    use std::collections::BTreeSet;
+
+    /// The names along a member path.
+    fn member_parts(member: &str) -> Vec<String> {
+        split_member(member)
+            .into_iter()
+            .map(unescape_name)
+            .collect()
+    }
 
     /// Members as the report writes them: each name escaped, joined by `!/`.
     fn joined(names: &[&str]) -> String {
@@ -642,32 +667,67 @@ mod tests {
         }
     }
 
+    /// The names the scanner gives comments and unused database space end in
+    /// one `!`, which no stored name is written with.
+    #[test]
+    fn the_scanners_own_member_names_are_kept() {
+        let entry = format!("{}{ENTRY_COMMENT}", escape_name("x.txt", 0));
+        for name in [COMMENT_MEMBER, entry.as_str(), UNUSED_MEMBER] {
+            assert_eq!(member_parts(name), [name]);
+            assert_eq!(member_parts(&format!("in.zip!/{name}")), ["in.zip", name]);
+        }
+    }
+
+    #[test]
+    fn a_stored_name_and_the_scanners_own_stay_apart() {
+        let t = target(Vec::new());
+        let mut artifacts = Artifacts::default();
+        let members = [
+            COMMENT_MEMBER.to_string(),
+            escape_name("comment", 0),
+            // A stored member named as the archive comment is.
+            escape_name(COMMENT_MEMBER, 0),
+        ];
+        let indices: BTreeSet<usize> = members
+            .iter()
+            .map(|m| artifacts.add_member(0, &t, m).1)
+            .collect();
+        assert_eq!(indices.len(), 3);
+        for (i, a) in artifacts.list.iter().enumerate() {
+            assert!(!artifacts.list[..i].contains(a), "{a} repeats");
+        }
+    }
+
+    fn target(evidence: Vec<Evidence>) -> TargetReport {
+        TargetReport {
+            target: "a.txt".into(),
+            status: TargetStatus::Scanned,
+            scores: BTreeMap::from([(Category("secret".into()), 95.0)]),
+            evidence,
+            suppressed: 0,
+            text: true,
+            container: None,
+            read_failed: false,
+            path_allowlisted: false,
+        }
+    }
+
     #[test]
     fn findings_without_loaded_rules_have_no_rule_index() {
         let report = Report::from_targets(
             "0.0.0",
             "bundle",
-            vec![TargetReport {
-                target: "a.txt".into(),
-                status: TargetStatus::Scanned,
-                scores: BTreeMap::from([(Category("secret".into()), 95.0)]),
-                evidence: vec![Evidence {
-                    rule: "some_rule".into(),
-                    category: Category("secret".into()),
-                    weight: 95.0,
-                    count: 1,
-                    locations: vec![],
-                    shape: vec![],
-                    fingerprints: vec![],
-                    line_complete: false,
-                    member: None,
-                }],
-                suppressed: 0,
-                text: true,
-                container: None,
-                read_failed: false,
-                path_allowlisted: false,
-            }],
+            vec![target(vec![Evidence {
+                rule: "some_rule".into(),
+                category: Category("secret".into()),
+                weight: 95.0,
+                count: 1,
+                locations: vec![],
+                shape: vec![],
+                fingerprints: vec![],
+                line_complete: false,
+                member: None,
+            }])],
         );
         let thresholds = BTreeMap::new();
         let cx = Context {
