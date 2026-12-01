@@ -500,10 +500,33 @@ fn an_archive_with_absolute_offsets_behind_other_bytes_is_partial() {
 }
 
 #[test]
-fn a_large_prefix_is_not_searched_past_the_directory_budget() {
+fn a_large_prefix_ahead_of_a_directory_that_ends_at_the_end_record_is_partial() {
     let d = tempfile::tempdir().unwrap();
     let inner = synth::zip(&[("config.ini", aws_file(31))]);
+    // More than the directory budget, with offsets relative to the
+    // archive: the directory is found from its size in the end record,
+    // without searching the bytes ahead of it.
     let z = behind_unlisted_entry(&vec![0u8; 9 << 20], &inner, false);
+    let ahead = z.len() - inner.len();
+    let p = write(d.path(), "padded.zip", &z);
+    let t = only(&scan(&mut scanner(), &p)).clone();
+    assert_eq!(
+        partial(&t),
+        format!("{ahead} bytes outside the listed members not read")
+    );
+    assert_eq!(t.scores[&secret()], 95.0, "the listed member is read");
+}
+
+#[test]
+fn a_large_prefix_is_not_searched_past_the_directory_budget() {
+    let d = tempfile::tempdir().unwrap();
+    let inner = synth::zip(&[("config.ini", aws_file(33))]);
+    let mut z = behind_unlisted_entry(&vec![0u8; 9 << 20], &inner, false);
+    // Bytes between the directory and the end record: the directory no
+    // longer ends where the size in the end record puts it, so finding it
+    // means searching forward through the prefix.
+    let end = *headers(&z, b"PK\x05\x06").last().unwrap();
+    z.splice(end..end, [0u8; 16]);
     let p = write(d.path(), "padded.zip", &z);
     let t = only(&scan(&mut scanner(), &p)).clone();
     assert_eq!(

@@ -244,11 +244,14 @@ impl Extractor for Zip {
                 reader,
             )
         };
-        // Detecting the offset reads every byte before the end record, so
-        // it is tried only when the directory is not where the end record
-        // says, and then within what is left of the same budget. Bytes
-        // ahead of the archive are covered by no member, so such an archive
-        // is never `scanned`.
+        // Detecting the offset is tried only when the directory is not
+        // where the end record says, and within what is left of the same
+        // budget. It reads only the directory when the directory ends where
+        // the end record starts (the size the end record gives says where
+        // it begins); otherwise it searches forward from the stated offset
+        // through every byte before the end record. Bytes ahead of the
+        // archive are covered by no member, so such an archive is never
+        // `scanned`.
         let opened = open(zip::read::ArchiveOffset::Known(0))
             .or_else(|_| open(zip::read::ArchiveOffset::Detect));
         let mut zip = match opened {
