@@ -75,7 +75,15 @@ The `financial` category is off by default; the evaluation enables it (`categori
 | OSS FP per 1,000, secret | 32/55,882 (0.57); 15 known findings excluded | ≤ 1 | met |
 | OSS FP per 1,000, biometric | 5/55,882 (0.09); all score 60 or 70 (ask), none reaches 75 | ≤ 1 | met |
 
-`baseline-metrics.json` holds these numbers.
+| Recall, financial formats (2026-12-01) | 280/280 (100%), every format 20/20 | 100% | met |
+| Synthetic FP per 1,000, financial (2026-12-01) | 0/455 (0.0) | ≤ 1 | met |
+| OSS FP per 1,000, financial (2026-12-01) | 0/55,902 (0.0); 16 files carry financial evidence, all below 60: 15 bare card numbers in test data and source (25 or 40) and 1 account-number label in an MDN page (45) | ≤ 1 | met |
+
+`baseline-metrics.json` holds these numbers. The 2026-12-01 run left the secret and biometric metrics unchanged.
+
+### Published test numbers (2026-12-01)
+
+The financial rules drop the payment networks' published test card numbers and published example IBANs (`stopwords/financial_core_published_examples.txt`). Measured both ways: with the list, the probe of those values scores 0 in all 10 files; a copy of the ruleset with an empty list, run over the same OSS corpus with `riskgrep scan --no-cache` on each repository's tracked files, found the same 16 files with financial evidence and none flagged, so no published value is in the corpus in a form the rules match. The corpus holds no payment library, so this measures nothing about such code; a labelled published number scores 88.8 without the list and 0 with it.
 
 ### Probes (not gated)
 
