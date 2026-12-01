@@ -4,7 +4,7 @@ use crate::cli::{threshold_map, BaselineArgs, Format, OnError, ScanArgs, Switch}
 use crate::{sarif, text, CliError};
 use riskgrep_core::config::{self, Config, Mode, Overrides};
 use riskgrep_core::model::meets_threshold;
-use riskgrep_core::scanner::resolve_rulesets;
+use riskgrep_core::scanner::{available_categories, resolve_rulesets};
 use riskgrep_core::suppress::{Baseline, IgnoreRules};
 use riskgrep_core::{Category, Report, RiskGrep, TargetStatus};
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,15 +56,22 @@ pub fn load_config(overrides: Overrides) -> Result<(Config, Option<PathBuf>), Cl
     Ok((cfg, root))
 }
 
-/// Category names scored by the rulesets this configuration enables, ignoring
-/// any category filter.
+/// Category names scored by the rulesets this configuration can enable,
+/// ignoring any category filter: the rulesets `rulesets` names, or when it
+/// names none every available ruleset, whether or not it is on by default,
+/// so `--category` can name a category that is off by default.
 fn known_categories(cfg: &Config, root: Option<&Path>) -> Result<BTreeSet<String>, CliError> {
-    let mut all = cfg.clone();
-    all.categories = None;
     let cwd = std::env::current_dir().ok();
     let base = root.map(Path::to_path_buf).or(cwd);
-    let sets = resolve_rulesets(&all, base.as_deref())?;
-    Ok(sets
+    if cfg.rulesets.is_empty() {
+        return Ok(available_categories(cfg, base.as_deref())?
+            .into_iter()
+            .map(|c| c.0)
+            .collect());
+    }
+    let mut named = cfg.clone();
+    named.categories = None;
+    Ok(resolve_rulesets(&named, base.as_deref())?
         .iter()
         .flat_map(|r| r.categories.iter().map(|c| c.0.clone()))
         .collect())
@@ -294,6 +301,18 @@ pub fn baseline(a: BaselineArgs) -> Result<i32, CliError> {
     let report = rg.scan_paths(&paths);
     let b = Baseline::create(&report.targets, |t| relative_to(base.as_deref(), t))?;
     b.save(&out)?;
+    let left_out: usize = report
+        .targets
+        .iter()
+        .flat_map(|t| &t.evidence)
+        .filter(|e| e.low_entropy)
+        .map(|e| e.locations.len().max(1))
+        .sum();
+    if left_out > 0 {
+        eprintln!(
+            "riskgrep: {left_out} finding(s) of rules marked low_entropy (such as card, IBAN, routing, and account numbers) are not in the baseline: their values have few possible forms, so a fingerprint could reveal them; they are reported on every scan"
+        );
+    }
     if report.summary.unscanned > 0 {
         eprintln!(
             "riskgrep: {} target(s) could not be scanned and are not in the baseline",

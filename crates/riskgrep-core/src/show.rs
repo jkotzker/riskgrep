@@ -349,8 +349,12 @@ pub fn parse_lines(s: &str) -> Result<(u64, u64), String> {
 /// are off whatever the `path_allowlist` setting: a rule that skips a path
 /// (gitleaks' global allowlist skips `node_modules/`) would leave its
 /// matches there unmasked.
+///
+/// Every available ruleset is named, so the rulesets that are off by default
+/// (`enabled_by_default = false`) mask their matches too. Should listing them
+/// fail, the list stays empty and the scan reports the same error.
 fn scan_config(cfg: &ShowConfig, text_max: u64) -> Config {
-    Config {
+    let mut c = Config {
         path_allowlist: false,
         extra_ruleset_dirs: cfg.extra_ruleset_dirs.clone(),
         limits: Limits {
@@ -360,7 +364,11 @@ fn scan_config(cfg: &ShowConfig, text_max: u64) -> Config {
         },
         no_cache: true,
         ..Config::default()
+    };
+    if let Ok(all) = crate::scanner::available_rulesets(&c, None) {
+        c.rulesets = all.into_iter().map(|r| r.id).collect();
     }
+    c
 }
 
 /// Show the file at `path`, masked. `cache_dir` holds compiled rules

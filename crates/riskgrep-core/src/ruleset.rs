@@ -35,6 +35,11 @@ pub struct Ruleset {
     pub licence: String,
     pub description: String,
     pub categories: Vec<Category>,
+    /// Manifest `enabled_by_default` (default `true`): whether a run that
+    /// names neither categories nor rulesets enables this ruleset. A ruleset
+    /// that is off by default runs only when its id is in `rulesets` or one
+    /// of its categories is in `categories`.
+    pub enabled_by_default: bool,
     /// `(file name, source text)`, sorted by file name. Built-in sources
     /// borrow the embedded text.
     pub sources: Vec<(String, Cow<'static, str>)>,
@@ -57,6 +62,12 @@ struct Manifest {
     licence: String,
     description: String,
     categories: Vec<String>,
+    #[serde(default = "enabled")]
+    enabled_by_default: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl Ruleset {
@@ -159,6 +170,7 @@ impl Ruleset {
             licence: m.licence,
             description: m.description,
             categories: m.categories.into_iter().map(Category).collect(),
+            enabled_by_default: m.enabled_by_default,
             sources,
             stopwords,
             digest,
@@ -214,22 +226,55 @@ fn build_digest(name: &str) -> Option<[u8; 32]> {
         .map(|(_, digest)| *digest)
 }
 
-/// Rulesets embedded from the crate's `rulesets/` directory: every
-/// subdirectory that contains a `ruleset.toml`. Their digests come from the
-/// build script, so nothing is hashed here.
-pub fn builtin_rulesets() -> Vec<Ruleset> {
-    let mut out: Vec<Ruleset> = BUILTIN
-        .dirs()
-        .filter(|dir| dir.get_file(dir.path().join("ruleset.toml")).is_some())
-        .filter_map(|dir| {
-            let name = dir.path().to_str().unwrap_or_default();
-            let digest = build_digest(name)
-                .unwrap_or_else(|| panic!("embedded ruleset {name} has no build-time digest"));
-            embedded(dir, Some(digest))
+/// The manifest of an embedded ruleset, read without assembling the ruleset
+/// (its sources and stopword lists), so a run can decide which rulesets to
+/// build: assembling one costs more than reading its manifest, most of all
+/// for long stopword lists.
+#[derive(Debug, Clone)]
+pub struct BuiltinManifest {
+    pub id: String,
+    pub categories: Vec<Category>,
+    pub enabled_by_default: bool,
+    dir: &'static Dir<'static>,
+}
+
+impl BuiltinManifest {
+    /// Assemble the ruleset this manifest belongs to.
+    pub fn load(&self) -> Ruleset {
+        let name = self.dir.path().to_str().unwrap_or_default();
+        let digest = build_digest(name)
+            .unwrap_or_else(|| panic!("embedded ruleset {name} has no build-time digest"));
+        embedded(self.dir, Some(digest))
+            .unwrap_or_else(|| panic!("embedded ruleset {name} has no manifest"))
+    }
+}
+
+/// The manifests of the embedded rulesets, sorted by id. The fields come
+/// from the build script, so no manifest is parsed here.
+pub fn builtin_manifests() -> Vec<BuiltinManifest> {
+    let mut out: Vec<BuiltinManifest> = BUILTIN_MANIFESTS
+        .iter()
+        .map(|&(name, id, cats, enabled)| BuiltinManifest {
+            id: id.to_string(),
+            categories: cats.iter().map(|c| Category((*c).to_string())).collect(),
+            enabled_by_default: enabled,
+            dir: BUILTIN
+                .get_dir(name)
+                .unwrap_or_else(|| panic!("embedded ruleset {name} is not embedded")),
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
+}
+
+/// Rulesets embedded from the crate's `rulesets/` directory: every
+/// subdirectory that contains a `ruleset.toml`. Their digests come from the
+/// build script, so nothing is hashed here.
+pub fn builtin_rulesets() -> Vec<Ruleset> {
+    builtin_manifests()
+        .iter()
+        .map(BuiltinManifest::load)
+        .collect()
 }
 
 /// The test cases of one embedded ruleset directory, as raw bytes.
@@ -271,10 +316,26 @@ mod tests {
         let files = builtin_test_files();
         let mut dirs: Vec<&str> = files.iter().map(|f| f.dir).collect();
         dirs.sort();
-        assert_eq!(dirs, ["biometric-embeddings", "secrets-core"]);
+        assert_eq!(
+            dirs,
+            ["biometric-embeddings", "financial-core", "secrets-core"]
+        );
         assert!(files
             .iter()
             .all(|f| f.manifest.is_some() && !f.tests.is_empty()));
+    }
+
+    #[test]
+    fn manifests_describe_the_rulesets_they_load() {
+        let manifests = builtin_manifests();
+        let rulesets = builtin_rulesets();
+        assert_eq!(manifests.len(), rulesets.len());
+        for (m, r) in manifests.iter().zip(&rulesets) {
+            assert_eq!(m.id, r.id);
+            assert_eq!(m.categories, r.categories);
+            assert_eq!(m.enabled_by_default, r.enabled_by_default);
+            assert_eq!(m.load(), *r);
+        }
     }
 
     #[test]

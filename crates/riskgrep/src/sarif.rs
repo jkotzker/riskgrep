@@ -726,6 +726,7 @@ mod tests {
                 shape: vec![],
                 fingerprints: vec![],
                 line_complete: false,
+                low_entropy: false,
                 member: None,
             }])],
         );

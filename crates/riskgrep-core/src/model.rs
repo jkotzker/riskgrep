@@ -106,7 +106,10 @@ pub struct Evidence {
     /// One BLAKE3 digest per location: of the matched bytes, or, for rules
     /// decided by a whole-content post-processor (tensor headers), of all
     /// the bytes scanned. Location-free evidence (path and condition-only
-    /// rules) carries one digest of all the bytes scanned. Never serialized.
+    /// rules) carries one digest of all the bytes scanned. A `low_entropy`
+    /// rule's locations each carry [`crate::engine::LOW_ENTROPY_PLACEHOLDER`]
+    /// instead, so no digest of its few possible values is kept. Never
+    /// serialized.
     #[serde(skip)]
     pub fingerprints: Vec<[u8; 32]>,
     /// The rule is marked `line_complete`: every match of it gets its own
@@ -115,6 +118,11 @@ pub struct Evidence {
     /// rule metadata when the target is scored; never stored.
     #[serde(skip)]
     pub line_complete: bool,
+    /// The rule is marked `low_entropy`: its matches can take few values, so
+    /// [`crate::suppress::Baseline::create`] leaves this evidence out. Set
+    /// from the rule metadata when the target is scored; never stored.
+    #[serde(skip)]
+    pub low_entropy: bool,
     /// For evidence found in a container member: the member's path inside
     /// the container (`config/.env`, nested `inner.zip!/x`). Its locations
     /// are offsets and lines in that member. Absent for evidence about the

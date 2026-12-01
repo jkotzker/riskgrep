@@ -94,6 +94,26 @@ RiskGrep scores files with rules and simple structural checks, not with a model 
 - **Why:** each rule matches a documented or observed layout; looser matching would flag ordinary CSV files, lists of identifiers, and documentation. The Chrome, Apple Passwords, 1PIF, Dashlane, and Proton Pass JSON layouts come from observed exports and open-source importers, not from vendor documentation; each rule's comment names its source.
 - **How it shows up:** the export, seed, and recovery-code rules score 95 or 90 (deny or near deny in the Claude Code hook), so a documentation page that quotes an example in the same layout can be flagged. Encrypted vaults score 85, which asks in the Claude Code hook and blocks a commit in the git hook. Key-file and credential-file names (`id_ed25519`, `.env`, `.aws/credentials`, `.netrc`, and others in `paths.yar`) score 80 whatever the file holds, so an empty or template-like `.env` file is flagged too; `.env.example` and `.env.sample` are not. A 1Password `.1pux` export is a zip, so its plaintext `export.data` member is scanned and detected inside the archive (`cargo test -p riskgrep-core --test container a_1password_export_is_found_inside_its_1pux_archive`); 1Password's SQLite database is read like any other database, so only what its cells hold in plaintext can be found.
 
+## Financial data
+
+### The category is off by default
+
+- **What it means:** `financial` is scored only when `categories` or `--category` names it, or `rulesets` or `--ruleset` names `financial_core`; a default run, and the default hooks, do not score it. Its default thresholds (Claude Code ask 60, deny 85; git block 70) apply once it is enabled (`cargo test -p riskgrep --test financial financial_is_scored_only_when_named`).
+- **Why:** a new category's false-positive rate is measured on public repositories only, which hold few financial files, so turning it on is left to the user.
+
+### Card, IBAN, routing, and account numbers are recognised by check digits and labels
+
+- **What is caught:** a card number in a card network's issuer range with a valid Luhn check digit (14 to 19 digits, unbroken or in groups joined by one kind of separator, space or `-`; after a label, in groups of four, 4-6-5, or 4-6-4), scored 88.8 for one number with a card label before it on its line (`card`, `credit`, `debit`, a network's name, `cvv`, `cvc`, or `cc num`, as in `Card number:` or `"card_number": "`) or an expiry date (`MM/YY` or `MM/YYYY`) after it (the rule's 85 combined with the bare number's 25), and 25, 40, or 55 alone (one, 2 to 99, 100 or more); an IBAN with its country's length, its account part's character classes for the countries whose registry structure is digits only or a four-letter bank code and digits, and a valid mod 97 check, 75 (80 for two or more); a US routing number with a valid check digit after a routing label and an account number after an account-number label, 40 and 45 alone and 67 together.
+- **What is missed:** card numbers split across lines or with other separators (dots, slashes, several spaces, mixed separators), expiry dates written `MM-YY` or as words, short labels alone (`cc`, `PAN`), 13-digit Visa numbers (no longer issued, and the length of an EAN-13 barcode), Maestro and other networks' ranges, a card number right after a group of digits (`1234 4…`) or, found without a label, right before a group of four or more digits (`4… 2027`, an American Express four-digit code), read as part of a longer grouped number, IBANs in lower case, with separators other than single spaces between groups of four, IBANs of countries not in the registry list in `crates/riskgrep-core/src/post/checksum.rs`, national account numbers without a label, and labels in other languages.
+- **Published test numbers do not count:** published test card numbers (every issuer-valid, Luhn-valid number on the testing pages of the payment processors Stripe and Braintree) and published example IBANs (Stripe's testing page and the English Wikipedia IBAN article), 377 values in `stopwords/financial_core_published_examples.txt` as of 2026-12-01, are dropped. A test number published elsewhere, or added after that date, counts like any other.
+- **How it shows up:** about one random number in ten passes the Luhn check, so a file of random 16-digit identifiers whose first digit is a card network's yields bare card evidence below every default threshold; with a card label before such a number it scores 88.8.
+
+### Exports and forms are recognised by structure, in the forms listed
+
+- **What is caught:** OFX and QFX files with the OFX 1.x header at the start or the OFX 2.x processing instruction near it and a statement element (85); QIF files whose first line is `!Type:` for an account type and that hold a record (85); CSV files whose first line names a date column, a description column, an amount column, and a balance or a second date column in English, German, Dutch, French, or Spanish, followed by a data line (70); and labels of US tax forms and payslips by count (10 for one, 35 for 2 to 99, 55 for 100 or more).
+- **What is missed:** statement CSVs whose header is not the first line (some banks write account details first), whose columns have other names, or that have no balance or second date column; spreadsheets and PDFs; other countries' tax forms. A W-2 or payslip alone scores 35, below every default threshold.
+- **How it shows up:** an ordinary expense or sales table with a date, a description, an amount, and a balance column is taken for a statement and scores 70.
+
 ## File handling
 
 ### Large text files are scanned only at their ends
@@ -226,6 +246,12 @@ Setting `on_unresolved = "ask"` or `"deny"` under `[claude_code]` prompts or blo
 - **Not covered:** a same-user process writing cache rows or replacing the rules bundle (see the threat model above).
 - **Why:** cache integrity beyond ownership and mode checks is outside the threat model.
 - **How it shows up:** forged evidence rows are believed.
+
+### Digests of files that hold low-entropy values
+
+- **Not covered:** a file whose content can be guessed besides its values. Evidence rows are keyed by an unkeyed BLAKE3 digest of the content scanned (for a git blob, of its blob id), and stat rows hold that digest, so a digest of content that holds a card, IBAN, routing, or account number and little else can be reversed by trying each value. Content of which at most 64 bytes, not counting ASCII whitespace, lie outside the matches of `low_entropy` rules is not cached, nor is an archive with a member like that (`cargo test -p riskgrep-core --test ruleset_financial not_cached`). A file with more than that, such as a fixed template with one card number in it, is cached, and its digest is as guessable as the template. Content is judged by the rules that ran: with the `financial` category off, the default, no `low_entropy` rule runs, and a file holding only a card number is cached like any other; the same holds for a file under a path that a path-allowlist rule excludes, since no rule then reports its values.
+- **Why:** 64 bytes covers one record and its labels (`Card number: … Exp: 12/27 CVV: 123`, a JSON object of a card number, expiry, and code, or `Routing number: … Account number: …`); free text or fields that are not labels, such as a name or an address, soon take content past it. Several records with labels only stay under it (two labelled card numbers leave 22 bytes) and are not cached. Not caching such files costs a scan on each read of them, and judging content by rules that are off would cost running them on every file.
+- **How it shows up:** such a file is scanned again on each read, and the Claude Code hook's call for it takes the time of a scan rather than a cache hit.
 
 ### Pruning removes by age and size, not by use
 
