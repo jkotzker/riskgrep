@@ -356,7 +356,7 @@ fn the_cache_holds_no_digest_of_a_low_entropy_match() {
     let path = dir.path().join("mixed.txt");
     fs::write(
         &path,
-        format!("Card number: {card}\nRouting number: {routing}\nlet id = \"{key}\";\n"),
+        format!("Card number: {card}\nRouting number: {routing}\nlet id = \"{key}\";\n{PROSE}"),
     )
     .unwrap();
     let cache = tempfile::tempdir().unwrap();
@@ -400,4 +400,241 @@ fn the_cache_holds_no_digest_of_a_low_entropy_match() {
     let again = g.scan_paths(&[path]);
     assert!(!g.bundle_loaded(), "the second scan was not a cache hit");
     assert_eq!(rules(&again.targets[0].evidence), fired);
+}
+
+// A file whose content is almost all low-entropy values (a lone card
+// number) has a whole-content digest as guessable as the value, so it is
+// neither cached nor given a stat row. Rows are counted in the cache's own
+// tables, not inferred from timing.
+
+/// Rows in the cache's `evidence` and `stat` tables.
+fn cache_rows(dir: &std::path::Path) -> (i64, i64) {
+    let conn = rusqlite::Connection::open(dir.join("evidence.sqlite")).unwrap();
+    let n = |t: &str| {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    (n("evidence"), n("stat"))
+}
+
+fn financial_and_secret() -> Config {
+    Config {
+        categories: Some(vec![
+            Category("financial".into()),
+            Category("secret".into()),
+        ]),
+        ..Config::default()
+    }
+}
+
+/// Rows written by scanning `content` as a file with `cfg`, the rules that
+/// fired, and whether a second scanner answered it from the cache.
+fn cached_after_scan(
+    cfg: &Config,
+    name: &str,
+    content: &[u8],
+) -> ((i64, i64), BTreeSet<String>, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(name);
+    fs::write(&path, content).unwrap();
+    let f = fs::File::options().write(true).open(&path).unwrap();
+    f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+        .unwrap();
+    drop(f);
+    let cache = tempfile::tempdir().unwrap();
+    let mut g = RiskGrep::with_cache_dir(cfg.clone(), None, Some(cache.path().into())).unwrap();
+    let r = g.scan_paths(std::slice::from_ref(&path));
+    let fired = rules(&r.targets[0].evidence);
+    g.close_cache();
+    drop(g);
+    let rows = cache_rows(cache.path());
+    let mut g = RiskGrep::with_cache_dir(cfg.clone(), None, Some(cache.path().into())).unwrap();
+    let again = g.scan_paths(&[path]);
+    assert_eq!(
+        rules(&again.targets[0].evidence),
+        fired,
+        "same findings again"
+    );
+    (rows, fired, !g.bundle_loaded())
+}
+
+/// Text other than the values, well over the uncached threshold.
+const PROSE: &str = "Notes from the quarterly review of the supplier contracts, \
+                     with the renewal dates and contacts for each of them.\n";
+
+#[test]
+fn a_file_holding_only_a_card_number_is_not_cached() {
+    let card = synth::fake_card("visa", 81);
+    for content in [
+        format!("{card}\n"),
+        format!("Card number: {card}\n"),
+        format!("  card_number = \"{card}\"\n\n"),
+        // One record with its labels, the shapes the threshold is set for.
+        format!("Card number: {card}  Exp: 12/27  CVV: 123\n"),
+        format!(
+            "{{\"card_number\": \"{card}\", \"exp_month\": 12, \"exp_year\": 2027, \"cvc\": \"123\"}}\n"
+        ),
+    ] {
+        let (rows, fired, hit) =
+            cached_after_scan(&financial_and_secret(), "c.txt", content.as_bytes());
+        assert!(
+            fired.iter().any(|r| r.starts_with("payment_card")),
+            "{fired:?}"
+        );
+        assert_eq!(rows, (0, 0), "no evidence or stat row");
+        assert!(!hit, "scanned again, not answered from the cache");
+    }
+}
+
+#[test]
+fn a_card_number_with_more_content_is_cached() {
+    let card = synth::fake_card("visa", 82);
+    let content = format!("Card number: {card}\n{PROSE}");
+    let (rows, fired, hit) =
+        cached_after_scan(&financial_and_secret(), "c.txt", content.as_bytes());
+    assert!(fired.contains("payment_card_labelled"), "{fired:?}");
+    assert_eq!(rows, (1, 1));
+    assert!(hit);
+}
+
+#[test]
+fn routing_and_account_numbers_alone_are_not_cached() {
+    let routing = synth::fake_routing(83);
+    let iban = synth::fake_iban("DE", 83);
+    for content in [
+        format!("Routing number: {routing}\nAccount number: 12345678901\n"),
+        format!("IBAN {iban}\n"),
+    ] {
+        let (rows, fired, _) =
+            cached_after_scan(&financial_and_secret(), "b.txt", content.as_bytes());
+        assert!(!fired.is_empty());
+        assert_eq!(rows, (0, 0), "{fired:?}");
+    }
+}
+
+#[test]
+fn a_file_holding_only_a_high_entropy_secret_is_cached() {
+    let key = synth::fake_secret("aws_access_key", 84);
+    let (rows, fired, hit) = cached_after_scan(
+        &financial_and_secret(),
+        "k.txt",
+        format!("{key}\n").as_bytes(),
+    );
+    assert!(!fired.is_empty(), "the key is found");
+    assert_eq!(rows, (1, 1));
+    assert!(hit);
+}
+
+/// A ruleset with one rule matching `pin_` and four digits, marked
+/// `low_entropy` when `low` is set, and a location-free rule when `bare`.
+fn pin_ruleset(dir: &std::path::Path, low: bool, bare: bool) -> Config {
+    fs::write(
+        dir.join("ruleset.toml"),
+        "id = \"pin_probe\"\nversion = \"1\"\nlicence = \"MIT\"\n\
+         description = \"t\"\ncategories = [\"probe\"]\n",
+    )
+    .unwrap();
+    let rule = if bare {
+        format!(
+            "rule probe_pin {{ meta:\n category = \"probe\"\n weight = 60\n \
+             low_entropy = {low}\n condition: filesize > 0 }}\n"
+        )
+    } else {
+        format!(
+            "rule probe_pin {{ meta:\n category = \"probe\"\n weight = 60\n \
+             low_entropy = {low}\n strings: $re = /pin_[0-9]{{4}}/\n condition: $re }}\n"
+        )
+    };
+    fs::write(dir.join("a.yar"), rule).unwrap();
+    Config {
+        rulesets: vec!["pin_probe".into()],
+        extra_ruleset_dirs: vec![dir.to_path_buf()],
+        ..Config::default()
+    }
+}
+
+#[test]
+fn a_custom_low_entropy_rule_keeps_its_file_out_of_the_cache() {
+    let rules_dir = tempfile::tempdir().unwrap();
+    for (low, expect) in [(true, (0, 0)), (false, (1, 1))] {
+        let cfg = pin_ruleset(rules_dir.path(), low, false);
+        let (rows, fired, _) = cached_after_scan(&cfg, "p.txt", b"pin_4821\n");
+        assert!(fired.contains("probe_pin"));
+        assert_eq!(rows, expect, "low_entropy = {low}");
+    }
+}
+
+#[test]
+fn location_free_low_entropy_evidence_covers_the_whole_content() {
+    let rules_dir = tempfile::tempdir().unwrap();
+    let cfg = pin_ruleset(rules_dir.path(), true, true);
+    let (rows, fired, _) = cached_after_scan(&cfg, "p.txt", PROSE.repeat(4).as_bytes());
+    assert!(fired.contains("probe_pin"));
+    assert_eq!(rows, (0, 0));
+}
+
+fn zip_of(members: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, data) in members {
+        w.start_file(*name, opts).unwrap();
+        w.write_all(data).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+#[test]
+fn a_container_with_a_member_holding_only_a_card_number_is_not_cached() {
+    let card = synth::fake_card("mastercard", 85);
+    let alone = format!("Card number: {card}\n");
+    let with_notes = format!("Card number: {card}\n{PROSE}");
+    let notes = PROSE.repeat(3);
+    let cfg = financial_and_secret();
+    let (rows, fired, hit) = cached_after_scan(
+        &cfg,
+        "a.zip",
+        &zip_of(&[
+            ("notes.txt", notes.as_bytes()),
+            ("card.txt", alone.as_bytes()),
+        ]),
+    );
+    assert!(fired.contains("payment_card_labelled"), "{fired:?}");
+    assert_eq!(rows, (0, 0), "one member is only the card");
+    assert!(!hit);
+    let (rows, _, hit) = cached_after_scan(
+        &cfg,
+        "a.zip",
+        &zip_of(&[
+            ("notes.txt", notes.as_bytes()),
+            ("card.txt", with_notes.as_bytes()),
+        ]),
+    );
+    assert_eq!(rows, (1, 1), "control: the card member holds more");
+    assert!(hit);
+}
+
+#[test]
+fn a_blob_holding_only_a_card_number_is_not_cached() {
+    let card = synth::fake_card("visa", 86);
+    let cache = tempfile::tempdir().unwrap();
+    let mut g =
+        RiskGrep::with_cache_dir(financial_and_secret(), None, Some(cache.path().into())).unwrap();
+    let t = g.scan_blob("c.txt", b"blob-id", format!("{card}\n").as_bytes(), None);
+    assert!(!t.evidence.is_empty());
+    let t = g.scan_blob(
+        "d.txt",
+        b"blob-id-2",
+        format!("{card}\n{PROSE}").as_bytes(),
+        None,
+    );
+    assert!(!t.evidence.is_empty());
+    g.close_cache();
+    drop(g);
+    assert_eq!(
+        cache_rows(cache.path()).0,
+        1,
+        "only the blob with more content"
+    );
 }
