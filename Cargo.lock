@@ -1711,11 +1711,7 @@ dependencies = [
 name = "riskgrep-claude"
 version = "1.3.0"
 dependencies = [
- "brush-parser",
- "glob",
- "ignore",
  "riskgrep-core",
- "serde",
  "serde_json",
  "tempfile",
 ]
@@ -1725,9 +1721,12 @@ name = "riskgrep-core"
 version = "1.3.0"
 dependencies = [
  "blake3",
+ "brush-parser",
  "flate2",
  "getrandom",
+ "glob",
  "globset",
+ "ignore",
  "include_dir",
  "libc",
  "regex",

@@ -19,13 +19,8 @@ impl HookInput {
     }
 }
 
-/// The lines a `Read` call asks for: 1-based and inclusive, `last` `None`
-/// for the end of the file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Lines {
-    pub first: u64,
-    pub last: Option<u64>,
-}
+/// The lines a `Read` call asks for ([`requested_lines`]).
+pub use riskgrep_core::agent::decide::Lines;
 
 /// The lines a `Read` call asks for through `offset` and `limit`, or `None`
 /// when the whole file must be judged: another tool, neither field given,

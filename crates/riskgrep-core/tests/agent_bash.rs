@@ -4,11 +4,13 @@
 //! command to analyse with that directory as the working directory, and the
 //! files (relative to it) the command is expected to read.
 
+#![cfg(feature = "agent")]
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use riskgrep_claude::bash::{bash_targets, bash_targets_within, BashTargets};
+use riskgrep_core::agent::bash::{bash_targets, bash_targets_within, BashTargets};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -243,7 +245,7 @@ fn while_nesting_5000_returns_unresolved() {
 /// Nesting shapes the estimate does not see (`(]` closes nothing in the
 /// estimate; `#)` is a comment to bash) reach the parser; at these debug
 /// sizes they must return rather than abort. Release-size runs are
-/// `stress::worst_case_nesting_at_twice_the_cap` in `src/bash.rs`.
+/// `stress::worst_case_nesting_at_twice_the_cap` in `src/agent/bash.rs`.
 #[test]
 fn unestimated_nesting_returns() {
     let tmp = tempfile::tempdir().expect("tempdir");

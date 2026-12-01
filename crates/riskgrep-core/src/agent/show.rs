@@ -59,7 +59,7 @@ fn words(command: &str) -> Option<Vec<String>> {
             b'\'' => {
                 let end = i + 1 + b[i + 1..].iter().position(|&c| c == b'\'')?;
                 let inner = &command[i + 1..end];
-                if inner.chars().any(riskgrep_core::model::needs_escape) {
+                if inner.chars().any(crate::model::needs_escape) {
                     return None;
                 }
                 // The closing quote must end the word.
@@ -86,7 +86,7 @@ fn words(command: &str) -> Option<Vec<String>> {
 }
 
 fn lines_value(s: &str) -> bool {
-    riskgrep_core::show::parse_lines(s).is_ok()
+    crate::show::parse_lines(s).is_ok()
 }
 
 /// A command of the exempt shape.
@@ -104,9 +104,9 @@ pub struct MaskedView {
 impl MaskedView {
     /// The options that decide whether the command shows the file or
     /// refuses: its marker. `--lines` only selects lines of a view.
-    pub fn options(&self) -> riskgrep_core::show::ShowOptions {
-        use riskgrep_core::show::Marker;
-        riskgrep_core::show::ShowOptions {
+    pub fn options(&self) -> crate::show::ShowOptions {
+        use crate::show::Marker;
+        crate::show::ShowOptions {
             marker: if self.rule_ids {
                 Marker::RuleIds
             } else {
@@ -170,7 +170,7 @@ pub fn is_masked_view(command: &str, trusted: &str) -> bool {
 pub fn shell_word(s: &str) -> Option<String> {
     if s.is_empty()
         || s.chars()
-            .any(|c| c == '\'' || riskgrep_core::model::needs_escape(c))
+            .any(|c| c == '\'' || crate::model::needs_escape(c))
     {
         return None;
     }
@@ -360,7 +360,7 @@ mod tests {
 
     #[test]
     fn a_masked_view_is_checked_with_its_own_marker() {
-        use riskgrep_core::show::Marker;
+        use crate::show::Marker;
         let v = masked_view("/opt/rg/bin/riskgrep show --rule-ids --lines 2:3 a.env").unwrap();
         let o = v.options();
         assert_eq!(o.marker, Marker::RuleIds);
