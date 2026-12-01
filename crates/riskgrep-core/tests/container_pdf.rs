@@ -404,3 +404,162 @@ fn a_filter_named_with_escapes_is_still_counted() {
         "pdf stream inflates past limits.container_ratio"
     );
 }
+
+/// Each of `depth` forms draws the next one twice, so drawing the page would
+/// take 2^depth form draws.
+fn form_fan_out(depth: usize) -> Vec<u8> {
+    let mut d = Doc::default();
+    let catalog = d.reserve();
+    let pages = d.reserve();
+    let font = d.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    let mut next = d.stream(
+        &format!(" /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 {font} 0 R >> >>"),
+        b"BT /F1 12 Tf 72 600 Td (LEAF) Tj ET",
+    );
+    for _ in 0..depth {
+        next = d.stream(
+            &format!(" /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /XObject << /X {next} 0 R >> >>"),
+            b"/X Do /X Do",
+        );
+    }
+    let content = d.stream("", b"BT /F1 12 Tf 72 700 Td (PAGEBODY) Tj ET /X Do");
+    let page = d.add(format!(
+        "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {font} 0 R >> /XObject << /X {next} 0 R >> >> /Contents {content} 0 R >>"
+    ));
+    d.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    d.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
+    d.build(catalog, "")
+}
+
+#[test]
+fn a_page_that_draws_forms_without_end_stops_at_the_deadline() {
+    let doc = form_fan_out(40);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let x = container::extract(
+            &PDF,
+            &doc.as_slice(),
+            doc.len() as u64,
+            &Limits::default(),
+            Instant::now() + Duration::from_secs(2),
+        );
+        let _ = tx.send((x.status(), started.elapsed()));
+    });
+    let (status, took) = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the page's drawing is not stopped at the deadline");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert!(
+        !matches!(status, TargetStatus::Scanned),
+        "a page not drawn to its end is not scanned whole: {status:?}"
+    );
+}
+
+#[test]
+fn a_filter_repeated_many_times_is_counted_once() {
+    let mut body = lines(&["REPEATED"]);
+    body.resize(900 << 10, b' ');
+    let doc = pages_with(&[body], true, &" /Filter /FlateDecode".repeat(20_000), "");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let x = extract(&doc);
+        let _ = tx.send((texts(&x), started.elapsed()));
+    });
+    let (t, took) = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("each repeat is inflated again");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert!(t[0].1.contains("REPEATED"), "{:?}", t[0].1);
+}
+
+#[test]
+fn text_both_filled_and_stroked_is_read_once() {
+    for mode in [2, 6] {
+        let content = format!("BT {mode} Tr /F1 12 Tf 72 700 Td (FAUXBOLD7) Tj ET").into_bytes();
+        let t = texts(&extract(&pages(&[content])));
+        assert_eq!(
+            t[0].1.matches("FAUXBOLD7").count(),
+            1,
+            "mode {mode}: {:?}",
+            t[0].1
+        );
+    }
+}
+
+#[test]
+fn text_in_an_annotation_appearance_is_read() {
+    let mut d = Doc::default();
+    let catalog = d.reserve();
+    let pages = d.reserve();
+    let font = d.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    let ap = d.stream(
+        &format!(" /Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 {font} 0 R >> >>"),
+        b"BT /F1 10 Tf 2 5 Td (FIELDVALUE6060) Tj ET",
+    );
+    let page = d.reserve();
+    let widget = d.add(format!(
+        "<< /Type /Annot /Subtype /Widget /Rect [72 600 272 620] /FT /Tx /T (account) /P {page} 0 R /AP << /N {ap} 0 R >> >>"
+    ));
+    let content = d.stream("", b"BT /F1 12 Tf 72 700 Td (PAGEBODY) Tj ET");
+    d.set(
+        page,
+        format!(
+            "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {font} 0 R >> >> /Contents {content} 0 R /Annots [{widget} 0 R] >>"
+        ),
+    );
+    d.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    d.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
+    let t = texts(&extract(&d.build(catalog, "")));
+    assert!(t[0].1.contains("FIELDVALUE6060"), "{:?}", t[0].1);
+}
+
+/// A page that sets the colour space `cs` (made by `make` from its own
+/// object number, with `extra` objects after it) and paints with it.
+fn colour_page(make: impl Fn(usize) -> String, paint: &str) -> Vec<u8> {
+    let mut d = Doc::default();
+    let catalog = d.reserve();
+    let pages = d.reserve();
+    let cs = d.reserve();
+    d.set(cs, make(cs));
+    let content = d.stream(
+        "",
+        format!("/CS0 cs {paint} 0 0 10 10 re f BT /F1 12 Tf 72 700 Td (RECURSE) Tj ET").as_bytes(),
+    );
+    let page = d.add(format!(
+        "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ColorSpace << /CS0 {cs} 0 R >> >> /Contents {content} 0 R >>"
+    ));
+    d.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    d.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
+    d.build(catalog, "")
+}
+
+#[test]
+fn colour_spaces_and_functions_that_refer_to_themselves_do_not_crash() {
+    let docs = [
+        colour_page(|n| format!("[/Pattern {n} 0 R]"), "1 0 0 sc"),
+        colour_page(|n| format!("[/Indexed {n} 0 R 1 <000000ffffff>]"), "1 sc"),
+        // The colour space's tint transform is a stitching function that
+        // lists the colour space's own object as its functions.
+        colour_page(
+            |n| {
+                format!("[/Separation /Spot /DeviceRGB << /FunctionType 3 /Domain [0 1] /Functions [{n} 0 R {n} 0 R] /Bounds [0.5] /Encode [0 1 0 1] >>]")
+            },
+            "0.5 scn",
+        ),
+    ];
+    for doc in docs {
+        let t = texts(&extract(&doc));
+        assert!(t[0].1.contains("RECURSE"), "{:?}", t[0].1);
+    }
+}
