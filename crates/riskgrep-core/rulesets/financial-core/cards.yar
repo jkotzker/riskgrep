@@ -5,7 +5,7 @@
 // or `-`. The `checksum` post-processor keeps a match only when its leading
 // digits and length are in a card network's issuer range and its last digit
 // is the Luhn check digit, and drops one that continues a longer number or
-// word (the digits of a printed float) and the networks' published test card
+// word (the digits of a printed float) and the payment processors' published test card
 // numbers (`stopwords/financial_core_published_examples.txt`, every number
 // with a valid issuer range and check digit on https://docs.stripe.com/testing
 // and https://developer.paypal.com/braintree/docs/reference/general/testing

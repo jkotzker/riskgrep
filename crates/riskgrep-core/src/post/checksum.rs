@@ -394,8 +394,12 @@ fn normalise(scheme: Scheme, bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The Luhn (mod 10) check over ASCII digits.
+/// The Luhn (mod 10) check over ASCII digits; false for anything else,
+/// including an empty slice.
 pub fn luhn(digits: &[u8]) -> bool {
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
     let mut sum = 0u32;
     for (i, &d) in digits.iter().rev().enumerate() {
         let mut n = u32::from(d - b'0');
@@ -422,7 +426,7 @@ fn prefix_num(digits: &[u8], n: usize) -> u32 {
 /// JCB, UnionPay, and Mir.
 pub fn card_issuer(d: &[u8]) -> bool {
     let len = d.len();
-    if !(14..=19).contains(&len) {
+    if !(14..=19).contains(&len) || !d.iter().all(u8::is_ascii_digit) {
         return false;
     }
     let p1 = prefix_num(d, 1);
@@ -452,7 +456,10 @@ pub fn card_issuer(d: &[u8]) -> bool {
         || ((2200..=2204).contains(&p4) && len >= 16)
 }
 
-/// IBAN length by country code, from the SWIFT IBAN registry.
+/// IBAN length by country code, for the countries of the SWIFT IBAN registry
+/// as listed in the English Wikipedia article "International Bank Account
+/// Number" (2026-12-01); national formats outside the registry are not
+/// included.
 const IBAN_LENGTHS: &[(&[u8; 2], usize)] = &[
     (b"AD", 24),
     (b"AE", 23),
@@ -463,6 +470,7 @@ const IBAN_LENGTHS: &[(&[u8; 2], usize)] = &[
     (b"BE", 16),
     (b"BG", 22),
     (b"BH", 22),
+    (b"BI", 27),
     (b"BR", 29),
     (b"BY", 28),
     (b"CH", 21),
@@ -470,12 +478,14 @@ const IBAN_LENGTHS: &[(&[u8; 2], usize)] = &[
     (b"CY", 28),
     (b"CZ", 24),
     (b"DE", 22),
+    (b"DJ", 27),
     (b"DK", 18),
     (b"DO", 28),
     (b"EE", 20),
     (b"EG", 29),
     (b"ES", 24),
     (b"FI", 18),
+    (b"FK", 18),
     (b"FO", 18),
     (b"FR", 27),
     (b"GB", 22),
@@ -484,6 +494,7 @@ const IBAN_LENGTHS: &[(&[u8; 2], usize)] = &[
     (b"GL", 18),
     (b"GR", 27),
     (b"GT", 28),
+    (b"HN", 28),
     (b"HR", 21),
     (b"HU", 28),
     (b"IE", 22),
@@ -505,11 +516,14 @@ const IBAN_LENGTHS: &[(&[u8; 2], usize)] = &[
     (b"MD", 24),
     (b"ME", 22),
     (b"MK", 19),
+    (b"MN", 20),
     (b"MR", 27),
     (b"MT", 31),
     (b"MU", 30),
+    (b"NI", 28),
     (b"NL", 18),
     (b"NO", 15),
+    (b"OM", 23),
     (b"PK", 24),
     (b"PL", 28),
     (b"PS", 29),
@@ -525,6 +539,7 @@ const IBAN_LENGTHS: &[(&[u8; 2], usize)] = &[
     (b"SI", 19),
     (b"SK", 24),
     (b"SM", 27),
+    (b"SO", 23),
     (b"ST", 25),
     (b"SV", 28),
     (b"TL", 23),
@@ -534,18 +549,19 @@ const IBAN_LENGTHS: &[(&[u8; 2], usize)] = &[
     (b"VA", 22),
     (b"VG", 24),
     (b"XK", 20),
+    (b"YE", 30),
 ];
 
 /// Countries whose BBAN (the part after the check digits) is digits only, in
 /// the SWIFT IBAN registry's structures.
 const IBAN_DIGIT_BBAN: &[&[u8; 2]] = &[
-    b"AE", b"AT", b"BA", b"BE", b"CZ", b"DE", b"DK", b"EE", b"EG", b"ES", b"FI", b"FO", b"GL",
-    b"HR", b"HU", b"IL", b"IS", b"LT", b"LY", b"ME", b"NO", b"PL", b"PT", b"RS", b"SD", b"SE",
-    b"SI", b"SK", b"TL", b"TN", b"XK",
+    b"AE", b"AT", b"BA", b"BE", b"BI", b"CZ", b"DE", b"DJ", b"DK", b"EE", b"EG", b"ES", b"FI",
+    b"FO", b"GL", b"HR", b"HU", b"IL", b"IS", b"LT", b"LY", b"ME", b"MN", b"NO", b"PL", b"PT",
+    b"RS", b"SD", b"SE", b"SI", b"SK", b"SO", b"TL", b"TN", b"XK",
 ];
 
 /// Countries whose BBAN is a four-letter bank code and then digits.
-const IBAN_LETTER_BANK: &[&[u8; 2]] = &[b"GB", b"IE", b"NL"];
+const IBAN_LETTER_BANK: &[&[u8; 2]] = &[b"GB", b"HN", b"IE", b"NI", b"NL"];
 
 /// Whether the BBAN has the character classes its country's registry entry
 /// gives, for the countries listed above; other countries are checked by
@@ -566,7 +582,12 @@ fn bban_shape(v: &[u8]) -> bool {
 /// digits, the country's BBAN structure where it is listed (`bban_shape`),
 /// and the rearranged number (letters as 10 to 35) equal to 1 mod 97.
 pub fn iban_valid(v: &[u8]) -> bool {
-    if v.len() < 15 || !v[..2].iter().all(u8::is_ascii_uppercase) {
+    if v.len() < 15
+        || !v[..2].iter().all(u8::is_ascii_uppercase)
+        || !v
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
         return false;
     }
     if !v[2..4].iter().all(u8::is_ascii_digit) {
@@ -589,9 +610,9 @@ pub fn iban_valid(v: &[u8]) -> bool {
     rem == 1
 }
 
-/// The ABA routing number check.
+/// The ABA routing number check; false for anything but nine ASCII digits.
 pub fn aba_valid(v: &[u8]) -> bool {
-    if v.len() != 9 {
+    if v.len() != 9 || !v.iter().all(u8::is_ascii_digit) {
         return false;
     }
     let d: Vec<u32> = v.iter().map(|b| u32::from(b - b'0')).collect();
@@ -621,6 +642,23 @@ mod tests {
 
     fn whole(c: &Checksum, text: &str) -> bool {
         keep(c, text, 0..text.len())
+    }
+
+    #[test]
+    fn the_exported_checks_reject_other_bytes_without_panicking() {
+        for bad in [&b"12345678 "[..], b"4000x00000000000", b"", b"\xff"] {
+            assert!(!luhn(bad), "{bad:?}");
+            assert!(!card_issuer(bad), "{bad:?}");
+            assert!(!aba_valid(bad), "{bad:?}");
+        }
+        for bad in [
+            &b"DE89 3704 0044 0532 0130 00"[..],
+            b"de89370400440532013000",
+            b"DE8937040044053201300!",
+            b"\x00\x00",
+        ] {
+            assert!(!iban_valid(bad), "{bad:?}");
+        }
     }
 
     #[test]
@@ -820,6 +858,9 @@ mod tests {
         assert!(whole(&c, &grouped.join(" ")));
         let gb = make_iban("GB", "WEST12345698765432");
         assert!(whole(&c, &gb));
+        // Countries added to the registry more recently.
+        assert!(whole(&c, &make_iban("MN", "1234123456789123")));
+        assert!(whole(&c, &make_iban("NI", "BAPR00000013000003558124")));
         // Wrong check digits, wrong length for the country, unknown country,
         // and lower case.
         let wrong = format!(

@@ -110,7 +110,7 @@ fn baseline_leaves_out_card_and_account_numbers() {
         .code(0)
         .stdout(predicate::str::contains("wrote 1 fingerprint "))
         .stderr(predicate::str::contains(
-            "finding(s) of card, IBAN, routing, or account number rules are not in the baseline",
+            "finding(s) of rules marked low_entropy (such as card, IBAN, routing, and account numbers) are not in the baseline",
         ));
     riskgrep(home.path(), dir.path())
         .args([

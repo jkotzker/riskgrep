@@ -83,7 +83,7 @@ The `financial` category is off by default; the evaluation enables it (`categori
 
 ### Published test numbers (2026-12-01)
 
-The financial rules drop the payment networks' published test card numbers and published example IBANs (`stopwords/financial_core_published_examples.txt`). Measured both ways: with the list, the probe of those values scores 0 in all 10 files; a copy of the ruleset with an empty list, run over the same OSS corpus with `riskgrep scan --no-cache` on each repository's tracked files, found the same 16 files with financial evidence and none flagged, so no published value is in the corpus in a form the rules match. The corpus holds no payment library, so this measures nothing about such code; a labelled published number scores 88.8 without the list and 0 with it.
+The financial rules drop the test card numbers and example IBANs that the payment processors Stripe and Braintree publish, and the English Wikipedia IBAN article's example (`stopwords/financial_core_published_examples.txt`). Measured both ways: with the list, the probe of those values scores 0 in all 10 files; a copy of the ruleset with an empty list, run over the same OSS corpus with `riskgrep scan --no-cache` on each repository's tracked files, found the same 16 files with financial evidence and none flagged, so no published value is in the corpus in a form the rules match. The corpus holds no payment library, so this measures nothing about such code; a labelled published number scores 88.8 without the list and 0 with it.
 
 ### Probes (not gated)
 

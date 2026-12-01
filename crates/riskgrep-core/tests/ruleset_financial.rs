@@ -325,3 +325,77 @@ fn low_entropy_findings_are_never_written_to_a_baseline() {
         .iter()
         .all(|t| t.evidence.iter().all(|e| e.low_entropy)));
 }
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Whether any file under `dir` holds `needle`.
+fn any_file_holds(dir: &std::path::Path, needle: &[u8]) -> bool {
+    fs::read_dir(dir).unwrap().any(|e| {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            any_file_holds(&p, needle)
+        } else {
+            let b = fs::read(&p).unwrap_or_default();
+            b.windows(needle.len()).any(|w| w == needle)
+        }
+    })
+}
+
+#[test]
+fn the_cache_holds_no_digest_of_a_low_entropy_match() {
+    // An unkeyed digest of a card or routing number can be reversed by
+    // trying every candidate, so evidence of `low_entropy` rules is cached
+    // without one. A high-entropy key's digest is cached, as before, which
+    // shows the search below would find a digest.
+    let dir = tempfile::tempdir().unwrap();
+    let card = synth::fake_card("visa", 77);
+    let routing = synth::fake_routing(77);
+    let key = synth::fake_secret("aws_access_key", 77);
+    let path = dir.path().join("mixed.txt");
+    fs::write(
+        &path,
+        format!("Card number: {card}\nRouting number: {routing}\nlet id = \"{key}\";\n"),
+    )
+    .unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        categories: Some(vec![
+            Category("financial".into()),
+            Category("secret".into()),
+        ]),
+        ..Config::default()
+    };
+    let mut g = RiskGrep::with_cache_dir(cfg, None, Some(cache.path().into())).unwrap();
+    let r = g.scan_paths(std::slice::from_ref(&path));
+    let fired = rules(&r.targets[0].evidence);
+    assert!(fired.contains("payment_card_labelled") && fired.contains("us_routing_number"));
+    g.close_cache();
+    drop(g);
+    let digest = |v: &str| hex(blake3::hash(v.as_bytes()).as_bytes());
+    assert!(
+        any_file_holds(cache.path(), digest(&key).as_bytes()),
+        "control: the key's digest is cached"
+    );
+    for (what, v) in [
+        ("card", card.as_str()),
+        ("routing number", routing.as_str()),
+    ] {
+        assert!(
+            !any_file_holds(cache.path(), digest(v).as_bytes()),
+            "the cache holds a digest of the {what}"
+        );
+    }
+    // A cached run reports the same findings.
+    let cfg = Config {
+        categories: Some(vec![
+            Category("financial".into()),
+            Category("secret".into()),
+        ]),
+        ..Config::default()
+    };
+    let mut g = RiskGrep::with_cache_dir(cfg, None, Some(cache.path().into())).unwrap();
+    let again = g.scan_paths(&[path]);
+    assert_eq!(rules(&again.targets[0].evidence), fired);
+}

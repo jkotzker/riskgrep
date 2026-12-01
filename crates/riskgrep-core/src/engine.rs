@@ -12,6 +12,10 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 
+/// The fingerprint of each location of a `low_entropy` rule's evidence, the
+/// same for every match, so nothing derived from the matched bytes is kept.
+pub const LOW_ENTROPY_PLACEHOLDER: [u8; 32] = [0; 32];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ScanError {
@@ -384,7 +388,13 @@ impl Engine {
                         line_start,
                         line_end,
                     });
-                    ev.fingerprints.push(if by_content {
+                    // A rule whose matches take few values gets no digest
+                    // of them: an unkeyed digest is reversed by trying each
+                    // value, and the cache stores these. Such evidence is
+                    // never baselined, which is what the digests are for.
+                    ev.fingerprints.push(if meta.low_entropy {
+                        LOW_ENTROPY_PLACEHOLDER
+                    } else if by_content {
                         content_digest()
                     } else {
                         *blake3::hash(&content[range]).as_bytes()

@@ -296,7 +296,7 @@ pub fn baseline(a: BaselineArgs) -> Result<i32, CliError> {
         .sum();
     if left_out > 0 {
         eprintln!(
-            "riskgrep: {left_out} finding(s) of card, IBAN, routing, or account number rules are not in the baseline: their values have few possible forms, so a fingerprint could reveal them; they are reported on every scan"
+            "riskgrep: {left_out} finding(s) of rules marked low_entropy (such as card, IBAN, routing, and account numbers) are not in the baseline: their values have few possible forms, so a fingerprint could reveal them; they are reported on every scan"
         );
     }
     if report.summary.unscanned > 0 {
