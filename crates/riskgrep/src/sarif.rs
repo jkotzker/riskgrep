@@ -8,9 +8,10 @@
 //! baselines use ([`Evidence::fingerprints`]) are not written either.
 
 use crate::cli::OnError;
-use crate::scan::{Actions, EXIT_UNSCANNED};
+use crate::scan::Actions;
 use riskgrep_core::meta::RuleMeta;
 use riskgrep_core::model::{escape_controls, meets_threshold, round1};
+use riskgrep_core::score::merged_by_rule;
 use riskgrep_core::{Category, Evidence, Location, Report, TargetReport, TargetStatus};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -66,6 +67,8 @@ pub fn log(report: &Report, cx: &Context) -> Value {
     // One notification per place and text: a target named twice adds one.
     let mut noted: HashSet<(String, String)> = HashSet::new();
     let mut seen: HashMap<String, u32> = HashMap::new();
+    // A target that was not read, and whose action blocks.
+    let mut blocked = false;
 
     for (n, t) in report.targets.iter().enumerate() {
         let status = not_read(t, cx.actions);
@@ -98,6 +101,7 @@ pub fn log(report: &Report, cx: &Context) -> Value {
         location.insert("index".into(), json!(index));
 
         if let Some((id, level, text)) = status {
+            blocked |= level == "error";
             if noted.insert((uri.clone(), text.clone())) {
                 notifications.push(json!({
                     "descriptor": {"id": id},
@@ -108,12 +112,11 @@ pub fn log(report: &Report, cx: &Context) -> Value {
             }
         }
 
-        // Matches of each rule in the target: what its tiers count.
-        let mut counts: HashMap<&str, u32> = HashMap::new();
-        for e in &t.evidence {
-            let n = counts.entry(e.rule.as_str()).or_insert(0);
-            *n = n.saturating_add(e.count);
-        }
+        // Matches of each rule as the target's score counts them for tiers.
+        let counts: HashMap<String, u32> = merged_by_rule(&t.evidence)
+            .into_iter()
+            .map(|e| (e.rule, e.count))
+            .collect();
 
         for e in &t.evidence {
             let found = by_rule.get(e.rule.as_str()).map(|&i| (i, &cx.rules[i]));
@@ -207,9 +210,10 @@ pub fn log(report: &Report, cx: &Context) -> Value {
                 "notifications": descriptors,
             }},
             "invocations": [{
-                // False when the command says a target was not read and that
-                // blocks: the results are then not the whole answer.
-                "executionSuccessful": cx.exit_code != EXIT_UNSCANNED,
+                // False when a target that was not read blocks, with exit
+                // status 2, or 1 when a threshold was met as well: the
+                // results are then not the whole answer.
+                "executionSuccessful": !blocked,
                 "exitCode": cx.exit_code,
                 "toolExecutionNotifications": notifications,
             }],
@@ -484,22 +488,33 @@ fn member_uri(name: &str) -> String {
     }
 }
 
-/// The names along a member path, outermost archive first. `!/` joins them; a
-/// `!/` inside a name is written `!!/`, so a separator follows an even number
-/// of `!` ([`riskgrep_core::container::escape_name`]).
-fn member_parts(member: &str) -> Vec<&str> {
+/// The names along a member path, outermost archive first, undoing
+/// [`riskgrep_core::container::escape_name`] (control characters stay escaped,
+/// as the report shows them). `!/` joins names; a `!/` inside a name is
+/// written `!!/`, and a name ending in `!` gets one more. So `!/` after any
+/// other character separates two names, and `!!/` is part of one. A longer run
+/// of `!` is written both by a name holding one and by an archive whose name
+/// ends in `!`; it is read as part of a name.
+fn member_parts(member: &str) -> Vec<String> {
     let b = member.as_bytes();
     let mut parts = Vec::new();
     let mut from = 0;
     for (i, _) in member.match_indices("!/") {
-        let before = b[from..i].iter().rev().take_while(|&&c| c == b'!').count();
-        if before % 2 == 0 {
+        if i == 0 || b[i - 1] != b'!' {
             parts.push(&member[from..i]);
             from = i + 2;
         }
     }
     parts.push(&member[from..]);
-    parts
+    parts.into_iter().map(unescape_name).collect()
+}
+
+fn unescape_name(written: &str) -> String {
+    let mut name = written.replace("!!/", "!/");
+    if name.ends_with('!') {
+        name.pop();
+    }
+    name
 }
 
 /// A path as a URI reference: relative to `base` with the `%SRCROOT%` base
@@ -570,20 +585,110 @@ fn fnv1a(s: &str) -> u64 {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/schema.rs"]
+mod schema;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use riskgrep_core::container::escape_name;
+
+    /// Members as the report writes them: each name escaped, joined by `!/`.
+    fn joined(names: &[&str]) -> String {
+        let escaped: Vec<String> = names.iter().map(|n| escape_name(n, 0)).collect();
+        escaped.join("!/")
+    }
 
     #[test]
     fn member_paths_split_between_archives_only() {
         assert_eq!(member_parts("a/b.env"), ["a/b.env"]);
         assert_eq!(
-            member_parts("in.zip!/deeper.zip!/x"),
+            member_parts(&joined(&["in.zip", "deeper.zip", "x"])),
             ["in.zip", "deeper.zip", "x"]
         );
-        // A name holding `!/`, and one ending in `!`, as the report escapes
-        // them.
-        assert_eq!(member_parts("odd!!/name"), ["odd!!/name"]);
-        assert_eq!(member_parts("odd!!!/x"), ["odd!!", "x"]);
+    }
+
+    #[test]
+    fn a_name_is_recovered_whatever_run_of_marks_it_holds() {
+        for n in 1..=5 {
+            let marks = "!".repeat(n);
+            for name in [
+                format!("x{marks}/y"),
+                format!("x{marks}"),
+                format!("{marks}/y"),
+                format!("x{marks}y"),
+            ] {
+                let one = std::slice::from_ref(&name);
+                assert_eq!(member_parts(&joined(&[&name])), one, "{name}");
+                assert_eq!(
+                    member_parts(&joined(&["in.zip", &name])),
+                    ["in.zip".to_string(), name.clone()],
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// An archive whose own name ends in `!` is written as a name holding `!!/`
+    /// or more is, so it reads as that one name.
+    #[test]
+    fn an_archive_name_ending_in_a_mark_reads_as_one_name() {
+        for n in 1..=5 {
+            let marks = "!".repeat(n);
+            let nested = joined(&[&format!("a{marks}"), "y"]);
+            let one = format!("a{marks}!/y");
+            assert_eq!(nested, joined(&[&one]), "the two are written alike");
+            assert_eq!(member_parts(&nested), [one]);
+        }
+    }
+
+    #[test]
+    fn findings_without_loaded_rules_have_no_rule_index() {
+        let report = Report::from_targets(
+            "0.0.0",
+            "bundle",
+            vec![TargetReport {
+                target: "a.txt".into(),
+                status: TargetStatus::Scanned,
+                scores: BTreeMap::from([(Category("secret".into()), 95.0)]),
+                evidence: vec![Evidence {
+                    rule: "some_rule".into(),
+                    category: Category("secret".into()),
+                    weight: 95.0,
+                    count: 1,
+                    locations: vec![],
+                    shape: vec![],
+                    fingerprints: vec![],
+                    line_complete: false,
+                    member: None,
+                }],
+                suppressed: 0,
+                text: true,
+                container: None,
+                read_failed: false,
+                path_allowlisted: false,
+            }],
+        );
+        let thresholds = BTreeMap::new();
+        let cx = Context {
+            base: None,
+            rules: Vec::new(),
+            thresholds: &thresholds,
+            actions: Actions {
+                on_error: OnError::Allow,
+                on_partial: OnError::Allow,
+                on_skipped: OnError::Allow,
+            },
+            exit_code: 0,
+            stdin: false,
+        };
+        let log = log(&report, &cx);
+        let result = &log["runs"][0]["results"][0];
+        assert_eq!(result["ruleId"], "some_rule");
+        assert!(result.get("ruleIndex").is_none());
+        let published = include_str!("../tests/data/sarif/sarif-schema-2.1.0.json");
+        let published: Value = serde_json::from_str(published).unwrap();
+        assert_eq!(schema::validate(&published, &log), Vec::<String>::new());
     }
 
     #[test]

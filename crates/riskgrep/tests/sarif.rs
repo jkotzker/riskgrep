@@ -213,9 +213,42 @@ fn rules_follow_the_category_filter() {
     let repo = Repo::new();
     repo.write("key.txt", key_text(&aws(2)));
     let log = repo.sarif(&["--category", "secret", "key.txt"]).sarif();
+    let listed = repo.run_in("", &["rules", "list"], None).stdout;
+    let want: BTreeSet<String> = listed
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            // A path allowlist yields no findings, so it is not a SARIF rule.
+            (f[2] == "secret" && f[1] != "gitleaks_global_path_allowlist")
+                .then(|| format!("{}:{}", f[0], f[1]))
+        })
+        .collect();
+    let got: BTreeSet<String> = rules(&log)
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!got.is_empty());
+    assert_eq!(got, want);
     assert!(rules(&log)
         .iter()
         .all(|r| r["properties"]["category"] == "secret"));
+}
+
+#[test]
+fn rules_that_cannot_be_loaded_leave_a_valid_log() {
+    let repo = Repo::new();
+    repo.write(
+        ".riskgrep.toml",
+        "[weight_overrides]\n\"secrets_core:no_such_rule\" = 1\n",
+    );
+    repo.write("key.txt", key_text(&aws(25)));
+    let log = repo.sarif(&["key.txt"]).sarif();
+    assert!(rules(&log).is_empty());
+    assert!(results(&log).is_empty());
+    assert_eq!(
+        notifications(&log)[0]["descriptor"]["id"],
+        "target-unscanned"
+    );
 }
 
 #[test]
@@ -517,6 +550,85 @@ fn a_blocked_target_is_an_error_notification() {
     let invocation = &log["runs"][0]["invocations"][0];
     assert_eq!(invocation["executionSuccessful"], false);
     assert_eq!(invocation["exitCode"], 2);
+}
+
+/// A met threshold exits 1 whatever else happened; a target that was not read
+/// and blocks still makes the run incomplete.
+#[test]
+fn a_blocked_target_beside_a_met_threshold_is_not_a_successful_run() {
+    let repo = Repo::new();
+    repo.write("key.txt", key_text(&aws(26)));
+    let run = repo.sarif(&["--fail-at", "secret=80", "key.txt", "missing.txt"]);
+    assert_eq!(run.code, 1);
+    let log = run.sarif();
+    assert_eq!(notifications(&log)[0]["level"], "error");
+    let invocation = &log["runs"][0]["invocations"][0];
+    assert_eq!(invocation["executionSuccessful"], false);
+    // The same target, allowed, leaves the run successful.
+    let run = repo.sarif(&[
+        "--fail-at",
+        "secret=80",
+        "--on-error",
+        "allow",
+        "key.txt",
+        "missing.txt",
+    ]);
+    assert_eq!(run.code, 1);
+    let log = run.sarif();
+    assert_eq!(
+        log["runs"][0]["invocations"][0]["executionSuccessful"],
+        true
+    );
+}
+
+/// A ruleset with a rule on member names whose weight depends on how many
+/// matches count, and a rule that always scores.
+fn tiered(repo: &Repo, tiers: &str) {
+    repo.write(
+        "rules/mine/ruleset.toml",
+        "id = \"mine\"\nversion = \"0.1.0\"\nlicence = \"MIT\"\ndescription = \"test\"\ncategories = [\"mine\"]\n",
+    );
+    repo.write(
+        "rules/mine/mine.yar",
+        format!(
+            "rule named {{ meta: category = \"mine\" weight = 40 tiers = \"{tiers}\" condition: path matches /\\.marked$/ }}\nrule word {{ meta: category = \"mine\" weight = 50 strings: $a = \"marker-word\" condition: $a }}\n"
+        ),
+    );
+    repo.write(
+        ".riskgrep.toml",
+        "extra_ruleset_dirs = [\"rules/mine\"]\nrulesets = [\"mine\"]\n",
+    );
+    let member = || b"marker-word\n".to_vec();
+    repo.write(
+        "b.zip",
+        synth::zip(&[
+            ("a.marked", member()),
+            ("b.marked", member()),
+            ("c.marked", member()),
+        ]),
+    );
+}
+
+/// Findings about a member as a whole count once toward a tier however many
+/// members they name, as in the container's score.
+#[test]
+fn tiers_count_matches_as_the_container_score_does() {
+    // One counted match: below the tier, then in the tier that scores.
+    for (tiers, score, level) in [("3:40", 50.0, "note"), ("1:40,3:0", 70.0, "warning")] {
+        let repo = Repo::new();
+        tiered(&repo, tiers);
+        let log = repo.sarif(&["b.zip"]).sarif();
+        assert_eq!(
+            log["runs"][0]["properties"]["scores"]["mine"], score,
+            "{tiers}"
+        );
+        let levels: Vec<&str> = results(&log)
+            .iter()
+            .filter(|r| r["ruleId"] == "mine:named")
+            .map(|r| r["level"].as_str().unwrap())
+            .collect();
+        assert_eq!(levels, [level; 3], "{tiers}");
+    }
 }
 
 #[test]
