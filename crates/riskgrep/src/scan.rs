@@ -4,7 +4,7 @@ use crate::cli::{threshold_map, BaselineArgs, Format, OnError, OnPartial, ScanAr
 use crate::{text, CliError};
 use riskgrep_core::config::{self, Config, Mode, Overrides};
 use riskgrep_core::model::meets_threshold;
-use riskgrep_core::scanner::{available_rulesets, resolve_rulesets};
+use riskgrep_core::scanner::{available_categories, resolve_rulesets};
 use riskgrep_core::suppress::{Baseline, IgnoreRules};
 use riskgrep_core::{Category, Report, RiskGrep, TargetStatus};
 use std::collections::{BTreeMap, BTreeSet};
@@ -63,14 +63,15 @@ pub fn load_config(overrides: Overrides) -> Result<(Config, Option<PathBuf>), Cl
 fn known_categories(cfg: &Config, root: Option<&Path>) -> Result<BTreeSet<String>, CliError> {
     let cwd = std::env::current_dir().ok();
     let base = root.map(Path::to_path_buf).or(cwd);
-    let sets = if cfg.rulesets.is_empty() {
-        available_rulesets(cfg, base.as_deref())?
-    } else {
-        let mut named = cfg.clone();
-        named.categories = None;
-        resolve_rulesets(&named, base.as_deref())?
-    };
-    Ok(sets
+    if cfg.rulesets.is_empty() {
+        return Ok(available_categories(cfg, base.as_deref())?
+            .into_iter()
+            .map(|c| c.0)
+            .collect());
+    }
+    let mut named = cfg.clone();
+    named.categories = None;
+    Ok(resolve_rulesets(&named, base.as_deref())?
         .iter()
         .flat_map(|r| r.categories.iter().map(|c| c.0.clone()))
         .collect())

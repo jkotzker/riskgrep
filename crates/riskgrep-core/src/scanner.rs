@@ -453,6 +453,23 @@ pub fn available_rulesets(
     rulesets_with(cfg, base, |_| true)
 }
 
+/// The categories of every ruleset this configuration can enable (see
+/// [`available_rulesets`]), read from the built-ins' manifests without
+/// assembling them.
+pub fn available_categories(
+    cfg: &Config,
+    base: Option<&Path>,
+) -> Result<BTreeSet<Category>, RiskGrepError> {
+    let mut cats: BTreeSet<Category> = builtin_manifests()
+        .into_iter()
+        .flat_map(|m| m.categories)
+        .collect();
+    for rs in rulesets_with(cfg, base, |_| false)? {
+        cats.extend(rs.categories);
+    }
+    Ok(cats)
+}
+
 /// The built-in rulesets `keep` accepts (the others are not assembled),
 /// then every `extra_ruleset_dirs` ruleset. An extra ruleset may not reuse
 /// any built-in's id, assembled or not.

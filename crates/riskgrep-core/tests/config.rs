@@ -967,4 +967,12 @@ fn every_rulesets_categories_are_available_whatever_is_enabled() {
             .collect();
     assert!(cats.contains("financial"), "{cats:?}");
     assert!(cats.contains("secret"), "{cats:?}");
+    // The manifests alone give the same categories.
+    let from_manifests: std::collections::BTreeSet<String> =
+        riskgrep_core::scanner::available_categories(&c, None)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.0)
+            .collect();
+    assert_eq!(from_manifests, cats);
 }
