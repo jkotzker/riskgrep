@@ -1,6 +1,6 @@
 //! The `scan` and `baseline` commands.
 
-use crate::cli::{threshold_map, BaselineArgs, Format, OnError, OnPartial, ScanArgs, Switch};
+use crate::cli::{threshold_map, BaselineArgs, Format, OnError, ScanArgs, Switch};
 use crate::{sarif, text, CliError};
 use riskgrep_core::config::{self, Config, Mode, Overrides};
 use riskgrep_core::model::meets_threshold;
@@ -161,11 +161,7 @@ pub fn scan(a: ScanArgs) -> Result<i32, CliError> {
     }
     let report = merge(parts);
 
-    let on_partial = match a.on_partial {
-        OnPartial::Error => on_error,
-        OnPartial::Allow => OnError::Allow,
-        OnPartial::Block => OnError::Block,
-    };
+    let on_partial = a.on_partial.action(on_error);
     let actions = Actions {
         on_error,
         on_partial,
