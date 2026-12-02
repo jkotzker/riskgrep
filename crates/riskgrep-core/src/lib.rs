@@ -1,3 +1,5 @@
+#[cfg(feature = "agent")]
+pub mod agent;
 pub mod bundle;
 pub mod cache;
 pub mod classify;

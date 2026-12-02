@@ -7,7 +7,58 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// Writing an executable and starting a program exclude each other. A
+/// program started by another thread while an executable is open for
+/// writing inherits that descriptor until its own `exec`, and on Linux
+/// starting the executable in that window fails with "Text file busy"
+/// (`ETXTBSY`). Every start in this file holds the read lock until `spawn`
+/// returns (the child has run `exec`, which closes the inherited
+/// descriptors), and every executable is written under the write lock.
+static EXEC: RwLock<()> = RwLock::new(());
+
+fn exec_read() -> RwLockReadGuard<'static, ()> {
+    EXEC.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn exec_write() -> RwLockWriteGuard<'static, ()> {
+    EXEC.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starts `cmd` under [`EXEC`].
+fn start(cmd: &mut Command) -> Child {
+    let _g = exec_read();
+    cmd.spawn().unwrap()
+}
+
+/// What [`Command::output`] gives, with the start under [`EXEC`].
+fn output(cmd: &mut Command) -> Output {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    start(cmd).wait_with_output().unwrap()
+}
+
+/// Copies the executable `from` to `to` under [`EXEC`].
+fn copy_exe(from: &Path, to: &Path) {
+    let _g = exec_write();
+    fs::copy(from, to).unwrap();
+}
+
+/// Writes an executable script to `path` under [`EXEC`].
+fn write_exe(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = exec_write();
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The hook binary under test.
+fn hook_exe() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_riskgrep-claude"))
+}
 
 struct Out {
     stdout: String,
@@ -47,7 +98,7 @@ fn lone_hook() -> &'static Path {
         .get_or_init(|| {
             let d = tempfile::tempdir().unwrap();
             let p = d.path().join("riskgrep-claude");
-            fs::copy(env!("CARGO_BIN_EXE_riskgrep-claude"), &p).unwrap();
+            copy_exe(hook_exe(), &p);
             (d, p)
         })
         .1
@@ -120,12 +171,14 @@ impl Env {
     }
 
     fn git_init(&self) {
-        let ok = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(self.dir())
-            .status()
-            .unwrap()
-            .success();
+        let ok = start(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(self.dir()),
+        )
+        .wait()
+        .unwrap()
+        .success();
         assert!(ok);
     }
 
@@ -148,12 +201,11 @@ impl Env {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = start(
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
         child.stdin.take().unwrap().write_all(stdin).unwrap();
         let o = child.wait_with_output().unwrap();
         Out {
@@ -188,6 +240,42 @@ impl Env {
         });
         self.run_bin(bin, input.to_string().as_bytes())
     }
+}
+
+/// Starts executables the moment they are written while other threads keep
+/// starting programs, as the tests in this file do in parallel. With the
+/// [`EXEC`] guards removed, it failed with "Text file busy" within 0.11 s in
+/// each of 3 runs on Linux 7.2 (`cargo test -p riskgrep-claude --test hook
+/// an_executable_just_written_always_starts`), and passed in 4 of 4 with
+/// them. Elsewhere it passes either way.
+#[test]
+fn an_executable_just_written_always_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let stop = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let others: Vec<_> = (0..4)
+        .map(|_| {
+            std::thread::spawn(move || {
+                while std::time::Instant::now() < stop {
+                    assert!(output(&mut Command::new("true")).status.success());
+                }
+            })
+        })
+        .collect();
+    // A long script keeps it open for writing long enough to be inherited.
+    let script = format!("#!/bin/sh\n#{}\nexit 0\n", "x".repeat(64 << 10));
+    let mut n = 0;
+    while std::time::Instant::now() < stop {
+        let p = dir.path().join(format!("exe{n}"));
+        write_exe(&p, &script);
+        let status = start(Command::new(&p).stdin(Stdio::null())).wait().unwrap();
+        assert!(status.success(), "{n}");
+        fs::remove_file(&p).unwrap();
+        n += 1;
+    }
+    for t in others {
+        t.join().unwrap();
+    }
+    assert!(n > 0);
 }
 
 /// Mode-000 files stay readable to root, so tests that rely on them skip.
@@ -994,11 +1082,11 @@ fn never_allows() {
 #[test]
 fn print_config_outputs_settings_block() {
     let e = Env::new();
-    let o = Command::new(env!("CARGO_BIN_EXE_riskgrep-claude"))
-        .arg("print-config")
-        .env("HOME", e.home.path())
-        .output()
-        .unwrap();
+    let o = output(
+        Command::new(hook_exe())
+            .arg("print-config")
+            .env("HOME", e.home.path()),
+    );
     assert_eq!(o.status.code(), Some(0));
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     let h = &v["hooks"]["PreToolUse"][0];
@@ -1020,19 +1108,13 @@ fn print_config_outputs_settings_block() {
 
 #[test]
 fn print_config_can_leave_out_on_failure() {
-    let o = Command::new(env!("CARGO_BIN_EXE_riskgrep-claude"))
-        .args(["print-config", "--no-block-on-failure"])
-        .output()
-        .unwrap();
+    let o = output(Command::new(hook_exe()).args(["print-config", "--no-block-on-failure"]));
     assert_eq!(o.status.code(), Some(0));
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     let h = &v["hooks"]["PreToolUse"][0]["hooks"][0];
     assert_eq!(h["command"], "riskgrep-claude");
     assert!(h.get("onFailure").is_none(), "{h}");
-    let o = Command::new(env!("CARGO_BIN_EXE_riskgrep-claude"))
-        .args(["print-config", "--bogus"])
-        .output()
-        .unwrap();
+    let o = output(Command::new(hook_exe()).args(["print-config", "--bogus"]));
     assert_eq!(o.status.code(), Some(3));
     assert!(o.stdout.is_empty());
 }
@@ -1048,14 +1130,12 @@ fn hook_beside_riskgrep(dir: &Path) -> (PathBuf, String) {
 
 /// [`hook_beside_riskgrep`], with a `riskgrep` that reports `version`.
 fn hook_beside_version(dir: &Path, version: &str) -> (PathBuf, String) {
-    use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let hook = bin.join("riskgrep-claude");
-    fs::copy(env!("CARGO_BIN_EXE_riskgrep-claude"), &hook).unwrap();
+    copy_exe(hook_exe(), &hook);
     let riskgrep = bin.join("riskgrep");
-    fs::write(&riskgrep, format!("#!/bin/sh\necho riskgrep {version}\n")).unwrap();
-    fs::set_permissions(&riskgrep, fs::Permissions::from_mode(0o755)).unwrap();
+    write_exe(&riskgrep, &format!("#!/bin/sh\necho riskgrep {version}\n"));
     let trusted = fs::canonicalize(riskgrep).unwrap();
     (hook, trusted.to_str().unwrap().to_string())
 }
@@ -1278,7 +1358,7 @@ fn without_a_trusted_binary_nothing_is_offered_or_exempt() {
     let bin = tools.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
     let hook = bin.join("riskgrep-claude");
-    fs::copy(env!("CARGO_BIN_EXE_riskgrep-claude"), &hook).unwrap();
+    copy_exe(hook_exe(), &hook);
     let f = e.write("config.env", aws_file().as_bytes());
     let (_, reason) = e
         .run_with(&hook, "Read", json!({ "file_path": f }))

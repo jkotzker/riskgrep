@@ -70,12 +70,20 @@ fn defaults_match_design() {
             deny: Some(95.0)
         }
     );
+    assert_eq!(
+        t[&cat("financial")],
+        Threshold {
+            ask: Some(60.0),
+            deny: Some(85.0)
+        }
+    );
     assert_eq!(c.claude_code.on_error, Action::Ask);
     assert_eq!(c.claude_code.on_skipped, Action::Allow);
     assert_eq!(c.claude_code.on_unresolved, Action::Allow);
     assert_eq!(c.claude_code.time_budget_ms, 2000);
     assert_eq!(c.git.block_at[&cat("secret")], 80.0);
     assert_eq!(c.git.block_at[&cat("biometric")], 75.0);
+    assert_eq!(c.git.block_at[&cat("financial")], 70.0);
     assert_eq!(c.git.on_error, Action::Block);
     assert_eq!(c.git.on_skipped, Action::Allow);
     assert!(!c.git.full_files);
@@ -262,6 +270,7 @@ fn meta(weight: f64) -> RuleMeta {
         family_cap: None,
         post: vec![],
         line_complete: false,
+        low_entropy: false,
         path_allowlist: false,
     }
 }
@@ -880,4 +889,90 @@ fn path_allowlist_is_on_by_default_and_each_integration_may_override_it() {
     drop(e);
     let bad = env(Some("path_allowlist = \"off\"\n"), None);
     assert!(load(Mode::Cli, Some(bad.root()), Overrides::default()).is_err());
+}
+
+fn enabled_ids(cfg: &Config, base: Option<&Path>) -> Vec<String> {
+    riskgrep_core::scanner::resolve_rulesets(cfg, base)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect()
+}
+
+#[test]
+fn a_ruleset_off_by_default_runs_only_when_named() {
+    // `financial_core` ships with `enabled_by_default = false`: a default
+    // run leaves it out, and naming its category or its id enables it.
+    let e = env(None, None);
+    let c = load(Mode::Cli, None, Overrides::default()).unwrap();
+    assert_eq!(
+        enabled_ids(&c, None),
+        ["biometric_embeddings", "secrets_core"]
+    );
+    let only = |o: Overrides| enabled_ids(&load(Mode::Cli, None, o).unwrap(), None);
+    assert_eq!(
+        only(Overrides {
+            categories: Some(vec![cat("financial")]),
+            ..Default::default()
+        }),
+        ["financial_core"]
+    );
+    assert_eq!(
+        only(Overrides {
+            rulesets: Some(vec!["financial_core".into()]),
+            ..Default::default()
+        }),
+        ["financial_core"]
+    );
+    drop(e);
+    let _e = env(Some("categories = [\"secret\", \"financial\"]\n"), None);
+    let c = load(Mode::Cli, None, Overrides::default()).unwrap();
+    assert_eq!(enabled_ids(&c, None), ["financial_core", "secrets_core"]);
+}
+
+#[test]
+fn an_extra_ruleset_may_be_off_by_default() {
+    let e = env(Some("extra_ruleset_dirs = [\"on\", \"off\"]\n"), None);
+    let dir = e.home.path().join(".config/riskgrep");
+    rule_dir(&dir.join("on"), "extra_on", 10, "probe-on");
+    rule_dir(&dir.join("off"), "extra_off", 10, "probe-off");
+    let manifest = dir.join("off/ruleset.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, format!("{text}enabled_by_default = false\n")).unwrap();
+    let c = load(Mode::Cli, None, Overrides::default()).unwrap();
+    let ids = enabled_ids(&c, None);
+    assert!(ids.contains(&"extra_on".to_string()), "{ids:?}");
+    assert!(!ids.contains(&"extra_off".to_string()), "{ids:?}");
+    let c = load(
+        Mode::Cli,
+        None,
+        Overrides {
+            rulesets: Some(vec!["extra_off".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(enabled_ids(&c, None), ["extra_off"]);
+}
+
+#[test]
+fn every_rulesets_categories_are_available_whatever_is_enabled() {
+    let _e = env(None, None);
+    let c = load(Mode::Cli, None, Overrides::default()).unwrap();
+    let cats: std::collections::BTreeSet<String> =
+        riskgrep_core::scanner::available_rulesets(&c, None)
+            .unwrap()
+            .iter()
+            .flat_map(|r| r.categories.iter().map(|c| c.0.clone()))
+            .collect();
+    assert!(cats.contains("financial"), "{cats:?}");
+    assert!(cats.contains("secret"), "{cats:?}");
+    // The manifests alone give the same categories.
+    let from_manifests: std::collections::BTreeSet<String> =
+        riskgrep_core::scanner::available_categories(&c, None)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.0)
+            .collect();
+    assert_eq!(from_manifests, cats);
 }

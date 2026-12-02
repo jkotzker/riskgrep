@@ -220,6 +220,15 @@ impl Default for Config {
                             deny: Some(95.0),
                         },
                     ),
+                    // Off by default (the `financial_core` ruleset): these
+                    // apply once it is enabled.
+                    (
+                        cat("financial"),
+                        Threshold {
+                            ask: Some(60.0),
+                            deny: Some(85.0),
+                        },
+                    ),
                 ]),
                 on_error: Action::Ask,
                 on_skipped: Action::Allow,
@@ -231,7 +240,11 @@ impl Default for Config {
                 mcp: McpTable::default(),
             },
             git: GitConfig {
-                block_at: BTreeMap::from([(cat("secret"), 80.0), (cat("biometric"), 75.0)]),
+                block_at: BTreeMap::from([
+                    (cat("secret"), 80.0),
+                    (cat("biometric"), 75.0),
+                    (cat("financial"), 70.0),
+                ]),
                 on_error: Action::Block,
                 on_skipped: Action::Allow,
                 on_partial: OnPartial::Error,

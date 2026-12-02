@@ -42,6 +42,7 @@ fn report_json_shape() {
         }],
         fingerprints: vec![[0u8; 32]],
         line_complete: false,
+        low_entropy: false,
         member: None,
     });
     let r = Report::from_targets("0.1.0", "bundle-1", vec![t]);
@@ -178,6 +179,7 @@ fn fingerprints_not_serialized() {
         shape: vec![],
         fingerprints: vec![[7u8; 32]],
         line_complete: false,
+        low_entropy: false,
         member: None,
     };
     let s = serde_json::to_string(&e).unwrap();
@@ -226,6 +228,7 @@ fn non_container_target_json_is_unchanged() {
         shape: vec![],
         fingerprints: vec![[0u8; 32]],
         line_complete: true,
+        low_entropy: false,
         member: None,
     });
     let p = target(

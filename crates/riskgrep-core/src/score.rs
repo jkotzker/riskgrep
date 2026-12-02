@@ -197,17 +197,22 @@ pub fn score_target(
     score(&contribs)
 }
 
-/// Scores of a container: its members' evidence merged by rule, as if the
-/// container were one file holding everything its members hold, then
-/// scored like [`score_target`]. Located evidence of one rule adds its
-/// counts across members; location-free evidence of one rule (path and
-/// condition-only rules, which can fire on every member because member
-/// paths share the container's path) counts once, however many members it
-/// fired on.
+/// Scores of a container: its members' evidence merged by rule
+/// ([`merged_by_rule`]), as if the container were one file holding everything
+/// its members hold, then scored like [`score_target`].
 pub fn score_container(
     evidence: &[Evidence],
     meta: &HashMap<String, RuleMeta>,
 ) -> BTreeMap<Category, f64> {
+    score_target(&merged_by_rule(evidence), meta)
+}
+
+/// One entry per rule, with the count its score uses: located evidence of one
+/// rule adds its counts across a container's members; location-free evidence
+/// of one rule (path and condition-only rules, which can fire on every member
+/// because member paths share the container's path) counts once, however many
+/// members it fired on. The other fields are those of the rule's first entry.
+pub fn merged_by_rule(evidence: &[Evidence]) -> Vec<Evidence> {
     let mut merged: Vec<Evidence> = Vec::new();
     // Per merged rule: summed located count, largest location-free count.
     let mut counts: Vec<(u32, u32)> = Vec::new();
@@ -230,5 +235,5 @@ pub fn score_container(
     for (m, (located, free)) in merged.iter_mut().zip(counts) {
         m.count = located.saturating_add(free);
     }
-    score_target(&merged, meta)
+    merged
 }

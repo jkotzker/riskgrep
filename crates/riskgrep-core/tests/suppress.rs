@@ -25,6 +25,7 @@ fn ev(rule: &str, secrets: &[(&str, u64)]) -> Evidence {
             .map(|(s, _)| *blake3::hash(s.as_bytes()).as_bytes())
             .collect(),
         line_complete: false,
+        low_entropy: false,
         member: None,
     }
 }

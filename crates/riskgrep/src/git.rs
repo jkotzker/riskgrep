@@ -616,6 +616,7 @@ mod tests {
             shape: vec![],
             fingerprints: vec![],
             line_complete: true,
+            low_entropy: false,
             member: Some(member.into()),
         };
         let mut evidence = vec![ev("config/.env", 4), ev("key.der", 0)];

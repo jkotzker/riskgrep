@@ -1,5 +1,6 @@
 //! Post-processors: Rust refinements applied to each YARA match.
 
+mod checksum;
 mod codes;
 mod entropy;
 mod floats;
@@ -13,6 +14,9 @@ use regex::bytes::{Regex, RegexBuilder};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+pub use checksum::{
+    aba_valid, card_candidates, card_issuer, iban_candidates, iban_valid, luhn, Checksum, Scheme,
+};
 pub use codes::{code_line_runs, CodeLines};
 pub use entropy::{shannon, Entropy};
 pub use floats::{float_arrays, FloatArray, FloatRun};
@@ -104,6 +108,22 @@ pub fn build(
             Box::new(Stopwords::new(words).hex_min_len(hex_min_len.map(|n| n as usize)))
         }
         PostSpec::AllowRegex { regex } => Box::new(AllowRegex::new(re("allow_regex", regex)?)),
+        PostSpec::Checksum {
+            scheme,
+            allow,
+            find,
+            expiry,
+        } => {
+            let s = Scheme::parse(scheme)
+                .ok_or(("checksum", format!("unknown checksum `{scheme}`")))?;
+            let words: &[String] = match allow {
+                Some(list) => stopwords
+                    .get(list)
+                    .ok_or(("checksum_allow", format!("list `{list}` not found")))?,
+                None => &[],
+            };
+            Box::new(Checksum::new(s, words).find(*find).expiry(*expiry))
+        }
         PostSpec::CodeLines { min_codes } => Box::new(CodeLines {
             min_codes: *min_codes,
         }),

@@ -16,7 +16,7 @@ use crate::model::{
     Category, ContainerReport, Evidence, MemberReport, Report, TargetReport, TargetStatus,
 };
 use crate::repo::SearchEnv;
-use crate::ruleset::{builtin_rulesets, Ruleset};
+use crate::ruleset::{builtin_manifests, BuiltinManifest, Ruleset};
 use crate::score::{score_container, score_target};
 use crate::suppress::{self, Baseline};
 use std::cell::RefCell;
@@ -325,6 +325,57 @@ pub(crate) fn classify_member(name: &str, head: &[u8], size: u64) -> FileClass {
 /// into memory whole, hashed, and walked from that copy.
 const CONTAINER_HASH_MAX: u64 = 64 << 20;
 
+/// The most bytes, other than ASCII whitespace, that content may hold
+/// outside the locations of `low_entropy` rules and still be kept out of the
+/// cache (see [`mostly_low_entropy`]). It covers one record with its labels:
+/// `Card number: … Exp: 12/27 CVV: 123`, a JSON object of a card number,
+/// expiry, and code, or `Routing number: … Account number: …`.
+pub(crate) const LOW_ENTROPY_REST_MAX: usize = 64;
+
+/// `bytes` is almost all values of `low_entropy` rules, so a digest of the
+/// whole of it can be reversed by trying each value, as for the values
+/// themselves: `ev` holds evidence of such a rule, and either one of them has
+/// no location (taken to cover all of `bytes`) or at most
+/// [`LOW_ENTROPY_REST_MAX`] bytes outside their locations are not ASCII
+/// whitespace. Such content is neither cached nor given a stat row, so the
+/// cache holds no digest of it. `ev`'s locations must be offsets in `bytes`.
+pub(crate) fn mostly_low_entropy(bytes: &[u8], ev: &[Evidence]) -> bool {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for e in ev.iter().filter(|e| e.low_entropy) {
+        if e.locations.is_empty() {
+            return true;
+        }
+        for l in &e.locations {
+            let start = (l.start as usize).min(bytes.len());
+            ranges.push((start, (l.end as usize).clamp(start, bytes.len())));
+        }
+    }
+    if ranges.is_empty() {
+        return false;
+    }
+    ranges.sort_unstable();
+    let mut rest = 0usize;
+    let mut at = 0usize;
+    let gaps = ranges
+        .iter()
+        .map(|&(s, e)| {
+            let gap = (at, s.max(at));
+            at = at.max(e);
+            gap
+        })
+        .collect::<Vec<_>>();
+    for (s, e) in gaps.into_iter().chain([(at, bytes.len())]) {
+        rest += bytes[s..e]
+            .iter()
+            .filter(|b| !b.is_ascii_whitespace())
+            .count();
+        if rest > LOW_ENTROPY_REST_MAX {
+            return false;
+        }
+    }
+    true
+}
+
 /// The extractor that reads `class`, when it is a container with one.
 fn container_of(class: &FileClass) -> Option<&'static dyn Extractor> {
     match class {
@@ -441,13 +492,49 @@ fn new_scanner<'r>(engine: &'r Engine, cfg: &Config) -> yara_x::Scanner<'r> {
     s
 }
 
-/// Resolve the enabled rulesets: built-ins plus `extra_ruleset_dirs`, narrowed
-/// to `cfg.rulesets` when it names any, then to rulesets scoring an enabled
-/// category. [`config::load`] makes every directory absolute (relative to
-/// the config file that named it); `base` anchors a relative directory only
-/// in a configuration built by hand.
-pub fn resolve_rulesets(cfg: &Config, base: Option<&Path>) -> Result<Vec<Ruleset>, RiskGrepError> {
-    let mut all = builtin_rulesets();
+/// Every ruleset this configuration can enable: the built-ins, then the
+/// `extra_ruleset_dirs` rulesets, whether or not they are enabled by default
+/// or selected by `rulesets` and `categories`. [`config::load`] makes every
+/// directory absolute (relative to the config file that named it); `base`
+/// anchors a relative directory only in a configuration built by hand.
+pub fn available_rulesets(
+    cfg: &Config,
+    base: Option<&Path>,
+) -> Result<Vec<Ruleset>, RiskGrepError> {
+    rulesets_with(cfg, base, |_| true)
+}
+
+/// The categories of every ruleset this configuration can enable (see
+/// [`available_rulesets`]), read from the built-ins' manifests without
+/// assembling them.
+pub fn available_categories(
+    cfg: &Config,
+    base: Option<&Path>,
+) -> Result<BTreeSet<Category>, RiskGrepError> {
+    let mut cats: BTreeSet<Category> = builtin_manifests()
+        .into_iter()
+        .flat_map(|m| m.categories)
+        .collect();
+    for rs in rulesets_with(cfg, base, |_| false)? {
+        cats.extend(rs.categories);
+    }
+    Ok(cats)
+}
+
+/// The built-in rulesets `keep` accepts (the others are not assembled),
+/// then every `extra_ruleset_dirs` ruleset. An extra ruleset may not reuse
+/// any built-in's id, assembled or not.
+fn rulesets_with(
+    cfg: &Config,
+    base: Option<&Path>,
+    keep: impl Fn(&BuiltinManifest) -> bool,
+) -> Result<Vec<Ruleset>, RiskGrepError> {
+    let manifests = builtin_manifests();
+    let mut all: Vec<Ruleset> = manifests
+        .iter()
+        .filter(|m| keep(m))
+        .map(BuiltinManifest::load)
+        .collect();
     for d in &cfg.extra_ruleset_dirs {
         let dir = match base {
             Some(b) if d.is_relative() => b.join(d),
@@ -459,7 +546,7 @@ pub fn resolve_rulesets(cfg: &Config, base: Option<&Path>) -> Result<Vec<Ruleset
             Ruleset::load_dir
         };
         let rs = load(&dir).map_err(|e| error(format!("ruleset: {e}")))?;
-        if all.iter().any(|r| r.id == rs.id) {
+        if manifests.iter().any(|m| m.id == rs.id) || all.iter().any(|r| r.id == rs.id) {
             return Err(error(format!(
                 "ruleset id `{}` in {} is already defined",
                 rs.id,
@@ -468,6 +555,27 @@ pub fn resolve_rulesets(cfg: &Config, base: Option<&Path>) -> Result<Vec<Ruleset
         }
         all.push(rs);
     }
+    Ok(all)
+}
+
+/// Resolve the enabled rulesets from [`available_rulesets`]: those named in
+/// `cfg.rulesets` when it names any, else every one, narrowed to rulesets
+/// scoring a category in `cfg.categories` when that is set. With neither
+/// set, only the rulesets enabled by default run
+/// ([`Ruleset::enabled_by_default`]): naming a category or a ruleset is
+/// what turns on one that is off by default.
+pub fn resolve_rulesets(cfg: &Config, base: Option<&Path>) -> Result<Vec<Ruleset>, RiskGrepError> {
+    // Built-ins the selection below would drop are not assembled at all.
+    let all = rulesets_with(cfg, base, |m| {
+        if !cfg.rulesets.is_empty() {
+            cfg.rulesets.contains(&m.id)
+        } else {
+            match &cfg.categories {
+                Some(cats) => m.categories.iter().any(|c| cats.contains(c)),
+                None => m.enabled_by_default,
+            }
+        }
+    })?;
     let mut selected = if cfg.rulesets.is_empty() {
         all
     } else {
@@ -484,8 +592,10 @@ pub fn resolve_rulesets(cfg: &Config, base: Option<&Path>) -> Result<Vec<Ruleset
         }
         out
     };
-    if let Some(cats) = &cfg.categories {
-        selected.retain(|r| r.categories.iter().any(|c| cats.contains(c)));
+    match &cfg.categories {
+        Some(cats) => selected.retain(|r| r.categories.iter().any(|c| cats.contains(c))),
+        None if cfg.rulesets.is_empty() => selected.retain(|r| r.enabled_by_default),
+        None => {}
     }
     if selected.is_empty() {
         return Err(error("no rulesets enabled"));
@@ -728,6 +838,26 @@ impl RiskGrep {
             MetaState::Loaded(sm) => sm.keys.get(rule).map(String::as_str),
             _ => None,
         }
+    }
+
+    /// Every rule that scores in this scanner, keyed `namespace:rule` (the
+    /// namespace is the ruleset id), in key order, with weight overrides
+    /// applied: the enabled rulesets' rules in the scored categories. Path
+    /// allowlist rules, which yield no evidence, are left out. Loads the
+    /// rules if no scan has; empty when they cannot be loaded.
+    pub fn scoring_rules(&mut self) -> Vec<(String, RuleMeta)> {
+        self.ensure_meta();
+        let MetaState::Loaded(sm) = &self.meta else {
+            return Vec::new();
+        };
+        let mut rules: Vec<(String, RuleMeta)> = sm
+            .meta
+            .iter()
+            .filter(|(_, m)| !m.path_allowlist && self.categories.contains(&m.category))
+            .map(|(k, m)| (k.clone(), m.clone()))
+            .collect();
+        rules.sort_by(|a, b| a.0.cmp(&b.0));
+        rules
     }
 
     /// Score file names without their content: each name is scanned as an
@@ -1121,14 +1251,21 @@ impl RiskGrep {
         };
         let (mut ev, engine_not_read) = (scan.evidence, scan.not_read);
         let allowlisted = scan.path_allowlisted;
+        // Measured before the offsets are moved to the file's: they are
+        // offsets in the scanned bytes here.
+        let uncached = mostly_low_entropy(&p.content.bytes, &ev);
         if let Some(d) = &p.content.decoded {
             d.place(&mut ev);
         } else if let Some(tail) = p.content.tail {
             place_tail(&mut ev, tail);
         }
         // Evidence from content a processor could not fully inspect is not
-        // cached: a hit means a full scan, as with partial reads.
-        if let (Some(c), Some(h), None) = (self.cache.as_ref(), p.hash, &engine_not_read) {
+        // cached: a hit means a full scan, as with partial reads. Content
+        // that is almost all low-entropy values is not cached either, and
+        // since its evidence row is never written, the stat-row lookup in
+        // `prepare_file` cannot find a hit for it.
+        let hash = p.hash.filter(|_| !uncached);
+        if let (Some(c), Some(h), None) = (self.cache.as_ref(), hash, &engine_not_read) {
             c.put_entry(h, &p.ekey, &ev, None, allowlisted);
             if let Some((k, examined)) = &p.stat {
                 c.put_stat(k, h, *examined);
@@ -1164,6 +1301,10 @@ impl RiskGrep {
         let mut scanned: Vec<u64> = Vec::new();
         // Paths of the members a path allowlist applied to.
         let mut allowlisted: BTreeSet<String> = BTreeSet::new();
+        // Set when a member's content is almost all low-entropy values: the
+        // container is then not cached, as a file of that content would not
+        // be (the container's digest can be as guessable as the member's).
+        let mut uncached = false;
         for m in x.members {
             let left = deadline.saturating_duration_since(Instant::now());
             let cause = if left.is_zero() {
@@ -1177,6 +1318,7 @@ impl RiskGrep {
                             allowlisted.insert(m.path.clone());
                         }
                         let mut ev = scan.evidence;
+                        uncached |= mostly_low_entropy(&m.content.bytes, &ev);
                         if let Some(note) = scan.not_read {
                             unread.push(Unread {
                                 seq: m.seq,
@@ -1246,7 +1388,7 @@ impl RiskGrep {
                 .collect(),
         };
         let any_allowlisted = !allowlisted.is_empty();
-        if status == TargetStatus::Scanned {
+        if status == TargetStatus::Scanned && !uncached {
             if let (Some(c), Some(h)) = (self.cache.as_ref(), p.hash) {
                 c.put_entry(h, &p.ekey, &ev_all, Some(&counts), any_allowlisted);
                 if let Some((k, examined)) = &p.stat {
@@ -1394,6 +1536,7 @@ impl RiskGrep {
                 e.weight = m.weight;
             }
             e.line_complete = m.is_some_and(|m| m.line_complete);
+            e.low_entropy = m.is_some_and(|m| m.low_entropy);
         }
         let rel = raw.rel;
         suppress::apply(
@@ -1574,5 +1717,62 @@ mod tests {
             evidence_key("bundle", None, true, "a.txt"),
             evidence_key("bundle", None, false, "a.txt")
         );
+    }
+
+    fn ev(low: bool, at: &[(u64, u64)]) -> Evidence {
+        Evidence {
+            rule: "r".into(),
+            category: Category("financial".into()),
+            weight: 1.0,
+            count: at.len() as u32,
+            locations: at
+                .iter()
+                .map(|&(start, end)| crate::model::Location {
+                    start,
+                    end,
+                    line_start: 1,
+                    line_end: 1,
+                })
+                .collect(),
+            shape: vec![],
+            fingerprints: vec![[0; 32]; at.len()],
+            line_complete: false,
+            low_entropy: low,
+            member: None,
+        }
+    }
+
+    #[test]
+    fn content_is_mostly_low_entropy_up_to_the_threshold() {
+        let value = b"4000000000000000";
+        let with_rest = |n: usize| {
+            let mut b = value.to_vec();
+            b.extend(b" \n\t".repeat(10));
+            b.extend(vec![b'x'; n]);
+            b
+        };
+        let at = [(0, value.len() as u64)];
+        for (n, expect) in [
+            (0, true),
+            (LOW_ENTROPY_REST_MAX, true),
+            (LOW_ENTROPY_REST_MAX + 1, false),
+        ] {
+            assert_eq!(
+                mostly_low_entropy(&with_rest(n), &[ev(true, &at)]),
+                expect,
+                "{n}"
+            );
+        }
+        // Evidence of other rules does not count, nor covers the rest.
+        assert!(!mostly_low_entropy(value, &[ev(false, &at)]));
+        assert!(!mostly_low_entropy(
+            &with_rest(LOW_ENTROPY_REST_MAX + 1),
+            &[ev(true, &at), ev(false, &[(0, 200)])]
+        ));
+        // Overlapping and out-of-range locations, and none at all.
+        let b = with_rest(LOW_ENTROPY_REST_MAX + 1);
+        assert!(mostly_low_entropy(&b, &[ev(true, &[(0, 10), (5, 200)])]));
+        assert!(mostly_low_entropy(&b, &[ev(true, &[])]));
+        assert!(!mostly_low_entropy(&b, &[]));
     }
 }

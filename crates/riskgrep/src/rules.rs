@@ -7,7 +7,7 @@ use riskgrep_core::bundle::{compile_uncached, load_or_compile, Bundle};
 use riskgrep_core::config::{Config, Overrides};
 use riskgrep_core::engine::Engine;
 use riskgrep_core::ruleset::{builtin_test_files, Ruleset};
-use riskgrep_core::scanner::resolve_rulesets;
+use riskgrep_core::scanner::{available_rulesets, resolve_rulesets};
 use riskgrep_core::{Category, RiskGrep, TargetReport};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -172,7 +172,11 @@ fn embedded_suites() -> Result<Vec<Suite>, CliError> {
 }
 
 fn test() -> Result<i32, CliError> {
-    let (_, sets) = enabled()?;
+    // Every available ruleset's cases run, including those of rulesets off
+    // by default, which the configuration does not enable.
+    let (cfg, root) = load_config(Overrides::default())?;
+    let base = root.or_else(|| std::env::current_dir().ok());
+    let sets = available_rulesets(&cfg, base.as_deref())?;
     let all_rules = compile_all(&sets)?.meta;
     let suites = embedded_suites()?;
     let scratch = tempdir()?;
@@ -334,6 +338,7 @@ mod tests {
                     shape: vec![],
                     fingerprints: vec![],
                     line_complete: false,
+                    low_entropy: false,
                     member: None,
                 })
                 .collect(),
@@ -384,7 +389,7 @@ mod tests {
     #[test]
     fn shipped_cases_parse() {
         let suites = embedded_suites().unwrap();
-        assert_eq!(suites.len(), 2);
+        assert_eq!(suites.len(), 3);
         assert!(suites.iter().all(|s| !s.cases.is_empty()));
     }
 }

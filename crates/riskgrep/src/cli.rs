@@ -68,6 +68,8 @@ nothing to mask); 3 usage or configuration error."
 pub enum Format {
     Json,
     Text,
+    /// SARIF 2.1.0, for code scanning
+    Sarif,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -126,6 +128,13 @@ pub struct ScanArgs {
     /// --on-error
     #[arg(long, value_enum, default_value = "error")]
     pub on_partial: OnPartial,
+    /// What a skipped target (status skipped: an image, a binary of unknown
+    /// format, an archive holding nothing else, a symlink met in a directory
+    /// walk, or a file that is not regular) does to the exit status, unless a
+    /// score already met --fail-at: `block` exits 2. A symlink named on the
+    /// command line is followed
+    #[arg(long, value_enum, default_value = "allow")]
+    pub on_skipped: OnError,
     /// Whether rulesets' path allowlists apply (gitleaks' global path
     /// allowlist: vendored code, lock files, image and document names), which
     /// the converted secret rules skip. Default: the `path_allowlist` setting
@@ -259,6 +268,45 @@ pub fn parse() -> Cli {
     }
 }
 
+impl OnPartial {
+    /// What a target with content that was not read does, given `on_error`:
+    /// the shared rule, [`riskgrep_core::config::OnPartial::action`].
+    pub fn action(self, on_error: OnError) -> OnError {
+        riskgrep_core::config::OnPartial::from(self)
+            .action(on_error.into())
+            .into()
+    }
+}
+
+impl From<OnPartial> for riskgrep_core::config::OnPartial {
+    fn from(p: OnPartial) -> Self {
+        match p {
+            OnPartial::Error => Self::Error,
+            OnPartial::Allow => Self::Allow,
+            OnPartial::Block => Self::Block,
+        }
+    }
+}
+
+impl From<OnError> for riskgrep_core::config::Action {
+    fn from(e: OnError) -> Self {
+        match e {
+            OnError::Allow => Self::Allow,
+            OnError::Block => Self::Block,
+        }
+    }
+}
+
+impl From<riskgrep_core::config::Action> for OnError {
+    /// `allow` allows; any other action blocks the scan's exit status.
+    fn from(a: riskgrep_core::config::Action) -> Self {
+        match a {
+            riskgrep_core::config::Action::Allow => OnError::Allow,
+            _ => OnError::Block,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,5 +326,24 @@ mod tests {
     fn last_threshold_wins() {
         let m = threshold_map(&[("a".into(), 1.0), ("a".into(), 2.0)]);
         assert_eq!(m["a"], 2.0);
+    }
+
+    #[test]
+    fn on_partial_follows_the_shared_rule() {
+        use riskgrep_core::config;
+        // `error` takes the `on_error` action; the others are their own.
+        for on_error in [OnError::Allow, OnError::Block] {
+            assert_eq!(OnPartial::Error.action(on_error), on_error);
+            assert_eq!(OnPartial::Allow.action(on_error), OnError::Allow);
+            assert_eq!(OnPartial::Block.action(on_error), OnError::Block);
+            for p in [OnPartial::Error, OnPartial::Allow, OnPartial::Block] {
+                let shared = config::OnPartial::from(p).action(on_error.into());
+                assert_eq!(
+                    OnError::from(shared),
+                    p.action(on_error),
+                    "{p:?} {on_error:?}"
+                );
+            }
+        }
     }
 }

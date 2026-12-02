@@ -605,6 +605,7 @@ pub const CREDENTIAL_FILE_KINDS: &[&str] = &[
     "keepass_xml",
     "keepass_csv",
     "keepassxc_csv",
+    "keepassxc_csv_six",
     "dashlane_csv",
     "dashlane_json",
     "keeper_json",
@@ -650,6 +651,7 @@ pub const CREDENTIAL_FILE_KINDS: &[&str] = &[
     "firefox_csv_header_only",
     "keepass_xml_no_password",
     "keepass_csv_header_only",
+    "keepassxc_csv_six_header_only",
     "dashlane_json_no_password",
     "keeper_json_unrelated",
     "protonpass_csv_header_only",
@@ -661,6 +663,7 @@ pub const CREDENTIAL_FILE_KINDS: &[&str] = &[
     "otpauth_encoded_no_secret",
     "firefox_csv_bom_crlf",
     "keepassxc_csv_bom_crlf",
+    "keepassxc_csv_six_bom_crlf",
     "protonpass_csv_bom_crlf",
     "dashlane_json_bom_crlf",
 ];
@@ -1469,6 +1472,24 @@ pub fn credential_file(kind: &str, seed: u64) -> Vec<u8> {
                 .unwrap();
             }
         }
+        // The six columns KeePassXC wrote before TOTP, Icon, Last Modified,
+        // and Created were added (CsvExporter.cpp at tags 2.4.0 to 2.6.2).
+        "keepassxc_csv_six" | "keepassxc_csv_six_header_only" => {
+            let head = ["Group", "Title", "Username", "Password", "URL", "Notes"]
+                .map(|c| format!("\"{c}\""))
+                .join(",");
+            writeln!(out, "{head}").unwrap();
+            if kind == "keepassxc_csv_six" {
+                for l in logins(&mut r, 5) {
+                    writeln!(
+                        out,
+                        "\"Root/General\",\"{}\",\"{}\",\"{}\",\"{}\",\"\"",
+                        l.name, l.user, l.password, l.url
+                    )
+                    .unwrap();
+                }
+            }
+        }
         // Dashlane credentials export (`credentials.csv`).
         "dashlane_csv" => {
             let head = csv_row(&[
@@ -1814,4 +1835,525 @@ impl SafetensorsPastCap {
         f.seek(SeekFrom::Start(self.size - self.tail.len() as u64))?;
         f.write_all(&self.tail)
     }
+}
+
+// ---- financial data ----------------------------------------------------------
+// Card numbers, IBANs, and routing numbers are random, with valid check digits
+// computed here; account numbers, amounts, and names are random. Header rows are
+// joined from their columns, as for the credential files.
+
+fn luhn_digit(body: &str) -> char {
+    (b'0'..=b'9')
+        .map(char::from)
+        .find(|c| crate::post::luhn(format!("{body}{c}").as_bytes()))
+        .expect("one digit completes the check")
+}
+
+fn digits(r: &mut Rng, n: usize) -> String {
+    (0..n)
+        .map(|_| char::from(b'0' + (r.next_u64() % 10) as u8))
+        .collect()
+}
+
+/// Card networks [`fake_card`] accepts.
+pub const CARD_NETWORKS: &[&str] = &[
+    "visa",
+    "mastercard",
+    "amex",
+    "discover",
+    "jcb",
+    "unionpay",
+    "diners",
+];
+
+/// A random card number of `network` with a valid Luhn check digit, without
+/// separators. Panics on an unknown network.
+pub fn fake_card(network: &str, seed: u64) -> String {
+    let mut r = Rng::new(seed ^ 0xca4d);
+    let (prefix, len) = match network {
+        "visa" => ("4".to_string(), 16),
+        "mastercard" => (format!("5{}", 1 + r.next_u64() % 5), 16),
+        "amex" => (
+            if r.next_u64().is_multiple_of(2) {
+                "34"
+            } else {
+                "37"
+            }
+            .to_string(),
+            15,
+        ),
+        "discover" => ("6011".to_string(), 16),
+        "jcb" => (format!("35{}", 28 + r.next_u64() % 62), 16),
+        "unionpay" => ("62".to_string(), 16),
+        "diners" => ("36".to_string(), 14),
+        other => panic!("unknown card network {other}"),
+    };
+    let body = format!("{prefix}{}", digits(&mut r, len - prefix.len() - 1));
+    let c = luhn_digit(&body);
+    format!("{body}{c}")
+}
+
+/// `card` in groups of four joined by `sep` (American Express as 4-6-5).
+pub fn group_card(card: &str, sep: &str) -> String {
+    let cuts: &[usize] = if card.len() == 15 {
+        &[4, 10]
+    } else {
+        &[4, 8, 12]
+    };
+    let mut out = String::new();
+    let mut at = 0;
+    for &c in cuts.iter().chain(std::iter::once(&card.len())) {
+        if at > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(&card[at..c]);
+        at = c;
+    }
+    out
+}
+
+/// IBAN countries [`fake_iban`] accepts, with their IBAN lengths.
+pub const IBAN_COUNTRIES: &[(&str, usize)] = &[
+    ("DE", 22),
+    ("GB", 22),
+    ("FR", 27),
+    ("NL", 18),
+    ("ES", 24),
+    ("IT", 27),
+    ("BE", 16),
+    ("CH", 21),
+];
+
+/// A random IBAN for `country` with valid check digits, without spaces.
+/// Panics on an unknown country.
+pub fn fake_iban(country: &str, seed: u64) -> String {
+    let &(_, len) = IBAN_COUNTRIES
+        .iter()
+        .find(|(c, _)| *c == country)
+        .unwrap_or_else(|| panic!("unknown IBAN country {country}"));
+    let mut r = Rng::new(seed ^ 0x1ba4);
+    // Bank codes with letters (GB, NL) lead with four letters.
+    let letters = if matches!(country, "GB" | "NL") {
+        (0..4)
+            .map(|_| char::from(b'A' + (r.next_u64() % 26) as u8))
+            .collect::<String>()
+    } else {
+        String::new()
+    };
+    let bban = format!("{letters}{}", digits(&mut r, len - 4 - letters.len()));
+    (0..100)
+        .map(|k| format!("{country}{k:02}{bban}"))
+        .find(|s| crate::post::iban_valid(s.as_bytes()))
+        .expect("two check digits complete the check")
+}
+
+/// `iban` in groups of four joined by spaces, as printed.
+pub fn group_iban(iban: &str) -> String {
+    iban.as_bytes()
+        .chunks(4)
+        .map(|c| std::str::from_utf8(c).expect("ASCII"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A random US ABA routing number with a valid check digit.
+pub fn fake_routing(seed: u64) -> String {
+    let mut r = Rng::new(seed ^ 0xaba);
+    let symbols = [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 21, 22, 26, 31, 32];
+    let s = symbols[(r.next_u64() % symbols.len() as u64) as usize];
+    let body = format!("{s:02}{}", digits(&mut r, 6));
+    (0..10)
+        .map(|k| format!("{body}{k}"))
+        .find(|s| crate::post::aba_valid(s.as_bytes()))
+        .expect("one digit completes the check")
+}
+
+/// `card` with its check digit changed, so the Luhn check fails.
+pub fn break_check_digit(card: &str) -> String {
+    let last = card.as_bytes()[card.len() - 1] - b'0';
+    format!("{}{}", &card[..card.len() - 1], (last + 1) % 10)
+}
+
+fn amount(r: &mut Rng) -> String {
+    let cents = r.next_u64() % 250_000;
+    let sign = if r.next_u64().is_multiple_of(4) {
+        ""
+    } else {
+        "-"
+    };
+    format!("{sign}{}.{:02}", cents / 100, cents % 100)
+}
+
+fn day(r: &mut Rng, i: usize) -> (u64, u64) {
+    let _ = r.next_u64();
+    (1 + (i as u64 / 28) % 12, 1 + i as u64 % 28)
+}
+
+fn word(r: &mut Rng) -> &'static str {
+    const W: &[&str] = &[
+        "grocer", "fuel", "cafe", "transfer", "rent", "pharmacy", "books", "transit", "utility",
+        "online", "market", "hardware",
+    ];
+    W[(r.next_u64() % W.len() as u64) as usize]
+}
+
+/// Kinds accepted by [`financial_file`]: positives first (the rule each
+/// should fire is in its name), then hard negatives (`near_` and `plain_`).
+pub const FINANCIAL_FILE_KINDS: &[&str] = &[
+    "card_labelled",
+    "card_json",
+    "card_with_expiry",
+    "cards_bare",
+    "iban_text",
+    "iban_csv",
+    "routing_account",
+    "ofx_sgml",
+    "ofx_xml",
+    "qif_bank",
+    "qif_ccard",
+    "statement_csv_en",
+    "statement_csv_de",
+    "statement_csv_nl",
+    "statement_csv_fintech",
+    "tax_w2",
+    "payslip",
+    "near_card_bad_check",
+    "near_long_integers",
+    "near_float_digits",
+    "near_iban_bad_check",
+    "near_ean_barcodes",
+    "near_order_ids",
+    "near_tax_article",
+    "plain_expense_csv",
+    "plain_sales_csv",
+    "plain_ofx_mention",
+];
+
+/// The text of a financial file (or a hard negative) of the given kind,
+/// derived from `seed`. Panics on an unknown kind.
+pub fn financial_file(kind: &str, seed: u64) -> Vec<u8> {
+    let mut h = blake3::Hasher::new();
+    h.update(b"financial-file");
+    h.update(kind.as_bytes());
+    h.update(&seed.to_le_bytes());
+    let mut r = Rng::new(u64::from_le_bytes(
+        h.finalize().as_bytes()[..8].try_into().expect("8 bytes"),
+    ));
+    let s = r.next_u64();
+    let network = CARD_NETWORKS[(s % CARD_NETWORKS.len() as u64) as usize];
+    let card = fake_card(network, s);
+    let mut out = String::new();
+    match kind {
+        "card_labelled" => {
+            let sep = [" ", "-", ""][(s % 3) as usize];
+            let _ = write!(
+                out,
+                "Order notes\nCustomer paid by phone.\nCard number: {}\nThank you.\n",
+                group_card(&card, sep)
+            );
+        }
+        "card_json" => {
+            let _ = write!(
+                out,
+                "{{\n  \"customer\": \"c_{}\",\n  \"card_number\": \"{card}\",\n  \"exp_month\": {},\n  \"exp_year\": 2029\n}}\n",
+                digits(&mut r, 6),
+                1 + s % 12
+            );
+        }
+        "card_with_expiry" => {
+            let cols = ["name", "number", "expiry", "code"];
+            let _ = writeln!(out, "{}", cols.join(","));
+            for i in 0..3 {
+                let c = fake_card(CARD_NETWORKS[i % CARD_NETWORKS.len()], s + i as u64);
+                let _ = writeln!(
+                    out,
+                    "customer{i},{c},{:02}/{},{}",
+                    1 + (s + i as u64) % 12,
+                    27 + i,
+                    digits(&mut r, 3)
+                );
+            }
+        }
+        "cards_bare" => {
+            for i in 0..5u64 {
+                let c = fake_card(CARD_NETWORKS[(i % 7) as usize], s + i);
+                let _ = writeln!(out, "{c}");
+            }
+        }
+        "iban_text" => {
+            let (country, _) = IBAN_COUNTRIES[(s % IBAN_COUNTRIES.len() as u64) as usize];
+            let _ = write!(
+                out,
+                "Invoice {}\nPlease transfer the amount to\nIBAN: {}\nReference: {}\n",
+                digits(&mut r, 5),
+                group_iban(&fake_iban(country, s)),
+                digits(&mut r, 8)
+            );
+        }
+        "iban_csv" => {
+            let _ = writeln!(out, "payee;iban;amount");
+            for i in 0..3u64 {
+                let (country, _) = IBAN_COUNTRIES[((s + i) % IBAN_COUNTRIES.len() as u64) as usize];
+                let _ = writeln!(
+                    out,
+                    "payee{i};{};{}",
+                    fake_iban(country, s + i),
+                    amount(&mut r)
+                );
+            }
+        }
+        "routing_account" => {
+            let _ = write!(
+                out,
+                "Direct deposit form\nRouting number: {}\nAccount number: {}\nAccount type: checking\n",
+                fake_routing(s),
+                digits(&mut r, 10)
+            );
+        }
+        "ofx_sgml" | "ofx_xml" => {
+            if kind == "ofx_sgml" {
+                let header = [
+                    "OFXHEADER:100",
+                    "DATA:OFXSGML",
+                    "VERSION:102",
+                    "SECURITY:NONE",
+                    "ENCODING:USASCII",
+                    "CHARSET:1252",
+                    "COMPRESSION:NONE",
+                    "OLDFILEUID:NONE",
+                    "NEWFILEUID:NONE",
+                ];
+                let _ = write!(out, "{}\n\n", header.join("\n"));
+            } else {
+                out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+                let _ = writeln!(
+                    out,
+                    "<?OFX OFXHEADER=\"200\" VERSION=\"220\" SECURITY=\"NONE\" OLDFILEUID=\"NONE\" NEWFILEUID=\"NONE\"?>"
+                );
+            }
+            let _ = write!(
+                out,
+                "<OFX>\n<BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>USD</CURDEF>\n<BANKACCTFROM><BANKID>{}</BANKID><ACCTID>{}</ACCTID><ACCTTYPE>CHECKING</ACCTTYPE></BANKACCTFROM>\n<BANKTRANLIST>\n",
+                fake_routing(s),
+                digits(&mut r, 10)
+            );
+            for i in 0..4 {
+                let (m, d) = day(&mut r, i);
+                let _ = writeln!(
+                    out,
+                    "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>2026{m:02}{d:02}</DTPOSTED><TRNAMT>{}</TRNAMT><FITID>{}</FITID><NAME>{}</NAME></STMTTRN>",
+                    amount(&mut r),
+                    digits(&mut r, 12),
+                    word(&mut r)
+                );
+            }
+            out.push_str("</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1>\n</OFX>\n");
+        }
+        "qif_bank" | "qif_ccard" => {
+            let ty = if kind == "qif_bank" { "Bank" } else { "CCard" };
+            let _ = writeln!(out, "!Type:{ty}");
+            for i in 0..4 {
+                let (m, d) = day(&mut r, i);
+                let _ = write!(
+                    out,
+                    "D{m:02}/{d:02}/2026\nT{}\nP{}\n^\n",
+                    amount(&mut r),
+                    word(&mut r)
+                );
+            }
+        }
+        "statement_csv_en" | "statement_csv_de" | "statement_csv_nl" | "statement_csv_fintech" => {
+            let (cols, sep): (&[&str], &str) = match kind {
+                "statement_csv_en" => (
+                    &[
+                        "Transaction Date",
+                        "Post Date",
+                        "Description",
+                        "Category",
+                        "Type",
+                        "Amount",
+                        "Balance",
+                    ],
+                    ",",
+                ),
+                "statement_csv_de" => (
+                    &[
+                        "Buchungstag",
+                        "Valutadatum",
+                        "Buchungstext",
+                        "Verwendungszweck",
+                        "Betrag",
+                        "Saldo",
+                    ],
+                    ";",
+                ),
+                "statement_csv_nl" => (
+                    &[
+                        "Datum",
+                        "Naam / Omschrijving",
+                        "Rekening",
+                        "Af Bij",
+                        "Bedrag (EUR)",
+                        "Saldo na mutatie",
+                    ],
+                    ",",
+                ),
+                _ => (
+                    &[
+                        "Type",
+                        "Started Date",
+                        "Completed Date",
+                        "Description",
+                        "Amount",
+                        "Fee",
+                        "Currency",
+                        "Balance",
+                    ],
+                    ",",
+                ),
+            };
+            let _ = writeln!(out, "{}", cols.join(sep));
+            for i in 0..6 {
+                let (m, d) = day(&mut r, i);
+                let row: Vec<String> = cols
+                    .iter()
+                    .enumerate()
+                    .map(|(j, _)| match j {
+                        0 | 1 => format!("2026-{m:02}-{d:02}"),
+                        _ if j == cols.len() - 1 => amount(&mut r),
+                        _ => word(&mut r).to_string(),
+                    })
+                    .collect();
+                let _ = writeln!(out, "{}", row.join(sep));
+            }
+        }
+        "tax_w2" => {
+            let labels = [
+                "Employer identification number",
+                "Wages, tips, other compensation",
+                "Federal income tax withheld",
+                "Social security wages",
+                "Social security tax withheld",
+                "Medicare wages and tips",
+                "Medicare tax withheld",
+            ];
+            out.push_str("Form W-2 Wage and Tax Statement 2026\n");
+            for l in labels {
+                let _ = writeln!(out, "{l}: {}", amount(&mut r).trim_start_matches('-'));
+            }
+        }
+        "payslip" => {
+            let labels = [
+                "Pay period",
+                "Gross pay",
+                "Federal income tax withheld",
+                "Net pay",
+            ];
+            out.push_str("Earnings statement\n");
+            for l in labels {
+                let _ = writeln!(out, "{l}: {}", amount(&mut r).trim_start_matches('-'));
+            }
+        }
+        "near_card_bad_check" => {
+            let _ = write!(
+                out,
+                "Card number: {}\nCard number: {}\n",
+                group_card(&break_check_digit(&card), " "),
+                break_check_digit(&fake_card("visa", s + 1))
+            );
+        }
+        "near_long_integers" => {
+            out.push_str("const SEEDS: [u64; 30] = [\n");
+            for _ in 0..30 {
+                let _ = writeln!(
+                    out,
+                    "    {},",
+                    4_000_000_000_000_000u64 + r.next_u64() % 999_999_999_999_999
+                );
+            }
+            out.push_str("];\n");
+        }
+        "near_float_digits" => {
+            for _ in 0..20 {
+                let _ = writeln!(
+                    out,
+                    "0.{} {}",
+                    fake_card("visa", r.next_u64()),
+                    r.next_f64()
+                );
+            }
+        }
+        "near_iban_bad_check" => {
+            let iban = fake_iban("DE", s);
+            let bad = format!(
+                "{}{:02}{}",
+                &iban[..2],
+                (iban[2..4].parse::<u32>().expect("digits") + 1) % 100,
+                &iban[4..]
+            );
+            let _ = writeln!(out, "IBAN: {}", group_iban(&bad));
+        }
+        "near_ean_barcodes" => {
+            out.push_str("sku,ean,price\n");
+            for i in 0..20 {
+                let _ = writeln!(
+                    out,
+                    "sku{i},40{},{}",
+                    digits(&mut r, 11),
+                    amount(&mut r).trim_start_matches('-')
+                );
+            }
+        }
+        "near_order_ids" => {
+            for _ in 0..20 {
+                let _ = writeln!(
+                    out,
+                    "order {} shipped {}",
+                    digits(&mut r, 12),
+                    digits(&mut r, 9)
+                );
+            }
+        }
+        "near_tax_article" => {
+            out.push_str(
+                "Filing season notes\nEmployees receive a W-2 and contractors a 1099. Check that your \
+                 net pay matches the deposits in your account before you file.\n",
+            );
+        }
+        "plain_expense_csv" => {
+            let _ = writeln!(out, "{}", ["date", "category", "amount"].join(","));
+            for i in 0..8 {
+                let (m, d) = day(&mut r, i);
+                let _ = writeln!(
+                    out,
+                    "2026-{m:02}-{d:02},{},{}",
+                    word(&mut r),
+                    amount(&mut r)
+                );
+            }
+        }
+        "plain_sales_csv" => {
+            let _ = writeln!(
+                out,
+                "{}",
+                ["order_id", "date", "product", "quantity", "price"].join(",")
+            );
+            for i in 0..8 {
+                let (m, d) = day(&mut r, i);
+                let _ = writeln!(
+                    out,
+                    "{},2026-{m:02}-{d:02},{},{},{}",
+                    digits(&mut r, 6),
+                    word(&mut r),
+                    1 + i,
+                    amount(&mut r).trim_start_matches('-')
+                );
+            }
+        }
+        "plain_ofx_mention" => {
+            out.push_str("Import formats\nThe importer reads OFX, QFX, and QIF files and CSV exports.\nSee the OFX specification for <OFX> elements.\n");
+        }
+        other => panic!("unknown financial file kind {other}"),
+    }
+    out.into_bytes()
 }

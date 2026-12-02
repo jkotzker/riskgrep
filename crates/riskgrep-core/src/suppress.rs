@@ -179,7 +179,11 @@ struct BaselineFile {
 }
 
 impl Baseline {
-    /// Baseline of every finding in `targets`, under a fresh random key.
+    /// Baseline of every finding in `targets`, under a fresh random key,
+    /// except evidence of rules marked `low_entropy` (`Evidence::low_entropy`):
+    /// their values are few enough that the stored key would let anyone
+    /// holding the file recover them from the fingerprints by trying each, so
+    /// they stay findings until a fingerprint scheme for such values exists.
     pub fn create(
         targets: &[TargetReport],
         rel: impl Fn(&str) -> String,
@@ -190,7 +194,7 @@ impl Baseline {
         let mut fingerprints = BTreeSet::new();
         for t in targets {
             let path = rel(&t.target);
-            for ev in &t.evidence {
+            for ev in t.evidence.iter().filter(|e| !e.low_entropy) {
                 let path = evidence_path(&path, ev);
                 for u in units(ev) {
                     fingerprints.insert(fingerprint(&key, &ev.rule, &path, u));

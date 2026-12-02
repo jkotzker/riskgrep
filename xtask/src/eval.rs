@@ -20,6 +20,8 @@ use std::process::{Command, Stdio};
 
 pub const SECRET: &str = "secret";
 pub const BIOMETRIC: &str = "biometric";
+/// Off by default: the eval enables it (see [`run`]) to measure it.
+pub const FINANCIAL: &str = "financial";
 
 /// What a synthetic sample measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,6 +32,9 @@ pub enum Group {
     Generic,
     /// An embedding file or printed float array.
     Biometric,
+    /// A payment card, bank account, or financial export a financial rule
+    /// must find.
+    Financial,
     /// Ordinary content that must not be flagged.
     Negative,
     /// Not gated: credentials outside the generic rule's key names.
@@ -37,6 +42,10 @@ pub enum Group {
     /// Not gated: embeddings outside `embedding_dims` or with more leading
     /// dimensions.
     ProbeBiometric,
+    /// Not gated: weak financial signals (bare card numbers, form labels)
+    /// and published test card numbers and example IBANs, which the rules
+    /// drop.
+    ProbeFinancial,
 }
 
 impl Group {
@@ -45,12 +54,16 @@ impl Group {
         match self {
             Group::Provider | Group::Generic | Group::ProbeSecret => Some(SECRET),
             Group::Biometric | Group::ProbeBiometric => Some(BIOMETRIC),
+            Group::Financial | Group::ProbeFinancial => Some(FINANCIAL),
             Group::Negative => None,
         }
     }
 
     pub fn is_probe(self) -> bool {
-        matches!(self, Group::ProbeSecret | Group::ProbeBiometric)
+        matches!(
+            self,
+            Group::ProbeSecret | Group::ProbeBiometric | Group::ProbeFinancial
+        )
     }
 }
 
@@ -109,6 +122,7 @@ pub const CREDENTIAL_FILE_KINDS: &[&str] = &[
     "keepass_xml",
     "keepass_csv",
     "keepassxc_csv",
+    "keepassxc_csv_six",
     "dashlane_csv",
     "dashlane_json",
     "keeper_json",
@@ -209,6 +223,34 @@ pub const BIOMETRIC_KINDS: &[&str] = &[
     "bank_indexed_npz",
 ];
 
+/// `synth::financial_file` kinds a financial rule must flag at the lowest
+/// default threshold.
+pub const FINANCIAL_KINDS: &[&str] = &[
+    "card_labelled",
+    "card_json",
+    "card_with_expiry",
+    "iban_text",
+    "iban_csv",
+    "routing_account",
+    "ofx_sgml",
+    "ofx_xml",
+    "qif_bank",
+    "qif_ccard",
+    "statement_csv_en",
+    "statement_csv_de",
+    "statement_csv_nl",
+    "statement_csv_fintech",
+];
+
+/// Financial probes (reported, not gated): weak signals by design, and the
+/// published examples the rules drop.
+pub const FINANCIAL_PROBE_KINDS: &[&str] = &[
+    "probe_financial_cards_bare",
+    "probe_financial_tax_w2",
+    "probe_financial_payslip",
+    "probe_financial_published_examples",
+];
+
 // ---- synthetic corpus --------------------------------------------------------
 
 fn sample(group: Group, kind: &str, name: String, bytes: impl Into<Vec<u8>>) -> Sample {
@@ -227,6 +269,7 @@ pub fn corpus() -> Vec<Sample> {
     encoded_text(&mut out);
     generic_secrets(&mut out);
     biometric(&mut out);
+    financial(&mut out);
     banks(&mut out);
     probes(&mut out);
     bank_probes(&mut out);
@@ -533,6 +576,11 @@ fn credential_files(out: &mut Vec<Sample>) {
         push("keepass_xml", "Database.xml", file("keepass_xml", i));
         push("keepass_csv", "Database.csv", file("keepass_csv", i));
         push("keepassxc_csv", "Database.csv", file("keepassxc_csv", i));
+        push(
+            "keepassxc_csv_six",
+            "Database.csv",
+            file("keepassxc_csv_six", i),
+        );
         push("dashlane_csv", "credentials.csv", file("dashlane_csv", i));
         push(
             "dashlane_json",
@@ -590,6 +638,7 @@ fn credential_files(out: &mut Vec<Sample>) {
         ("firefox_csv_header_only", "logins.csv"),
         ("keepass_xml_no_password", "Database.xml"),
         ("keepass_csv_header_only", "Database.csv"),
+        ("keepassxc_csv_six_header_only", "Database.csv"),
         ("dashlane_json_no_password", "Dashlane Export.json"),
         ("keeper_json_unrelated", "records.json"),
         ("protonpass_csv_header_only", "Proton Pass.csv"),
@@ -683,6 +732,75 @@ fn generic_secrets(out: &mut Vec<Sample>) {
 
 /// Common embedding widths (face, speaker, and text models).
 const EMBED_DIMS: &[u64] = &[128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072];
+
+/// Financial positives, probes, and generated hard negatives (the
+/// `synth::financial_file` kinds starting `near_` or `plain_`).
+fn financial(out: &mut Vec<Sample>) {
+    for (k, kind) in FINANCIAL_KINDS.iter().enumerate() {
+        for i in 0..PER_FORMAT {
+            let seed = (k * 1000 + i) as u64;
+            out.push(sample(
+                Group::Financial,
+                kind,
+                format!("{kind}_{i}.txt"),
+                synth::financial_file(kind, seed),
+            ));
+        }
+    }
+    for (k, kind) in ["cards_bare", "tax_w2", "payslip"].iter().enumerate() {
+        for i in 0..10 {
+            let seed = (50_000 + k * 1000 + i) as u64;
+            out.push(sample(
+                Group::ProbeFinancial,
+                &format!("probe_financial_{kind}"),
+                format!("{kind}_{i}.txt"),
+                synth::financial_file(kind, seed),
+            ));
+        }
+    }
+    // Published test card numbers and example IBANs, labelled: the rules
+    // drop them, so these measure that the list is applied.
+    let listed = riskgrep_core::ruleset::builtin_rulesets()
+        .into_iter()
+        .find(|r| r.id == "financial_core")
+        .and_then(|r| {
+            r.stopwords
+                .get("financial_core_published_examples")
+                .cloned()
+        })
+        .unwrap_or_default();
+    for (i, chunk) in listed.chunks(listed.len().div_ceil(10).max(1)).enumerate() {
+        let text: String = chunk
+            .iter()
+            .map(|v| {
+                if v.as_bytes()[0].is_ascii_digit() {
+                    format!("card number: {v}\n")
+                } else {
+                    format!("IBAN: {v}\n")
+                }
+            })
+            .collect();
+        out.push(sample(
+            Group::ProbeFinancial,
+            "probe_financial_published_examples",
+            format!("examples_{i}.txt"),
+            text.into_bytes(),
+        ));
+    }
+    for kind in synth::FINANCIAL_FILE_KINDS
+        .iter()
+        .filter(|k| k.starts_with("near_") || k.starts_with("plain_"))
+    {
+        for i in 0..10 {
+            out.push(sample(
+                Group::Negative,
+                &format!("financial_{kind}"),
+                format!("{kind}_{i}.txt"),
+                synth::financial_file(kind, 90_000 + i as u64),
+            ));
+        }
+    }
+}
 
 fn biometric(out: &mut Vec<Sample>) {
     let dtypes = ["<f4", "<f8", "<f2"];
@@ -1807,12 +1925,15 @@ pub fn shortfalls(c: &[Sample]) -> Vec<String> {
     for k in BIOMETRIC_KINDS {
         need(format!("biometric {k}"), n(Group::Biometric, k), PER_FORMAT);
     }
+    for k in FINANCIAL_KINDS {
+        need(format!("financial {k}"), n(Group::Financial, k), PER_FORMAT);
+    }
     let generated = c
         .iter()
         .filter(|s| s.group == Group::Negative && !s.kind.starts_with("existing_"))
         .count();
     need("generated negatives".into(), generated, GENERATED_NEGATIVES);
-    for k in PROBE_KINDS {
+    for k in PROBE_KINDS.iter().chain(FINANCIAL_PROBE_KINDS) {
         let have = c
             .iter()
             .filter(|s| s.group.is_probe() && s.kind == *k)
@@ -1879,6 +2000,9 @@ const BAR: &[(&str, f64, f64)] = &[
     ("fp_per_1000.synthetic.biometric", 0.0, 1.0),
     ("fp_per_1000.oss.secret", 0.0, 1.0),
     ("fp_per_1000.oss.biometric", 0.0, 1.0),
+    ("recall.financial", 1.0, 1.0),
+    ("fp_per_1000.synthetic.financial", 0.0, 1.0),
+    ("fp_per_1000.oss.financial", 0.0, 1.0),
 ];
 
 const EPS: f64 = 1e-9;
@@ -2277,12 +2401,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let home = tmp.path().join("home");
     let cfg_dir = home.join(".config/riskgrep");
     fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
-    // Repositories are larger than the default walk limit.
-    let top = if allowlist_off {
-        "path_allowlist = false\n"
-    } else {
-        ""
-    };
+    // Repositories are larger than the default walk limit. Every category
+    // with default thresholds is enabled, including those off by default.
+    let cfg = Config::default();
+    let cats: Vec<String> = flag_thresholds(&cfg)
+        .keys()
+        .map(|c| format!("\"{c}\""))
+        .collect();
+    let mut top = format!("categories = [{}]\n", cats.join(", "));
+    if allowlist_off {
+        top.push_str("path_allowlist = false\n");
+    }
     fs::write(
         cfg_dir.join("config.toml"),
         format!("{top}[limits]\nwalk_files = 10000000\n"),
@@ -2290,7 +2419,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     let out_dir = target_dir(&root).join("eval");
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-    let cfg = Config::default();
     let ctx = Ctx {
         bin,
         home,
@@ -2532,6 +2660,8 @@ fn synthetic(ctx: &Ctx, dir: &Path, metrics: &mut BTreeMap<String, f64>) -> Resu
     for (kind, t) in &probes {
         let cat = if kind.starts_with("probe_generic") {
             SECRET
+        } else if kind.starts_with("probe_financial") {
+            FINANCIAL
         } else {
             BIOMETRIC
         };
@@ -2568,6 +2698,7 @@ fn synthetic(ctx: &Ctx, dir: &Path, metrics: &mut BTreeMap<String, f64>) -> Resu
         let key = match g {
             Group::Provider => format!("recall.provider.{kind}"),
             Group::Biometric => format!("recall.biometric.{kind}"),
+            Group::Financial => format!("recall.financial.{kind}"),
             _ => continue,
         };
         metrics.insert(key, round4(t.recall("flag")));
@@ -2950,6 +3081,8 @@ mod tests {
         assert!(t[SECRET].contains(&("claude_code.deny".into(), 95.0)));
         assert!(t[SECRET].contains(&("git.block_at".into(), 80.0)));
         assert!(t[BIOMETRIC].contains(&("claude_code.deny".into(), 75.0)));
+        assert_eq!(f[FINANCIAL], 60.0);
+        assert!(t[FINANCIAL].contains(&("git.block_at".into(), 70.0)));
     }
 
     #[test]
@@ -2968,6 +3101,9 @@ mod tests {
             ("fp_per_1000.synthetic.biometric", 1.0),
             ("fp_per_1000.oss.secret", 0.9),
             ("fp_per_1000.oss.biometric", 0.0),
+            ("recall.financial", 1.0),
+            ("fp_per_1000.synthetic.financial", 0.0),
+            ("fp_per_1000.oss.financial", 0.5),
         ]);
         assert!(bar_failures(&good, true).is_empty());
         let mut bad = good.clone();
@@ -2979,7 +3115,7 @@ mod tests {
         let mut no_oss = good.clone();
         no_oss.retain(|k, _| !k.contains(".oss."));
         assert!(bar_failures(&no_oss, false).is_empty());
-        assert_eq!(bar_failures(&no_oss, true).len(), 2);
+        assert_eq!(bar_failures(&no_oss, true).len(), 3);
     }
 
     #[test]
