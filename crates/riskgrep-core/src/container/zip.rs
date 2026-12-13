@@ -158,7 +158,7 @@ fn starts_as_text(src: &dyn Source, len: u64) -> bool {
     len > 0
         && src
             .range(0, sniff)
-            .is_ok_and(|head| crate::scanner::classify_member("", &head, len).is_text())
+            .is_ok_and(|head| crate::scanner::classify_member("", &head, len).is_any_text())
 }
 
 /// Bytes from `from`, the end of the prefix, to the central directory that no

@@ -51,6 +51,11 @@ impl FileClass {
             _ => false,
         }
     }
+
+    /// Scanned as text, in any encoding.
+    pub(crate) fn is_any_text(&self) -> bool {
+        matches!(self, FileClass::Text | FileClass::EncodedText(_))
+    }
 }
 
 /// Scan limits. Defaults are the global constraints.
@@ -683,13 +688,13 @@ pub fn settle<S: Source + ?Sized>(
 const ZIP_END: usize = 22;
 const ZIP_HEADER: u64 = 46;
 
-/// Where the end record of a file that ends as a zip archive does starts: a
-/// record where tools look for one (within the longest comment of the end),
-/// listing at least one entry in a directory that is where it puts it. Offsets count from the
-/// start of the file or of the archive, so the directory is looked for right
-/// before the end record, where encoders write it, and at the offset stated.
-/// The signature alone is four bytes that any binary can hold, and programs
-/// that read zip files do.
+/// The offset of the end record when a file ends as a zip archive does. The
+/// record must be where tools look for one (within the longest comment of the
+/// end) and list at least one entry, and its directory must be there. Offsets
+/// count from the start of the file or of the archive, so the directory is
+/// looked for right before the end record, where encoders write it, and at the
+/// offset stated. The signature alone is four bytes that any binary can hold,
+/// and programs that read zip files do.
 pub(crate) fn zip_end<S: Source + ?Sized>(src: &S, size: u64) -> Option<u64> {
     let n = size.min(ZIP_END as u64 + u64::from(u16::MAX));
     if n < ZIP_END as u64 + ZIP_HEADER {

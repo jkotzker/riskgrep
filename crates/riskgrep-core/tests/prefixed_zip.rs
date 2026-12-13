@@ -238,6 +238,42 @@ fn a_text_prefix_is_read_when_the_archive_does_not_open() {
 }
 
 #[test]
+fn an_encoded_text_prefix_is_read_when_the_archive_does_not_open() {
+    let mut inner = synth::zip(&[
+        ("a.txt", b"plain\n".to_vec()),
+        ("b.txt", b"plain\n".to_vec()),
+    ]);
+    let second = inner
+        .windows(4)
+        .rposition(|w| w == b"PK\x01\x02")
+        .expect("two headers");
+    inner[second] = 0;
+    let mut text = vec![0xFE, 0xFF];
+    for b in long_script(13) {
+        text.extend([0, b]);
+    }
+    let t = scan("notes.txt", &behind(&text, &inner, false));
+    assert!(secret(&t) >= 95.0, "{:?}", t.status);
+}
+
+#[test]
+fn text_ahead_of_an_archive_past_the_depth_limit_is_read() {
+    let inner = synth::zip(&[("a.txt", b"plain\n".to_vec())]);
+    let z = behind(&long_script(14), &inner, false);
+    let mut cfg = Config::default();
+    cfg.limits.container_depth = 1;
+    let t = scan_with(cfg, "outer.zip", &synth::zip(&[("install.run", z)]));
+    assert!(secret(&t) >= 95.0, "{:?}", t.status);
+    assert_eq!(members(&t), ["install.run"]);
+    assert_eq!(
+        t.status,
+        TargetStatus::Partial {
+            not_read: "member 1 read only in part (limits.container_depth)".into()
+        }
+    );
+}
+
+#[test]
 fn a_commented_or_followed_archive_is_found() {
     let mut inner = synth::zip(&[("a.ini", aws_file(4))]);
     let end = inner.len();

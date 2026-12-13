@@ -1086,17 +1086,19 @@ impl Walker<'_> {
                 .max(bytes.len() as u64),
             None => bytes.len() as u64,
         };
-        let class = classify::settle(
-            crate::scanner::classify_member(base, head, size),
-            &bytes[..],
-            bytes.len() as u64,
-            self.limits,
-        );
+        let first = crate::scanner::classify_member(base, head, size);
+        let class = classify::settle(first.clone(), &bytes[..], bytes.len() as u64, self.limits);
         let nested = match class {
             FileClass::Container(kind) => Some(kind),
             _ => None,
         };
         if let Some(kind) = nested {
+            if self.depth >= self.limits.container_depth && first.is_any_text() {
+                // Text with an archive behind it: the archive is not opened,
+                // but the text is scanned.
+                let cause = Cause::Limit("limits.container_depth".into());
+                return self.keep(seq, path, &first, &bytes, Some(cause));
+            }
             if let Some(t) = truncated {
                 self.unread(seq, Some(path), t, false);
                 return Placed::NotRead;
