@@ -3099,5 +3099,33 @@
     "cwd_files": ["x"],
     "expect_files": ["x"],
     "expect_unresolved": true
+  },
+  {
+    "name": "zero-padded range near the cap, both name forms",
+    "command": "cat f{0001..0980}.txt",
+    "cwd_files": ["f0050.txt", "f50.txt", "f980.txt"],
+    "expect_files": ["f0050.txt", "f50.txt", "f980.txt"],
+    "expect_unresolved": false
+  },
+  {
+    "name": "zero-padded range at the cap, unpadded name",
+    "command": "cat f{001..999}.txt",
+    "cwd_files": ["f50.txt", "f99.txt"],
+    "expect_files": ["f50.txt", "f99.txt"],
+    "expect_unresolved": false
+  },
+  {
+    "name": "two zero-padded ranges in one word",
+    "command": "cat {01..30}-{01..30}.txt",
+    "cwd_files": ["01-02.txt", "29-30.txt", "1-2.txt", "29-3.txt"],
+    "expect_files": ["01-02.txt", "29-30.txt", "1-2.txt", "29-3.txt"],
+    "expect_unresolved": false
+  },
+  {
+    "name": "zero-padded range beside another alternative",
+    "command": "cat f{{0001..0980},x}.txt",
+    "cwd_files": ["f0050.txt", "f50.txt", "fx.txt"],
+    "expect_files": ["f0050.txt", "f50.txt", "fx.txt"],
+    "expect_unresolved": false
   }
 ]

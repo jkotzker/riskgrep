@@ -2470,8 +2470,19 @@ mod front {
             match word::parse_brace_expansions(raw, &self.options) {
                 Ok(Some(pieces)) => {
                     let limit = MAX_BRACE_WORDS.min(self.brace_budget);
-                    let words = expand_brace_pieces(&pieces, limit)?;
-                    self.brace_budget -= words.len();
+                    let mut words = expand_brace_pieces(&pieces, limit, true)?;
+                    // Bash before 4.0 (macOS's `/bin/bash`) drops the
+                    // zero padding of a number range, so the names it would
+                    // read are added, each expansion within `limit`.
+                    let unpadded = expand_brace_pieces(&pieces, limit, false)?;
+                    let differing: Vec<String> = unpadded
+                        .into_iter()
+                        .zip(&words)
+                        .filter(|(plain, word)| plain != *word)
+                        .map(|(plain, _)| plain)
+                        .collect();
+                    words.extend(differing);
+                    self.brace_budget = self.brace_budget.saturating_sub(words.len());
                     Some(words)
                 }
                 Ok(None) | Err(_) => Some(vec![raw.to_string()]),
@@ -2496,8 +2507,14 @@ mod front {
     }
 
     /// Expands parsed brace pieces; `None` once more than `limit` words
-    /// would be produced (checked before each allocation).
-    fn expand_brace_pieces(pieces: &[BraceExpressionOrText], limit: usize) -> Option<Vec<String>> {
+    /// would be produced (checked before each allocation). `padded` keeps the
+    /// zero padding of number ranges (`{01..03}`); it never changes how many
+    /// words there are or their order.
+    fn expand_brace_pieces(
+        pieces: &[BraceExpressionOrText],
+        limit: usize,
+        padded: bool,
+    ) -> Option<Vec<String>> {
         let mut acc = vec![String::new()];
         for piece in pieces {
             let alternatives: Vec<String> = match piece {
@@ -2519,26 +2536,14 @@ mod front {
                                 if count > room as u64 {
                                     return None;
                                 }
-                                let mut v: Vec<i64> =
-                                    (0..count).map(|k| lo + (k * step) as i64).collect();
+                                let width = zero_padded_width.filter(|_| padded).unwrap_or(0);
+                                let mut v: Vec<String> = (0..count)
+                                    .map(|k| format!("{:0width$}", lo + (k * step) as i64))
+                                    .collect();
                                 if start > end {
                                     v.reverse();
                                 }
-                                let Some(width) = *zero_padded_width else {
-                                    alts.extend(v.iter().map(i64::to_string));
-                                    continue;
-                                };
-                                let padded = v.iter().map(|n| format!("{n:0width$}"));
-                                let mut words: Vec<String> = padded.collect();
-                                // Bash before 4.0 (macOS's `/bin/bash`)
-                                // drops the padding, so the unpadded names
-                                // count too, where the limit allows.
-                                for n in v.iter().map(i64::to_string) {
-                                    if words.len() < room && n.len() < width {
-                                        words.push(n);
-                                    }
-                                }
-                                alts.extend(words);
+                                alts.extend(v);
                             }
                             BraceExpressionMember::CharSequence {
                                 start,
@@ -2562,7 +2567,7 @@ mod front {
                                 alts.extend(v);
                             }
                             BraceExpressionMember::Child(children) => {
-                                alts.extend(expand_brace_pieces(children, room)?);
+                                alts.extend(expand_brace_pieces(children, room, padded)?);
                             }
                         }
                     }
