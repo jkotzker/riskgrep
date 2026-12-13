@@ -6,6 +6,12 @@ updates:
       interval: weekly
     cooldown:
       default-days: 14
+    # One pull request, and so one CI run, for all patch updates. A minor update
+    # of a 0.x crate can break its API, so each of those keeps its own.
+    groups:
+      cargo-patch:
+        update-types:
+          - patch
 
   - package-ecosystem: github-actions
     directory: /

@@ -34,7 +34,11 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
 
+      # Saved only by pushes to main and release branches, so that pull requests'
+      # caches do not push those out of the repository's 10 GB.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
 
       - name: Format
         run: cargo fmt --all -- --check
@@ -102,6 +106,8 @@ jobs:
         run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
 
       - name: Install Valgrind
         run: |
@@ -144,6 +150,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-targets: "false"
+          save-if: ${{ github.event_name == 'push' }}
 
       - name: Build riskgrep
         run: cargo build --release -p riskgrep --target-dir "$RUNNER_TEMP/target"
