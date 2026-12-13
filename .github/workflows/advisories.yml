@@ -1,0 +1,34 @@
+name: Advisories
+
+# Checks Cargo.lock against the RustSec advisory database, including
+# unmaintained, unsound, and yanked crates. GitHub's Dependabot alerts listed
+# none of the 27 advisories that applied to the 1.4.0 lockfile. Not a required
+# check: a new advisory should not block unrelated pull requests; the weekly
+# run surfaces it when nothing in this repository changed.
+on:
+  push:
+    branches: [main, "release/**"]
+    paths: [Cargo.lock, deny.toml, .github/workflows/advisories.yml]
+  pull_request:
+    branches: [main, "release/**"]
+    paths: [Cargo.lock, deny.toml, .github/workflows/advisories.yml]
+  schedule:
+    - cron: "47 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command-arguments: advisories
