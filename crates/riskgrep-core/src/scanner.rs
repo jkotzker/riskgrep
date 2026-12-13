@@ -892,6 +892,8 @@ impl RiskGrep {
             };
             raws.push(raw);
         }
+        // The scanner borrows the engine until it is dropped.
+        drop(scanner);
         let targets = self.finalize(raws);
         self.report(targets)
     }
