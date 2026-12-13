@@ -2077,14 +2077,13 @@ mod front {
     /// Parses `src`; `None` on a parse error.
     pub(super) fn parse(src: &str, vars: &Vars) -> Option<Ir> {
         let options = ParserOptions::default();
-        let mut source = src.to_string();
-        let program = match Parser::new(source.as_bytes(), &options).parse_program() {
+        let program = match Parser::new(src.as_bytes(), &options).parse_program() {
             Ok(program) => program,
             // brush-parser rejects a line continuation inside an operator
             // (`2>\<newline>&1`); bash removes those before tokenizing.
             Err(_) if src.contains("\\\n") => {
-                source = remove_line_continuations(src);
-                Parser::new(source.as_bytes(), &options)
+                let joined = remove_line_continuations(src);
+                Parser::new(joined.as_bytes(), &options)
                     .parse_program()
                     .ok()?
             }
@@ -2093,7 +2092,6 @@ mod front {
         let mut w = Walker {
             ir: Ir::default(),
             options,
-            source: source.chars().collect(),
             brace_budget: MAX_TOTAL_BRACE_WORDS,
             home: vars.home.map(str::to_string),
             pwd: vars.pwd.map(str::to_string),
@@ -2123,9 +2121,6 @@ mod front {
     struct Walker {
         ir: Ir,
         options: ParserOptions,
-        /// The text that was parsed, by character, for checking source
-        /// positions (brush-parser counts characters, not bytes).
-        source: Vec<char>,
         /// Brace-expansion words this parse may still produce.
         brace_budget: usize,
         /// Values of `$HOME` (and `~`) and `$PWD`.
@@ -2177,10 +2172,6 @@ mod front {
                     self.compound(&f.body.0);
                     self.redirect_list(f.body.1.as_ref());
                 }
-                Command::ExtendedTest(test, redirects) => {
-                    self.extended_test(&test.expr);
-                    self.redirect_list(redirects.as_ref());
-                }
             }
         }
 
@@ -2216,29 +2207,7 @@ mod front {
 
         fn compound(&mut self, c: &CompoundCommand) {
             match c {
-                CompoundCommand::Arithmetic(a) => {
-                    self.embedded_substitutions(&a.expr.value);
-                    // Bash reads `((` as arithmetic only when the command
-                    // also closes with an unbroken `))`; `((cat x) )` and
-                    // `( ( cat x ) )` are nested subshells. brush-parser
-                    // 0.4.0 reports all of these as arithmetic, so the
-                    // original text decides.
-                    let (start, end) = (a.loc.start.index, a.loc.end.index);
-                    let src = &self.source;
-                    let spans = start + 4 <= end && end <= src.len();
-                    let arithmetic = spans
-                        && src[start..start + 2] == ['(', '(']
-                        && src[end - 2..end] == [')', ')'];
-                    if !arithmetic {
-                        self.ir.unresolved = true;
-                        let inner = if spans {
-                            src[start + 1..end - 1].iter().collect()
-                        } else {
-                            a.expr.value.clone()
-                        };
-                        self.ir.nested.push(inner);
-                    }
-                }
+                CompoundCommand::Arithmetic(a) => self.embedded_substitutions(&a.expr.value),
                 CompoundCommand::ArithmeticForClause(f) => {
                     let parts = [&f.initializer, &f.condition, &f.updater];
                     for expr in parts.into_iter().flatten() {
@@ -2246,6 +2215,7 @@ mod front {
                     }
                     self.list(&f.body.list);
                 }
+                CompoundCommand::ExtendedTest(test) => self.extended_test(&test.expr),
                 CompoundCommand::BraceGroup(g) => self.list(&g.list),
                 CompoundCommand::Subshell(s) => self.list(&s.list),
                 CompoundCommand::ForClause(f) => {
@@ -2500,8 +2470,19 @@ mod front {
             match word::parse_brace_expansions(raw, &self.options) {
                 Ok(Some(pieces)) => {
                     let limit = MAX_BRACE_WORDS.min(self.brace_budget);
-                    let words = expand_brace_pieces(&pieces, limit)?;
-                    self.brace_budget -= words.len();
+                    let mut words = expand_brace_pieces(&pieces, limit, true)?;
+                    // Bash before 4.0 (macOS's `/bin/bash`) drops the
+                    // zero padding of a number range, so the names it would
+                    // read are added, each expansion within `limit`.
+                    let unpadded = expand_brace_pieces(&pieces, limit, false)?;
+                    let differing: Vec<String> = unpadded
+                        .into_iter()
+                        .zip(&words)
+                        .filter(|(plain, word)| plain != *word)
+                        .map(|(plain, _)| plain)
+                        .collect();
+                    words.extend(differing);
+                    self.brace_budget = self.brace_budget.saturating_sub(words.len());
                     Some(words)
                 }
                 Ok(None) | Err(_) => Some(vec![raw.to_string()]),
@@ -2526,8 +2507,14 @@ mod front {
     }
 
     /// Expands parsed brace pieces; `None` once more than `limit` words
-    /// would be produced (checked before each allocation).
-    fn expand_brace_pieces(pieces: &[BraceExpressionOrText], limit: usize) -> Option<Vec<String>> {
+    /// would be produced (checked before each allocation). `padded` keeps the
+    /// zero padding of number ranges (`{01..03}`); it never changes how many
+    /// words there are or their order.
+    fn expand_brace_pieces(
+        pieces: &[BraceExpressionOrText],
+        limit: usize,
+        padded: bool,
+    ) -> Option<Vec<String>> {
         let mut acc = vec![String::new()];
         for piece in pieces {
             let alternatives: Vec<String> = match piece {
@@ -2541,6 +2528,7 @@ mod front {
                                 start,
                                 end,
                                 increment,
+                                zero_padded_width,
                             } => {
                                 let step = increment.unsigned_abs().max(1);
                                 let (lo, hi) = (*start.min(end), *start.max(end));
@@ -2548,8 +2536,9 @@ mod front {
                                 if count > room as u64 {
                                     return None;
                                 }
+                                let width = zero_padded_width.filter(|_| padded).unwrap_or(0);
                                 let mut v: Vec<String> = (0..count)
-                                    .map(|k| (lo + (k * step) as i64).to_string())
+                                    .map(|k| format!("{:0width$}", lo + (k * step) as i64))
                                     .collect();
                                 if start > end {
                                     v.reverse();
@@ -2578,7 +2567,7 @@ mod front {
                                 alts.extend(v);
                             }
                             BraceExpressionMember::Child(children) => {
-                                alts.extend(expand_brace_pieces(children, room)?);
+                                alts.extend(expand_brace_pieces(children, room, padded)?);
                             }
                         }
                     }

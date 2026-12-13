@@ -1433,7 +1433,7 @@
     "expect_files": [
       "nested.txt"
     ],
-    "expect_unresolved": true
+    "expect_unresolved": false
   },
   {
     "name": "arithmetic command is not a read",
@@ -1453,7 +1453,7 @@
     "expect_files": [
       "x"
     ],
-    "expect_unresolved": true
+    "expect_unresolved": false
   },
   {
     "name": "substitution in an arithmetic command",
@@ -1864,7 +1864,7 @@
     "expect_files": [
       "id_rsa"
     ],
-    "expect_unresolved": true
+    "expect_unresolved": false
   },
   {
     "name": "unbroken (( subshell, head with redirection",
@@ -1875,7 +1875,7 @@
     "expect_files": [
       "id_rsa"
     ],
-    "expect_unresolved": true
+    "expect_unresolved": false
   },
   {
     "name": "unbroken (( subshell with an expansion",
@@ -1898,14 +1898,14 @@
     "command": "((ls) )",
     "cwd_files": [],
     "expect_files": [],
-    "expect_unresolved": true
+    "expect_unresolved": false
   },
   {
     "name": "unbroken (( subshell running bare cat",
     "command": "((cat) )",
     "cwd_files": [],
     "expect_files": [],
-    "expect_unresolved": true
+    "expect_unresolved": false
   },
   {
     "name": "env -iS cluster with the next word",
@@ -3015,5 +3015,117 @@
     "cwd_files": ["a.txt", "d/a.txt"],
     "expect_files": ["a.txt"],
     "expect_unresolved": true
+  },
+  {
+    "name": "zero-padded number range",
+    "command": "cat f{01..03}.txt",
+    "cwd_files": ["f01.txt", "f02.txt", "f03.txt", "f04.txt"],
+    "expect_files": ["f01.txt", "f02.txt", "f03.txt"],
+    "expect_unresolved": false
+  },
+  {
+    "name": "zero-padded number range, unpadded names (bash 3.2)",
+    "command": "cat f{01..03}.txt",
+    "cwd_files": ["f1.txt", "f3.txt"],
+    "expect_files": ["f1.txt", "f3.txt"],
+    "expect_unresolved": false
+  },
+  {
+    "name": "zero-padded range crossing a digit boundary",
+    "command": "cat f{08..11}.txt",
+    "cwd_files": ["f08.txt", "f09.txt", "f10.txt", "f11.txt"],
+    "expect_files": ["f08.txt", "f09.txt", "f10.txt", "f11.txt"],
+    "expect_unresolved": false
+  },
+  {
+    "name": "zero-padded range from a negative number",
+    "command": "cat f{-01..1}.txt",
+    "cwd_files": ["f-01.txt", "f000.txt", "f001.txt"],
+    "expect_files": ["f-01.txt", "f000.txt", "f001.txt"],
+    "expect_unresolved": false
+  },
+  {
+    "name": "zero-padded range, descending with a step",
+    "command": "cat f{09..01..4}.txt",
+    "cwd_files": ["f09.txt", "f05.txt", "f01.txt", "f03.txt"],
+    "expect_files": ["f09.txt", "f05.txt", "f01.txt"],
+    "expect_unresolved": false
+  },
+  {
+    "name": "zero-padded range within the cap",
+    "command": "cat f{001..999}.txt",
+    "cwd_files": ["f002.txt"],
+    "expect_files": ["f002.txt"],
+    "expect_unresolved": false
+  },
+  {
+    "name": "unpadded number range",
+    "command": "cat f{1..3}.txt",
+    "cwd_files": ["f1.txt", "f3.txt", "f01.txt"],
+    "expect_files": ["f1.txt", "f3.txt"],
+    "expect_unresolved": false
+  },
+  {
+    "name": "arithmetic command after non-ASCII text",
+    "command": "echo é日本; (( x = 1 ))",
+    "cwd_files": ["x"],
+    "expect_files": [],
+    "expect_unresolved": false
+  },
+  {
+    "name": "unbroken (( subshell after non-ASCII text",
+    "command": "echo é日本; ((cat x) )",
+    "cwd_files": ["x"],
+    "expect_files": ["x"],
+    "expect_unresolved": false
+  },
+  {
+    "name": "unbroken (( subshell reading a non-ASCII name",
+    "command": "((cat é.txt) )",
+    "cwd_files": ["é.txt"],
+    "expect_files": ["é.txt"],
+    "expect_unresolved": false
+  },
+  {
+    "name": "input redirection on an extended test",
+    "command": "[[ -n a ]] < x",
+    "cwd_files": ["x"],
+    "expect_files": ["x"],
+    "expect_unresolved": false
+  },
+  {
+    "name": "substitution in an extended test as a function body",
+    "command": "f() [[ -n $(cat x) ]]",
+    "cwd_files": ["x"],
+    "expect_files": ["x"],
+    "expect_unresolved": true
+  },
+  {
+    "name": "zero-padded range near the cap, both name forms",
+    "command": "cat f{0001..0980}.txt",
+    "cwd_files": ["f0050.txt", "f50.txt", "f980.txt"],
+    "expect_files": ["f0050.txt", "f50.txt", "f980.txt"],
+    "expect_unresolved": false
+  },
+  {
+    "name": "zero-padded range at the cap, unpadded name",
+    "command": "cat f{001..999}.txt",
+    "cwd_files": ["f50.txt", "f99.txt"],
+    "expect_files": ["f50.txt", "f99.txt"],
+    "expect_unresolved": false
+  },
+  {
+    "name": "two zero-padded ranges in one word",
+    "command": "cat {01..30}-{01..30}.txt",
+    "cwd_files": ["01-02.txt", "29-30.txt", "1-2.txt", "29-3.txt"],
+    "expect_files": ["01-02.txt", "29-30.txt", "1-2.txt", "29-3.txt"],
+    "expect_unresolved": false
+  },
+  {
+    "name": "zero-padded range beside another alternative",
+    "command": "cat f{{0001..0980},x}.txt",
+    "cwd_files": ["f0050.txt", "f50.txt", "fx.txt"],
+    "expect_files": ["f0050.txt", "f50.txt", "fx.txt"],
+    "expect_unresolved": false
   }
 ]
