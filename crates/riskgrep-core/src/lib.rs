@@ -23,6 +23,7 @@ pub mod show;
 pub mod suppress;
 #[doc(hidden)]
 pub mod synth;
+mod text_view;
 
 pub use config::{Config, Mode, Overrides};
 pub use model::{Category, Evidence, Location, Report, Summary, TargetReport, TargetStatus};

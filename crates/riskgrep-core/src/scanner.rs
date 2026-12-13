@@ -19,6 +19,7 @@ use crate::repo::SearchEnv;
 use crate::ruleset::{builtin_manifests, BuiltinManifest, Ruleset};
 use crate::score::{score_container, score_target};
 use crate::suppress::{self, Baseline};
+use crate::text_view;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -1246,7 +1247,14 @@ impl RiskGrep {
         if p.container.is_some() {
             return self.finish_container(engine, scanner, p);
         }
-        let scan = match engine.scan_content_checked(scanner, &p.path_ext, &p.content.bytes) {
+        let scan = match text_view::scan(
+            engine,
+            scanner,
+            &p.path_ext,
+            &p.content.bytes,
+            p.text || p.content.decoded.is_some(),
+            self.cfg.limits.time_budget,
+        ) {
             Ok(scan) => scan,
             Err(ScanError::Timeout) => return Raw::status(p.target, unscanned("timeout")),
             Err(ScanError::Yara(_)) => return Raw::status(p.target, unscanned("scan error")),
@@ -1314,7 +1322,8 @@ impl RiskGrep {
             } else {
                 scanner.set_timeout(left);
                 let path = format!("{}!/{}", p.path_ext, m.path);
-                match engine.scan_content_checked(scanner, &path, &m.content.bytes) {
+                let text = m.text || m.content.decoded.is_some();
+                match text_view::scan(engine, scanner, &path, &m.content.bytes, text, left) {
                     Ok(scan) => {
                         if scan.path_allowlisted {
                             allowlisted.insert(m.path.clone());
