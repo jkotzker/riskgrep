@@ -171,6 +171,12 @@ RiskGrep scores files with rules and simple structural checks, not with a model 
 - **Why:** a bound on time per call. Dense hexadecimal text is the slowest ordinary input: measured on an Apple M4 Max with the release binary and `--no-cache` (whole command, including compiling the rules), 8 MB of 40-character hex lines took 1.36 s.
 - **How it shows up:** the file is reported `unscanned` with reason `timeout` (so `on_error` applies), and the Claude Code hook asks with `scan exceeded time budget`. Run `riskgrep rules compile` once after installing or changing rules to compile the bundle ahead of the first call.
 
+### A panic costs one target; other crashes and hangs are not contained
+
+- **What:** a defect in a reader or in a library it calls that panics ends the scan of the target that met it, and the other targets are scanned as usual. Nothing catches a stack overflow, an abort, or running out of memory, which end the process, or a call that never returns: the time budget is checked between members and by the rule engine, not inside a library call.
+- **Why:** the readers run inside the scanning process, where a panic can be caught and the others cannot.
+- **How it shows up:** a target that panicked is reported `unscanned` with reason `scan failed unexpectedly`, with no scores, so `on_error` applies: the Claude Code hook asks (`RiskGrep: could not scan <path> (scan failed unexpectedly)`), the git hook blocks, and `riskgrep scan --fail-at` or `--on-error block` exits 2. An archive is one target, so a panic in one member leaves the whole archive `unscanned`. `riskgrep` also prints `riskgrep: internal error at <source file>:<line>:<column>` on standard error, never the panic's message, which can quote the content; the Claude Code hook prints nothing. A panic while a target is read or scanned leaves nothing about it in the cache (`cargo test -p riskgrep-core --test containment`, `cargo test -p riskgrep --bin riskgrep panic`, `cargo test -p riskgrep-claude --bin riskgrep-claude panic`). In the Claude Code hook a call that never returns ends at the hook's own time budget (`RiskGrep: scan exceeded time budget`, under `on_error`), and a crash of its process blocks the tool call when the hook entry sets `"onFailure": "block"`, as the one `riskgrep-claude print-config` prints does.
+
 ## Claude Code hook
 
 ### The Bash analysis is a best-effort static reading, and unresolved commands get no decision by default

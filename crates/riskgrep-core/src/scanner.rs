@@ -26,6 +26,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::ops::RangeInclusive;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
@@ -34,6 +35,27 @@ use std::time::{Duration, Instant, SystemTime};
 /// read and before the file is re-examined for changes.
 #[doc(hidden)]
 pub static AFTER_READ: OnceLock<fn(&Path)> = OnceLock::new();
+
+/// A step of one target's work that [`BEFORE_STAGE`] announces.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// The rules run over the target's content, or over a member's.
+    Scan,
+    /// Its evidence is suppressed and scored.
+    Score,
+}
+
+/// Test hook: called before each [`Stage`] of a target with the target's
+/// name, and before each member of a container is scanned with its path.
+#[doc(hidden)]
+pub static BEFORE_STAGE: OnceLock<fn(Stage, &str)> = OnceLock::new();
+
+fn announce(stage: Stage, name: &str) {
+    if let Some(hook) = BEFORE_STAGE.get() {
+        hook(stage, name);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RiskGrepError(pub String);
@@ -292,6 +314,28 @@ fn unscanned(reason: &str) -> TargetStatus {
     TargetStatus::Unscanned {
         reason: reason.into(),
     }
+}
+
+/// Runs one step of a target's work; `None` when it panicked, so that a
+/// defect in a parser costs the target that met it and no other. The rule
+/// scanner is the one thing the step can leave half-changed for a later
+/// target, and callers that share one replace it; a cache row is written by
+/// one statement, and everything else a step builds is dropped with it.
+///
+/// The panic is still announced to the process's panic hook. A program
+/// should set its own: the default one prints the panic's message, which can
+/// quote the content being read. Stack overflow and aborts are not caught.
+fn contained<T>(step: impl FnOnce() -> T) -> Option<T> {
+    panic::catch_unwind(AssertUnwindSafe(step)).ok()
+}
+
+/// The `unscanned` reason of a target whose scan panicked.
+pub const PANICKED: &str = "scan failed unexpectedly";
+
+/// A target whose scan panicked. Not a score of 0 and not a partial result:
+/// how much of it was read is not known.
+fn panicked(target: String) -> Raw {
+    Raw::status(target, unscanned(PANICKED))
 }
 
 /// `p` with `.` components dropped and each `..` removing the component
@@ -734,11 +778,11 @@ impl RiskGrep {
                 _ => None,
             };
             let mut scanner = engine.map(|e| new_scanner(e, &self.cfg));
-            raws.push(self.finish(engine.zip(scanner.as_mut()), p));
+            raws.push(self.finish_contained(engine, &mut scanner, p));
             for job in jobs {
                 let raw = match self.prepare(job) {
                     Step::Done(r) => r,
-                    Step::Scan(p) => self.finish(engine.zip(scanner.as_mut()), *p),
+                    Step::Scan(p) => self.finish_contained(engine, &mut scanner, *p),
                 };
                 raws.push(raw);
             }
@@ -757,6 +801,14 @@ impl RiskGrep {
     /// name, so that a gate which treats `unscanned` as an error does not
     /// take the word `scanned` to mean that the members were read.
     pub fn scan_bytes(&mut self, name: &str, bytes: &[u8]) -> Report {
+        let raw = contained(|| self.read_bytes(name, bytes))
+            .unwrap_or_else(|| panicked(name.to_string()));
+        let targets = self.finalize(vec![raw]);
+        self.report(targets)
+    }
+
+    /// [`RiskGrep::scan_bytes`] up to scoring.
+    fn read_bytes(&mut self, name: &str, bytes: &[u8]) -> Raw {
         let head = &bytes[..bytes.len().min(self.cfg.limits.sniff)];
         let (class, container) = match classify(name, head, bytes.len() as u64) {
             c @ FileClass::EncodedText(_) => (c, None),
@@ -783,8 +835,7 @@ impl RiskGrep {
             raw.status = unscanned(&format!("{} not scanned on standard input", kind.name()));
             raw.text = false;
         }
-        let targets = self.finalize(vec![raw]);
-        self.report(targets)
+        raw
     }
 
     /// Scan `bytes`, the whole content of the file at `path`, as text, for
@@ -802,6 +853,14 @@ impl RiskGrep {
         bytes: &[u8],
         utf8: bool,
     ) -> Report {
+        let raw = contained(|| self.read_text_file(target, path, bytes, utf8))
+            .unwrap_or_else(|| panicked(target.to_string()));
+        let targets = self.finalize(vec![raw]);
+        self.report(targets)
+    }
+
+    /// [`RiskGrep::scan_text_file`] up to scoring.
+    fn read_text_file(&mut self, target: &str, path: &Path, bytes: &[u8], utf8: bool) -> Raw {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -812,7 +871,7 @@ impl RiskGrep {
             _ => FileClass::Text,
         };
         let path_ext = self.rules_path(path);
-        let raw = match classify::slice_for_scan(bytes, &class, &self.cfg.limits) {
+        match classify::slice_for_scan(bytes, &class, &self.cfg.limits) {
             Err(e) => Raw::status(target.to_string(), unreadable(&e)),
             Ok(content) => self.scan_now(Pending {
                 target: target.to_string(),
@@ -825,9 +884,7 @@ impl RiskGrep {
                 stat: None,
                 container: None,
             }),
-        };
-        let targets = self.finalize(vec![raw]);
-        self.report(targets)
+        }
     }
 
     /// The `namespace:rule` key of the bare rule id `rule` in the loaded
@@ -875,8 +932,9 @@ impl RiskGrep {
         for name in names {
             let raw = match classify::slice_for_scan(b"", &FileClass::Text, &self.cfg.limits) {
                 Err(e) => Raw::status(name.clone(), unreadable(&e)),
-                Ok(content) => self.finish(
-                    engine.zip(scanner.as_mut()),
+                Ok(content) => self.finish_contained(
+                    engine,
+                    &mut scanner,
                     Pending {
                         target: name.clone(),
                         rel: name.clone(),
@@ -911,7 +969,8 @@ impl RiskGrep {
         bytes: &[u8],
         only_lines: Option<&[RangeInclusive<u32>]>,
     ) -> TargetReport {
-        let mut raw = self.prepare_blob(name, blob_id, bytes);
+        let mut raw = contained(|| self.prepare_blob(name, blob_id, bytes))
+            .unwrap_or_else(|| panicked(name.to_string()));
         if let Some(only) = only_lines {
             if raw.text && !matches!(raw.status, TargetStatus::Partial { .. }) {
                 keep_lines(&mut raw.evidence, only);
@@ -1049,9 +1108,10 @@ impl RiskGrep {
                 explicit,
             } => (target, input, explicit),
         };
-        match self.prepare_file(&target, &input, explicit) {
-            Ok(step) => step,
-            Err(e) => Step::Done(Raw::status(target, unreadable(&e))),
+        match contained(|| self.prepare_file(&target, &input, explicit)) {
+            Some(Ok(step)) => step,
+            Some(Err(e)) => Step::Done(Raw::status(target, unreadable(&e))),
+            None => Step::Done(panicked(target)),
         }
     }
 
@@ -1237,12 +1297,29 @@ impl RiskGrep {
         })))
     }
 
+    /// [`RiskGrep::finish`] for one of several targets that share `scanner`.
+    /// A panic can leave the scanner with the timeout or the matches of the
+    /// target that caused it, so the next target gets a new one.
+    fn finish_contained<'e>(
+        &self,
+        engine: Option<&'e Engine>,
+        scanner: &mut Option<yara_x::Scanner<'e>>,
+        p: Pending,
+    ) -> Raw {
+        let target = p.target.clone();
+        contained(|| self.finish(engine.zip(scanner.as_mut()), p)).unwrap_or_else(|| {
+            *scanner = engine.map(|e| new_scanner(e, &self.cfg));
+            panicked(target)
+        })
+    }
+
     /// Run the engine over pending content and record the result in the
     /// cache. `None` for the engine means the rules could not be loaded.
     fn finish(&self, engine: Option<(&Engine, &mut yara_x::Scanner<'_>)>, p: Pending) -> Raw {
         let Some((engine, scanner)) = engine else {
             return Raw::status(p.target, unscanned("rule load failure"));
         };
+        announce(Stage::Scan, &p.target);
         if p.container.is_some() {
             return self.finish_container(engine, scanner, p);
         }
@@ -1313,6 +1390,7 @@ impl RiskGrep {
                 Some(Cause::Limit("limits.time_budget_ms".into()))
             } else {
                 scanner.set_timeout(left);
+                announce(Stage::Scan, &m.path);
                 let path = format!("{}!/{}", p.path_ext, m.path);
                 match engine.scan_content_checked(scanner, &path, &m.content.bytes) {
                     Ok(scan) => {
@@ -1501,7 +1579,13 @@ impl RiskGrep {
         if raws.iter().any(|r| r.content) {
             self.ensure_meta();
         }
-        raws.into_iter().map(|r| self.finalize_one(r)).collect()
+        raws.into_iter()
+            .map(|r| {
+                let target = r.target.clone();
+                contained(|| self.finalize_one(r))
+                    .unwrap_or_else(|| self.finalize_one(panicked(target)))
+            })
+            .collect()
     }
 
     fn finalize_one(&self, raw: Raw) -> TargetReport {
@@ -1522,6 +1606,7 @@ impl RiskGrep {
             t.container = info.map(|i| i.report(Vec::new()));
             return t;
         }
+        announce(Stage::Score, &t.target);
         let sm = match &self.meta {
             MetaState::Loaded(sm) => sm,
             _ => {
@@ -1689,6 +1774,42 @@ mod tests {
         ) -> Result<(), container::ContainerError> {
             Ok(())
         }
+    }
+
+    /// A scan stopped by a panic leaves its scanner as it was at that
+    /// moment, here with the time left for an archive's last member.
+    #[test]
+    fn a_panic_replaces_the_shared_scanner() {
+        let _ = BEFORE_STAGE.set(|_, name| assert!(name != "panics.rs", "injected"));
+        let d = tempfile::tempdir().unwrap();
+        let mut g =
+            RiskGrep::with_cache_dir(Config::default(), None, Some(d.path().into())).unwrap();
+        g.load_engine();
+        let EngineState::Loaded(engine) = &g.engine else {
+            panic!("rules load");
+        };
+        let text = |target: &str| Pending {
+            target: target.into(),
+            rel: target.into(),
+            path_ext: target.into(),
+            ekey: String::new(),
+            content: Content {
+                bytes: b"fn main() {}\n".repeat(1000),
+                ..Content::default()
+            },
+            text: true,
+            hash: None,
+            stat: None,
+            container: None,
+        };
+        let mut scanner = Some(new_scanner(engine, &g.cfg));
+        scanner.as_mut().unwrap().set_timeout(Duration::ZERO);
+        let used = g.finish_contained(Some(engine), &mut scanner, text("before.rs"));
+        assert_eq!(used.status, unscanned("timeout"));
+        let raw = g.finish_contained(Some(engine), &mut scanner, text("panics.rs"));
+        assert_eq!(raw.status, unscanned("scan failed unexpectedly"));
+        let next = g.finish_contained(Some(engine), &mut scanner, text("next.rs"));
+        assert_eq!(next.status, TargetStatus::Scanned);
     }
 
     /// Evidence cached from an older extractor's output must not be used.
