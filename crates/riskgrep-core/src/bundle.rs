@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-const YARA_X_VERSION: &str = "1.23.0";
+const YARA_X_VERSION: &str = "1.25.0";
 
 /// The boolean rule global that says whether path allowlists apply.
 pub const PATH_ALLOWLIST_GLOBAL: &str = "path_allowlist_enabled";
