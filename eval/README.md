@@ -269,3 +269,18 @@ Rules added for issues 51, 53, 54, and 55: ten export layouts (`credentials.yar`
     | the other 13 new or changed rules (`credentials.yar`, `vaults.yar`) | 0 to 8M each (`protonpass_json_export` 8M, `onepassword_1pif_export` 3M, `keepass_xml_key_file` 3M) | unchanged |
 
     The conditions now use `iequals`, `iendswith`, and `icontains`; one regex remains in `dotenv_file_name`, behind a string prefilter, for `.env.<name>.local`. The whole branch then measures 6,340M against 6,339M for the base `secrets-core` alone, and the embedded rulesets together 6,902M (6,900M for the base build). `scan` over a directory reuses its scanners, so a run over 200 files of 60 lines showed only 20M of the difference (356M against 336M). Two behaviours changed with the rewrite: `id_rsa_sk` and `id_dsa_sk` are no longer listed (OpenSSH has `id_ecdsa_sk` and `id_ed25519_sk` only), and `gpg_secret_key_name` accepts any path under a `private-keys-v1.d` directory, not only a file directly in it.
+
+### Round 10: text with invisible and typographic characters
+
+Text that holds a soft hyphen, a zero-width character, a word joiner, an inner byte-order mark, a typographic dash or minus sign, or a no-break space is scanned as stored and again without them (issue 155; [known limitations](../docs/known-limitations.md#invisible-and-typographic-characters-inside-a-value-are-read-through-other-look-alikes-are-not)). Text files of the OSS corpus that hold them, counted with `git grep -IlP` in each checkout (54,638 text files):
+
+| Characters | Files | Findings added or changed |
+|---|---|---|
+| Invisible (dropped) | 61 | 0 |
+| Dashes and minus sign (read as `-`) | 3,522 | 0 |
+| No-break spaces (read as a space) | 71 | 0 |
+| Any | 3,627 | 0 |
+
+No status, score, or finding of the 57,932 targets differs between `riskgrep scan --no-cache --format json` of a build before the change and one after it, with all three categories on, so the false-positive rates stay as they were. The files are mostly English documentation with em dashes; the corpus holds little text in which a credential was pasted from rich text, so it bounds false alarms and says nothing about recall. Of the 115 new synthetic positives, 9 were flagged before the change (6 private keys and 3 Slack bot tokens, where the character did not break the rule's match) and all 115 after it; none of the 20 new hard negatives is flagged.
+
+The second scan raises the instructions of the whole OSS scan by 10% (697.9 to 767.6 billion, `/usr/bin/time -l` on an Apple M4 Max). Text without any of the characters costs the same: no case of `cargo xtask instructions --counter time` rose by more than 0.2% between the two builds (the largest fall is 1.9%, which the change does not explain; the runs of one case spread by up to 2.1%), and 1 MiB each of generated ASCII, accented Latin, Cyrillic, Arabic, Devanagari, and Chinese text rose by at most 0.08%.

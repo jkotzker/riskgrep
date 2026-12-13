@@ -510,6 +510,12 @@ fn typographic_text(out: &mut Vec<Sample>) {
         } else {
             embed_token(i, &value)
         };
+        // Names the path rules flag would hide what the content rules find.
+        let name = match name.as_str() {
+            ".env" => "app.env".to_string(),
+            "id_rsa" => "key.txt".to_string(),
+            _ => name,
+        };
         sample(Group::Provider, KIND, name, text)
     };
     for (k, kind) in PROVIDER_KINDS.iter().enumerate() {

@@ -35,14 +35,19 @@ fn changed(b: &[u8]) -> Option<(usize, Option<u8>)> {
 }
 
 /// The offset of the first character at or after `from` that the view
-/// changes. ASCII runs are stepped over a block at a time.
+/// changes. Only three bytes start one, so text without them, in most scripts,
+/// is stepped over a block at a time.
 fn next_change(text: &[u8], from: usize) -> Option<usize> {
     const BLOCK: usize = 64;
     let mut at = from;
     while at < text.len() {
         let end = text.len().min(at + BLOCK);
-        if !text[at..end].is_ascii() {
-            let found = (at..end).find(|&i| !text[i].is_ascii() && changed(&text[i..]).is_some());
+        let block = &text[at..end];
+        // The second test has no early exit and works on bytes, so that it
+        // compiles to vector instructions.
+        let any = |b: u8| u8::from(b == 0xC2) | u8::from(b == 0xE2) | u8::from(b == 0xEF);
+        if !block.is_ascii() && block.iter().fold(0, |a, &b| a | any(b)) != 0 {
+            let found = (at..end).find(|&i| any(text[i]) != 0 && changed(&text[i..]).is_some());
             if found.is_some() {
                 return found;
             }
@@ -439,6 +444,22 @@ mod tests {
             added(&[(0, 100), (10, 120)], &[(60, 90), (110, 115)]),
             [(0, 100, 1), (10, 120, 1)]
         );
+    }
+
+    #[test]
+    fn shape_facts_of_a_new_match_are_added_once() {
+        use crate::model::ShapeFacts;
+        let shape = |n: u64| ShapeFacts::Tensor {
+            dtype: "F32".into(),
+            shape: vec![n],
+            name: None,
+        };
+        let mut have = evidence("r", 80.0, &[(10, 20)], 1);
+        have.shape = vec![shape(1)];
+        let mut view = evidence("r", 80.0, &[(30, 40)], 2);
+        view.shape = vec![shape(1), shape(2)];
+        add(&mut have, view);
+        assert_eq!(have.shape, [shape(1), shape(2)]);
     }
 
     #[test]
