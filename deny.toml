@@ -1,0 +1,15 @@
+# Configuration for cargo-deny, run by .github/workflows/advisories.yml. Only
+# its advisory check is used.
+
+[advisories]
+# Most of Cargo.lock is indirect dependencies, so unmaintained and unsound
+# crates fail wherever they are. With cargo-deny 0.22.3's defaults, one of each
+# in the 1.4.0 lockfile went unreported.
+unmaintained = "all"
+unsound = "all"
+# A yanked version still installs with `--locked`. The default only warns.
+yanked = "deny"
+# An entry whose advisory no longer applies fails, so the list stays current.
+unused-ignored-advisory = "deny"
+# Each entry needs a reason: { id = "RUSTSEC-...", reason = "..." }
+ignore = []
