@@ -4,6 +4,10 @@ All notable changes to RiskGrep are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- `Cargo.lock` moves to `wasmtime` 48.0.11 (from 48.0.8), `serde_json` 1.0.157 (from 1.0.154), and `rustix` 1.1.6 (from 1.1.5), which fix 26 RustSec advisories published between 2026-10-27 and 2026-12-06. No way to reach any of them through RiskGrep was found: they need `wasmtime` features or settings RiskGrep does not use, or WebAssembly other than what YARA-X generates from rules; `serde_json`'s `raw_value` feature, which is off, or maps with boolean keys; and calls to `rustix`'s extended-attribute functions. Installing with `--locked` now gets these versions; installing without it already resolves to them or newer. Detection and scores are unchanged (`cargo xtask eval`).
+
 ## [1.4.0] – 2026-12-01
 
 ### Upgrading
