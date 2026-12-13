@@ -13,6 +13,12 @@ authors = ["Joseph Kotzker"]
 repository = "https://github.com/jkotzker/riskgrep"
 homepage = "https://github.com/jkotzker/riskgrep"
 
+# The tests run the debug binaries many times, and each run compiles or loads
+# rules and scans with YARA-X. Unoptimized, its crates take most of the suite's
+# run time; optimizing them costs more on a clean build and far less per run.
+[profile.dev.package."*"]
+opt-level = 1
+
 [profile.release]
 lto = true
 codegen-units = 1

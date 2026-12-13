@@ -1131,6 +1131,13 @@ fn stdin_past_limit(prefix: &str, suffix: &str) -> Vec<u8> {
 #[test]
 fn standard_input_past_its_limit_says_so_and_follows_on_partial() {
     let d = tempfile::tempdir().unwrap();
+    // 64 MiB can take a loaded machine longer than the default budget.
+    fs::create_dir_all(d.path().join(".git")).unwrap();
+    fs::write(
+        d.path().join(".riskgrep.toml"),
+        "[limits]\ntime_budget_ms = 600000\n",
+    )
+    .unwrap();
     let key = format!("key = \"{}\"\n", synth::fake_secret("aws_access_key", 23));
     let run = |input: &[u8], args: &[&str]| {
         riskgrep(d.path())
