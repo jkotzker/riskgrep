@@ -121,15 +121,17 @@ fn lookup(kind: ContainerKind) -> Option<&'static dyn Extractor> {
 
 fn run_with(entries: &[Entry], limits: &Limits, deadline: Instant) -> Extracted {
     let bytes = build(entries);
-    extract_with(
+    let mut x = extract_with(
         &Test,
         lookup,
         "",
-        &&bytes[..],
-        bytes.len() as u64,
+        (&&bytes[..], bytes.len() as u64),
+        false,
         limits,
         deadline,
-    )
+    );
+    x.resume(limits, deadline);
+    x
 }
 
 fn run(entries: &[Entry], limits: &Limits) -> Extracted {
@@ -323,8 +325,8 @@ fn an_unreadable_structure_is_unscanned() {
         &Test,
         lookup,
         "",
-        &&bytes[..],
-        bytes.len() as u64,
+        (&&bytes[..], bytes.len() as u64),
+        false,
         &Limits::default(),
         Instant::now() + Duration::from_secs(60),
     );
@@ -522,6 +524,9 @@ impl Walk for Expiring {
     }
     fn own_name(&self) -> &str {
         ""
+    }
+    fn scanned_as_text(&self) -> bool {
+        false
     }
     fn prefix(&mut self, _: &mut dyn Read) -> Flow {
         panic!("offered a prefix past the deadline");

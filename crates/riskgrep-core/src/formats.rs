@@ -11,6 +11,8 @@
 //! is inside a part, so text placed inside one (a PNG text chunk, a string
 //! constant) is not looked for, as it is not in a file of the same kind.
 
+use std::collections::BTreeSet;
+
 /// The format of `bytes`, a whole member, when its structure accounts for all
 /// of them.
 pub(crate) fn recognise(bytes: &[u8]) -> Option<&'static str> {
@@ -146,13 +148,15 @@ fn png(b: Bytes) -> Option<()> {
 
 /// Marker segments to the end-of-image marker. Entropy-coded data after a scan
 /// header has no length: it runs to the next marker that is neither a stuffed
-/// byte nor a restart. More images may follow the first (the multi-picture
-/// format phones write), and zero padding.
+/// byte nor a restart. An image has a frame header ahead of its first scan:
+/// without one the data after a scan header is of nothing. More images may
+/// follow the first (the multi-picture format phones write), and zero padding.
 fn jpeg(b: Bytes) -> Option<()> {
     let mut at = 0;
     loop {
         ensure(b.get(at, 2)? == [0xFF, 0xD8])?;
         at += 2;
+        let (mut frame, mut scan) = (false, false);
         loop {
             ensure(b.u8(at)? == 0xFF)?;
             // Any number of fill bytes may precede a marker.
@@ -162,7 +166,10 @@ fn jpeg(b: Bytes) -> Option<()> {
             let marker = b.u8(at + 1)?;
             at += 2;
             match marker {
-                0xD9 => break,
+                0xD9 => {
+                    ensure(scan)?;
+                    break;
+                }
                 0x01 | 0xD0..=0xD7 => continue,
                 0x00 | 0xD8 => return None,
                 _ => {}
@@ -170,7 +177,10 @@ fn jpeg(b: Bytes) -> Option<()> {
             let len = b.be16(at)?;
             ensure(len >= 2)?;
             at += len;
+            frame |= matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
             if marker == 0xDA {
+                ensure(frame)?;
+                scan = true;
                 loop {
                     at += b.0.get(at..)?.iter().position(|&x| x == 0xFF)?;
                     match b.u8(at + 1)? {
@@ -252,17 +262,19 @@ fn heic(b: Bytes) -> Option<()> {
 }
 
 /// Directories of 12-byte entries, the values too long for an entry, and the
-/// strips or tiles that hold the image.
+/// strips or tiles that hold the image. Each directory is read once: one that
+/// is reached twice is refused. Directories can overlap, so the entries and
+/// values looked at are bounded too, by the most that fit in the file (a value
+/// takes two bytes or more).
 fn tiff(b: Bytes) -> Option<()> {
-    /// Entries and values looked at, so that directories that repeat or point
-    /// at each other end.
-    const WORK: usize = 1 << 20;
     let be = b.0[0] == b'M';
     let mut parts = Parts::default();
     parts.add(b, 0, 8)?;
     let mut todo = vec![b.int(4, 4, be)?];
-    let mut left = WORK;
+    let mut left = b.len() / 2;
+    let mut seen = BTreeSet::new();
     while let Some(dir) = todo.pop() {
+        ensure(seen.insert(dir))?;
         let n = b.int(dir, 2, be)?;
         ensure(n > 0 && dir >= 8)?;
         left = left.checked_sub(n)?;
@@ -530,7 +542,8 @@ fn macho(b: Bytes) -> Option<()> {
 }
 
 /// A universal file: a table of Mach-O files, one for each architecture.
-/// Static libraries can be inside one too; those are not recognised.
+/// Static libraries can be inside one too; those are not recognised. The
+/// programs cannot overlap, so together they are read once.
 fn universal(b: Bytes) -> Option<()> {
     let wide = b.0[3] == 0xBF;
     let count = b.be32(4)?;
@@ -538,6 +551,7 @@ fn universal(b: Bytes) -> Option<()> {
     let mut parts = Parts::default();
     ensure((1..=64).contains(&count))?;
     parts.add(b, 0, 8 + entry * count)?;
+    let mut left = b.len();
     for e in (0..count).map(|i| 8 + entry * i) {
         let (at, len) = if wide {
             (b.int(e + 8, 8, true)?, b.int(e + 16, 8, true)?)
@@ -545,6 +559,7 @@ fn universal(b: Bytes) -> Option<()> {
             (b.be32(e + 8)?, b.be32(e + 12)?)
         };
         parts.add(b, at, len)?;
+        left = left.checked_sub(len)?;
         let inner = Bytes(b.get(at, len)?);
         ensure(matches!(
             inner.get(0, 4)?,
@@ -583,12 +598,71 @@ fn woff(b: Bytes) -> Option<()> {
     parts.cover(b)
 }
 
-/// A WOFF 2.0 font. Its table directory has entries of variable length and no
-/// length of its own, so the check is the file's length in the header, and
-/// that the compressed font data fits in it.
+/// A WOFF 2.0 font: the header, whose fields include the file's length, the
+/// table directory, the compressed font data right after it, and the metadata
+/// and private data the header points at. The directory's entries are of
+/// variable length, so they are walked; the data is one Brotli stream, which is
+/// not decompressed.
 fn woff2(b: Bytes) -> Option<()> {
-    ensure(b.be32(8)? == b.len() && b.be16(12)? > 0)?;
-    ensure(b.be32(20)?.checked_add(48)? <= b.len())
+    ensure(b.be32(8)? == b.len())?;
+    let (tables, data) = (b.be16(12)?, b.be32(20)?);
+    ensure(tables > 0 && data > 0)?;
+    let mut at = 48;
+    for _ in 0..tables {
+        let flags = b.u8(at)?;
+        at += 1;
+        // 63: the tag is spelled out. 10 and 11 are `glyf` and `loca`.
+        let outlines = match flags & 63 {
+            63 => {
+                at += 4;
+                matches!(b.get(at - 4, 4)?, b"glyf" | b"loca")
+            }
+            known => matches!(known, 10 | 11),
+        };
+        at = base128(b, at)?;
+        // Version 3 is the null transform for those two, and 0 for others.
+        let transformed = flags >> 6 != if outlines { 3 } else { 0 };
+        if transformed {
+            at = base128(b, at)?;
+        }
+    }
+    if b.get(4, 4)? == b"ttcf" {
+        // A collection: its version, then for each font its tables and flavor.
+        at += 4;
+        let (fonts, next) = short(b, at)?;
+        at = next;
+        for _ in 0..fonts {
+            let (n, next) = short(b, at)?;
+            at = next + 4;
+            for _ in 0..n {
+                at = short(b, at)?.1;
+            }
+        }
+    }
+    let mut parts = Parts::default();
+    parts.add(b, 0, at)?;
+    parts.add(b, at, data)?;
+    parts.add(b, b.be32(28)?, b.be32(32)?)?;
+    parts.add(b, b.be32(40)?, b.be32(44)?)?;
+    parts.cover(b)
+}
+
+/// The end of the `UIntBase128` number at `at`: up to 5 bytes of 7 bits, all
+/// but the last with the high bit set.
+fn base128(b: Bytes, at: usize) -> Option<usize> {
+    let n = (0..5).find(|i| b.u8(at + i).is_none_or(|x| x & 0x80 == 0))?;
+    b.u8(at + n)?;
+    Some(at + n + 1)
+}
+
+/// The `255UInt16` number at `at`, and its end.
+fn short(b: Bytes, at: usize) -> Option<(usize, usize)> {
+    Some(match b.u8(at)? {
+        253 => (b.be16(at + 1)?, at + 3),
+        254 => (b.u8(at + 1)? + 506, at + 2),
+        255 => (b.u8(at + 1)? + 253, at + 2),
+        n => (n, at + 1),
+    })
 }
 
 #[cfg(test)]

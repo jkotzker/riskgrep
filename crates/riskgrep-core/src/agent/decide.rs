@@ -83,16 +83,17 @@ fn is_notebook(target: &str) -> bool {
 /// The merged line ranges (1-based, inclusive) of `t`'s evidence in
 /// `cats`, or `None` when they cannot bound what a partial read would show:
 /// the target was not read whole, is not text, is a notebook, or some of
-/// that evidence comes from a rule not marked line-complete (whose matches
-/// may span lines or go unlocated), has no location, an unknown line (0),
-/// or structural facts.
+/// that evidence is an archive member's, comes from a rule not marked
+/// line-complete (whose matches may span lines or go unlocated), has no
+/// location, an unknown line (0), or structural facts.
 fn flagged_lines(t: &TargetReport, cats: &[&Category]) -> Option<Vec<(u32, u32)>> {
     if t.status != TargetStatus::Scanned || !t.text || is_notebook(&t.target) {
         return None;
     }
     let mut ranges = Vec::new();
     for e in t.evidence.iter().filter(|e| cats.contains(&&e.category)) {
-        if !e.line_complete || e.locations.is_empty() || !e.shape.is_empty() {
+        let located = e.member.is_none() && !e.locations.is_empty();
+        if !e.line_complete || !located || !e.shape.is_empty() {
             return None;
         }
         for l in &e.locations {
@@ -118,14 +119,13 @@ fn flagged_lines(t: &TargetReport, cats: &[&Category]) -> Option<Vec<(u32, u32)>
 
 /// ` in backup.zip!/config/.env, and 2 more members`: the container member
 /// with the highest score in `cat` among those with evidence in it, and how
-/// many others have some; `None` for evidence about the file itself.
+/// many others have some; `None` when the file itself has some too.
 fn top_member(t: &TargetReport, cat: &Category) -> Option<String> {
     let mut members: Vec<&str> = Vec::new();
     for e in t.evidence.iter().filter(|e| &e.category == cat) {
-        if let Some(m) = e.member.as_deref() {
-            if !members.contains(&m) {
-                members.push(m);
-            }
+        let m = e.member.as_deref()?;
+        if !members.contains(&m) {
+            members.push(m);
         }
     }
     let score = |m: &str| {
@@ -989,6 +989,19 @@ mod tests {
             ),
             "{reason}"
         );
+    }
+
+    #[test]
+    fn a_finding_in_text_is_not_placed_in_the_archive_behind_it() {
+        let cfg = Config::default().claude_code;
+        let mut t = zip_target(&[("config/.env", 95.0)], TargetStatus::Scanned);
+        t.text = true;
+        t.evidence.push(ev("own", "secret", &[(3, 3)]));
+        let Decision::Deny(reason) = decide(&report(vec![t]), false, &cfg, read(9, Some(2))) else {
+            panic!("expected deny");
+        };
+        assert!(!reason.contains("config/.env"), "{reason}");
+        assert!(reason.contains(NP1), "{reason}");
     }
 
     /// A partial zip target with these (not read, read in part) counts.

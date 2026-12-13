@@ -56,6 +56,12 @@ impl FileClass {
     pub(crate) fn is_any_text(&self) -> bool {
         matches!(self, FileClass::Text | FileClass::EncodedText(_))
     }
+
+    /// Of no format whose structure says what the rest of the file is, so that
+    /// an archive at its end is looked for (see [`settle`]).
+    pub(crate) fn may_end_as_zip(&self) -> bool {
+        self.is_any_text() || matches!(self, FileClass::Image(_) | FileClass::UnknownBinary)
+    }
 }
 
 /// Scan limits. Defaults are the global constraints.
@@ -663,24 +669,18 @@ fn npz_member_headers<S: Source + ?Sized>(src: &S, size: u64) -> Content {
 /// says otherwise: a file of no archive format that ends as a zip archive does
 /// is one, with data ahead of it (see [`zip_end`]), and an `.npz` may be a
 /// zip like any other (see [`settle_npz`]). A prefixed `.npz` is always read as
-/// a zip: the tensor path reads nothing ahead of the members.
+/// a zip: the tensor path reads nothing ahead of the members. Text found to be
+/// an archive is still text, to be scanned as such besides.
 pub fn settle<S: Source + ?Sized>(
     class: FileClass,
     src: &S,
     size: u64,
     limits: &Limits,
 ) -> FileClass {
-    match class {
-        FileClass::Text
-        | FileClass::EncodedText(_)
-        | FileClass::Image(_)
-        | FileClass::UnknownBinary
-            if zip_end(src, size).is_some() =>
-        {
-            FileClass::Container(ContainerKind::Zip)
-        }
-        _ => settle_npz(class, src, size, limits),
+    if class.may_end_as_zip() && zip_end(src, size).is_some() {
+        return FileClass::Container(ContainerKind::Zip);
     }
+    settle_npz(class, src, size, limits)
 }
 
 /// Bytes of a zip end record before its comment, and of a directory header
@@ -690,11 +690,11 @@ const ZIP_HEADER: u64 = 46;
 
 /// The offset of the end record when a file ends as a zip archive does. The
 /// record must be where tools look for one (within the longest comment of the
-/// end) and list at least one entry, and its directory must be there. Offsets
-/// count from the start of the file or of the archive, so the directory is
-/// looked for right before the end record, where encoders write it, and at the
-/// offset stated. The signature alone is four bytes that any binary can hold,
-/// and programs that read zip files do.
+/// end), and its directory must be there. Offsets count from the start of the
+/// file or of the archive, so the directory is looked for right before the end
+/// records, where encoders write it, and at the offset stated. The signature
+/// alone is four bytes that any binary can hold, and programs that read zip
+/// files do.
 pub(crate) fn zip_end<S: Source + ?Sized>(src: &S, size: u64) -> Option<u64> {
     let n = size.min(ZIP_END as u64 + u64::from(u16::MAX));
     if n < ZIP_END as u64 + ZIP_HEADER {
@@ -715,38 +715,53 @@ pub(crate) fn zip_end<S: Source + ?Sized>(src: &S, size: u64) -> Option<u64> {
         .map(at)
 }
 
+/// The little-endian integer in the `n` bytes of `b` at `i`.
+fn le(b: &[u8], i: usize, n: usize) -> u64 {
+    b[i..i + n]
+        .iter()
+        .rev()
+        .fold(0, |v, &x| (v << 8) | u64::from(x))
+}
+
 /// Whether the end record `end`, found at `at`, points at a directory.
 fn zip_directory_exists<S: Source + ?Sized>(src: &S, end: &[u8], at: u64) -> bool {
-    let le = |b: &[u8], i: usize, n: usize| {
-        b[i..i + n]
-            .iter()
-            .rev()
-            .fold(0u64, |v, &x| (v << 8) | u64::from(x))
-    };
-    let (mut entries, mut len, mut offset) = (le(end, 10, 2), le(end, 12, 4), le(end, 16, 4));
-    let mut stop = at;
-    if entries == 0xFFFF || len == 0xFFFF_FFFF || offset == 0xFFFF_FFFF {
-        // The zip64 end record, 56 bytes, then its locator, 20.
-        let record = at
-            .checked_sub(76)
-            .and_then(|r| Some((r, src.range(r, 56).ok()?)))
-            .filter(|(_, b)| b.starts_with(b"PK\x06\x06"));
-        if let Some((r, b)) = record {
-            (entries, len, offset) = (le(&b, 32, 8), le(&b, 40, 8), le(&b, 48, 8));
-            stop = r;
-        }
-    }
-    let is_directory = |start: u64| {
-        // Its first header, whole, within the directory.
+    // Its first header, whole, within a directory of `len` bytes that ends
+    // where the end records start or before.
+    let is_directory = |start: u64, len: u64, stop: u64| {
         len >= ZIP_HEADER
             && start.checked_add(len).is_some_and(|e| e <= stop)
             && src.range(start, ZIP_HEADER).is_ok_and(|h| {
                 h.starts_with(b"PK\x01\x02")
-                    && le(&h, 28, 2) > 0
                     && ZIP_HEADER + le(&h, 28, 2) + le(&h, 30, 2) + le(&h, 32, 2) <= len
             })
     };
-    entries > 0 && (stop.checked_sub(len).is_some_and(is_directory) || is_directory(offset))
+    let points = |len: u64, offset: u64, stop: u64| {
+        stop.checked_sub(len)
+            .is_some_and(|start| is_directory(start, len, stop))
+            || is_directory(offset, len, stop)
+    };
+    let (len, offset) = (le(end, 12, 4), le(end, 16, 4));
+    if points(len, offset, at) {
+        return true;
+    }
+    // A zip64 end record, 56 bytes or more, and its locator, 20, may come
+    // first, whether or not the end record leaves its own numbers to them.
+    let Some(locator) = at
+        .checked_sub(20)
+        .and_then(|l| src.range(l, 20).ok())
+        .filter(|l| l.starts_with(b"PK\x06\x07"))
+    else {
+        return false;
+    };
+    [at.checked_sub(76), Some(le(&locator, 8, 8))]
+        .into_iter()
+        .flatten()
+        .any(|r| {
+            src.range(r, 56).is_ok_and(|b| {
+                b.starts_with(b"PK\x06\x06")
+                    && (points(le(&b, 40, 8), le(&b, 48, 8), r) || points(len, offset, r))
+            })
+        })
 }
 
 /// `class`, unless it is an `.npz` that the tensor path would not read in

@@ -19,6 +19,8 @@ fn cat(parts: &[Vec<u8>]) -> Vec<u8> {
 fn jpeg() -> Vec<u8> {
     cat(&[
         vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 4, b'J', b'F'],
+        // A frame header, with no components.
+        vec![0xFF, 0xC0, 0, 8, 8, 0, 1, 0, 1, 0],
         // A scan: its header, data with a stuffed byte and a restart, then a
         // second scan, then the end.
         vec![0xFF, 0xDA, 0, 4, 1, 2, 9, 0xFF, 0x00, 9, 0xFF, 0xD0, 9],
@@ -230,12 +232,7 @@ fn woff() -> Vec<u8> {
 }
 
 fn woff2() -> Vec<u8> {
-    cat(&[
-        b"wOF2\0\x01\0\0".to_vec(),
-        cat(&[be(4, 60), be(2, 1), be(2, 0), be(4, 0), be(4, 8)]),
-        vec![0; 24],
-        vec![9; 12],
-    ])
+    woff2_font(&[9; 41], b"")
 }
 
 fn samples() -> Vec<(&'static str, Vec<u8>)> {
@@ -353,4 +350,83 @@ fn other_media_in_the_same_boxes_are_not_images() {
         b[8..12].copy_from_slice(brand);
         assert_eq!(recognise(&b), None, "{}", String::from_utf8_lossy(brand));
     }
+}
+
+/// A directory that repeats, or overlaps others, costs no more than the bytes
+/// it is made of.
+#[test]
+fn small_files_take_little_work() {
+    let start = std::time::Instant::now();
+    // A TIFF of one directory followed by itself, 30 bytes.
+    let mut tiff = b"II*\0\x08\0\0\0\x01\0".to_vec();
+    tiff.extend([0, 1, 3, 0, 1, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0]);
+    for _ in 0..300 {
+        assert_eq!(recognise(&tiff), None);
+    }
+    // A universal file that lists one large program 64 times.
+    let commands = 100_000u32;
+    let mut inner = Vec::new();
+    for v in [0xFEED_FACE, 7, 3, 2, commands, commands * 8, 0] {
+        inner.extend(v.to_le_bytes());
+    }
+    for _ in 0..commands {
+        inner.extend([0x99, 0, 0, 0, 8, 0, 0, 0]);
+    }
+    let mut fat = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 64];
+    for _ in 0..64 {
+        for v in [7u32, 3, 8 + 64 * 20, inner.len() as u32, 0] {
+            fat.extend(v.to_be_bytes());
+        }
+    }
+    fat.extend(inner);
+    assert_eq!(recognise(&fat), None);
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn a_jpeg_needs_a_frame_and_a_scan() {
+    let text = b"plain text with no image in it\0";
+    let mut scan_only = b"\xFF\xD8\xFF\xDA\0\x02".to_vec();
+    scan_only.extend(text);
+    scan_only.extend(b"\xFF\xD9");
+    let mut comment_only = b"\xFF\xD8\xFF\xFE".to_vec();
+    comment_only.extend((text.len() as u16 + 2).to_be_bytes());
+    comment_only.extend(text);
+    comment_only.extend(b"\xFF\xD9");
+    assert_eq!(recognise(&scan_only), None);
+    assert_eq!(recognise(&comment_only), None);
+}
+
+/// A WOFF2 font of two tables, one of them a transformed `glyf`, with `data`
+/// as its compressed stream.
+fn woff2_font(data: &[u8], after: &[u8]) -> Vec<u8> {
+    // `cmap`, 300 bytes; `glyf`, 1,000 bytes transformed to 200.
+    let mut body = vec![0, 0x82, 0x2C, 10, 0x87, 0x68, 0x81, 0x48];
+    body.extend(data);
+    while body.len() % 4 != 0 {
+        body.push(0);
+    }
+    body.extend(after);
+    let mut b = b"wOF2\0\x01\0\0".to_vec();
+    b.extend((48 + body.len() as u32).to_be_bytes());
+    b.extend([0, 2, 0, 0]);
+    b.extend(1400u32.to_be_bytes());
+    b.extend((data.len() as u32).to_be_bytes());
+    b.extend([0; 24]);
+    b.extend(body);
+    b
+}
+
+#[test]
+fn every_byte_of_a_woff2_font_is_in_a_declared_part() {
+    assert_eq!(recognise(&woff2_font(&[7; 41], b"")), Some("woff2"));
+    assert_eq!(recognise(&woff2_font(b"", b"")), None);
+    assert_eq!(recognise(&woff2_font(b"", b"plain text\0")), None);
+    assert_eq!(recognise(&woff2_font(&[7; 41], b"plain text\0")), None);
+    // A metadata block the header points at is a part.
+    let mut b = woff2_font(&[7; 40], b"metadata");
+    let at = b.len() as u32 - 8;
+    b[28..32].copy_from_slice(&at.to_be_bytes());
+    b[32..36].copy_from_slice(&8u32.to_be_bytes());
+    assert_eq!(recognise(&b), Some("woff2"));
 }

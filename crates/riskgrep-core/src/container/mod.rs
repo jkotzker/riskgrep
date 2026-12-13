@@ -16,7 +16,7 @@
 use crate::classify::{self, Content, FileClass, Limits, Source};
 use crate::model::TargetStatus;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
@@ -234,11 +234,15 @@ pub trait Walk {
     /// The deadline has passed: work done before offering members (such as
     /// reading headers) should stop.
     fn expired(&self) -> bool;
-    /// What is ahead of an archive's first entry, offered before its members
-    /// when it is text and after them when it is not. It is read under
+    /// The container's bytes, from its first to its last, are scanned as text
+    /// besides being walked: it was found behind text.
+    fn scanned_as_text(&self) -> bool;
+    /// What is ahead of an archive's first entry, read under
     /// [`PREFIX_MEMBER`] and treated as a member is: scanned as text when
     /// it is text, opened when it is a container, and skipped when it is
-    /// binary (the program of a self-extracting archive).
+    /// binary (the program of a self-extracting archive). In a container
+    /// [`Walk::scanned_as_text`], it is offered only for an archive it ends
+    /// with.
     fn prefix(&mut self, data: &mut dyn Read) -> Flow;
     /// Bytes of the container that belong to no member or comment offered
     /// (an entry the directory does not list, data between members): they are
@@ -406,9 +410,119 @@ pub struct Extracted {
     pub directories: BTreeMap<Hidden, u64>,
     /// Set when the container's own structure could not be read.
     pub error: Option<String>,
+    /// What was put off until the members above are scanned.
+    later: Option<Box<Later>>,
+}
+
+/// Work that only adds to what the members read so far say: opening the
+/// archives found behind other data in a member, and telling which format a
+/// binary member is of. It is put off so that it cannot take the time or the
+/// limits of an ordinary member (see [`Extracted::resume`]).
+#[derive(Debug)]
+struct Later {
+    lookup: Lookup,
+    bytes_left: u64,
+    consumed: u64,
+    produced: u64,
+    seq: u64,
+    stop: Option<Cause>,
+    items: Items,
+}
+
+#[derive(Debug, Default)]
+struct Items {
+    archives: VecDeque<Found>,
+    binaries: Vec<Binary>,
+}
+
+/// A member that ends as an archive does, behind data of its own.
+#[derive(Debug)]
+struct Found {
+    seq: u64,
+    path: String,
+    name: String,
+    /// The escaped paths of the containers it is in, its own last.
+    prefix: Vec<String>,
+    /// The depth of the container it is in.
+    depth: u32,
+    kind: ContainerKind,
+    bytes: Vec<u8>,
+    /// Counted as a member read: its bytes are kept for the scan as text.
+    text: bool,
+    /// See [`Walk::scanned_as_text`].
+    as_text: bool,
+    /// Counts as read in part already (see [`Walk::hidden`]).
+    hidden: bool,
+}
+
+/// An image or a binary file of unknown format, read whole.
+#[derive(Debug)]
+struct Binary {
+    seq: u64,
+    path: String,
+    bytes: Vec<u8>,
+    /// As in [`Found`].
+    hidden: bool,
 }
 
 impl Extracted {
+    /// Whether [`Extracted::resume`] has anything left to do. Until it has
+    /// run, the counts and the status are not final.
+    pub(crate) fn is_pending(&self) -> bool {
+        self.later.is_some()
+    }
+
+    /// Do what was put off, under what the walk left of the limits and under
+    /// `deadline`: new members are added to `members`.
+    pub(crate) fn resume(&mut self, limits: &Limits, deadline: Instant) {
+        let Some(later) = self.later.take() else {
+            return;
+        };
+        let format = self.format;
+        let mut w = Walker {
+            limits,
+            lookup: later.lookup,
+            deadline,
+            bytes_left: later.bytes_left,
+            consumed: later.consumed,
+            produced: later.produced,
+            // Files beside the container are counted after its members.
+            seq: later.seq.max(self.total),
+            depth: 1,
+            prefix: Vec::new(),
+            own_name: String::new(),
+            as_text: false,
+            stop: later.stop,
+            last: None,
+            later: later.items,
+            out: std::mem::replace(self, Extracted::new(format)),
+        };
+        while let Some(found) = w.later.archives.pop_front() {
+            w.open_found(found);
+        }
+        for binary in std::mem::take(&mut w.later.binaries) {
+            w.tell_format(binary);
+        }
+        *self = w.out;
+    }
+
+    fn new(format: &'static str) -> Extracted {
+        Extracted {
+            format,
+            members: Vec::new(),
+            total: 0,
+            skipped: 0,
+            opened: 0,
+            skipped_kinds: BTreeMap::new(),
+            opened_formats: BTreeMap::new(),
+            unread: Vec::new(),
+            uncovered: 0,
+            directories: BTreeMap::new(),
+            error: None,
+            later: None,
+        }
+    }
+
     /// Record a file beside the container (see [`Extractor::beside`]) as a
     /// member that was not read, under its reserved name `path`.
     pub fn beside_not_read(&mut self, path: &str, what: &str) {
@@ -625,10 +739,13 @@ struct Walker<'l> {
     prefix: Vec<String>,
     /// The name of the container being walked, as stored.
     own_name: String,
+    /// See [`Walk::scanned_as_text`].
+    as_text: bool,
     /// Why the walk stopped offering members, once it has.
     stop: Option<Cause>,
     /// The member last offered, when any of it was read.
     last: Option<Last>,
+    later: Items,
     out: Extracted,
 }
 
@@ -649,13 +766,16 @@ enum Placed {
     Skipped(&'static str),
     /// A nested container opened by this extractor.
     Opened(&'static str),
+    /// Put off as a [`Found`] or a [`Binary`], which counts it.
+    Later,
     NotRead,
 }
 
 type Lookup = fn(ContainerKind) -> Option<&'static dyn Extractor>;
 
-/// Read and classify the members of the container in `src`, under the
-/// container limits and one `deadline` for the whole target.
+/// Read and classify the members of the container in `src`, the archives found
+/// behind other data in them included, under the container limits and one
+/// `deadline` for the whole target.
 pub fn extract(
     ext: &dyn Extractor,
     src: &dyn Source,
@@ -676,16 +796,33 @@ pub fn extract_named(
     limits: &Limits,
     deadline: Instant,
 ) -> Extracted {
-    extract_with(ext, extractor, name, src, size, limits, deadline)
+    let mut x = extract_first(ext, name, src, size, false, limits, deadline);
+    x.resume(limits, deadline);
+    x
 }
 
-/// [`extract`] with nested containers opened by `lookup`'s extractors.
+/// [`extract_named`] as far as the members that need nothing put off: the
+/// caller scans them, then calls [`Extracted::resume`]. `as_text` is
+/// [`Walk::scanned_as_text`].
+pub(crate) fn extract_first(
+    ext: &dyn Extractor,
+    name: &str,
+    src: &dyn Source,
+    size: u64,
+    as_text: bool,
+    limits: &Limits,
+    deadline: Instant,
+) -> Extracted {
+    extract_with(ext, extractor, name, (src, size), as_text, limits, deadline)
+}
+
+/// [`extract_first`] with nested containers opened by `lookup`'s extractors.
 fn extract_with(
     ext: &dyn Extractor,
     lookup: Lookup,
     name: &str,
-    src: &dyn Source,
-    size: u64,
+    (src, size): (&dyn Source, u64),
+    as_text: bool,
     limits: &Limits,
     deadline: Instant,
 ) -> Extracted {
@@ -700,21 +837,11 @@ fn extract_with(
         depth: 1,
         prefix: Vec::new(),
         own_name: name.to_string(),
+        as_text,
         stop: None,
         last: None,
-        out: Extracted {
-            format: ext.id(),
-            members: Vec::new(),
-            total: 0,
-            skipped: 0,
-            opened: 0,
-            skipped_kinds: BTreeMap::new(),
-            opened_formats: BTreeMap::new(),
-            unread: Vec::new(),
-            uncovered: 0,
-            directories: BTreeMap::new(),
-            error: None,
-        },
+        later: Items::default(),
+        out: Extracted::new(ext.id()),
     };
     if Instant::now() >= deadline {
         w.out.error = Some("timeout".into());
@@ -722,6 +849,17 @@ fn extract_with(
     }
     if let Err(ContainerError(e)) = ext.extract(src, size, &mut w) {
         w.out.error = Some(e);
+    }
+    if !w.later.archives.is_empty() || !w.later.binaries.is_empty() {
+        w.out.later = Some(Box::new(Later {
+            lookup: w.lookup,
+            bytes_left: w.bytes_left,
+            consumed: w.consumed,
+            produced: w.produced,
+            seq: w.seq,
+            stop: w.stop.take(),
+            items: w.later,
+        }));
     }
     w.out
 }
@@ -832,7 +970,11 @@ impl Walk for Walker<'_> {
             }
         };
         let path = self.path(&meta.name, seq);
-        self.read_member(seq, path, meta, data)
+        self.read_member(seq, path, meta, data, false)
+    }
+
+    fn scanned_as_text(&self) -> bool {
+        self.as_text
     }
 
     fn prefix(&mut self, data: &mut dyn Read) -> Flow {
@@ -849,7 +991,7 @@ impl Walk for Walker<'_> {
             declared_size: None,
             compressed_size: None,
         };
-        self.read_member(seq, path, meta, data)
+        self.read_member(seq, path, meta, data, self.as_text)
     }
 
     fn not_read(&mut self, meta: MemberMeta, why: NotRead) -> Flow {
@@ -967,6 +1109,16 @@ impl Walk for Walker<'_> {
                 self.out.opened -= 1;
                 unbump(&mut self.out.opened_formats, format);
             }
+            Placed::Later => {
+                let seq = last.seq;
+                let archives = self.later.archives.iter_mut();
+                let binaries = self.later.binaries.iter_mut();
+                archives
+                    .map(|a| (a.seq, &mut a.hidden))
+                    .chain(binaries.map(|b| (b.seq, &mut b.hidden)))
+                    .filter(|(s, _)| *s == seq)
+                    .for_each(|(_, hidden)| *hidden = true);
+            }
             Placed::Kept | Placed::NotRead => {}
         }
         last.placed = Placed::Kept;
@@ -1022,13 +1174,15 @@ impl Walk for Walker<'_> {
 }
 
 impl Walker<'_> {
-    /// Read the member admitted at `seq` and place it.
+    /// Read the member admitted at `seq` and place it; `scanned` as for
+    /// [`Walker::place`].
     fn read_member(
         &mut self,
         seq: u64,
         path: String,
         meta: MemberMeta,
         data: &mut dyn Read,
+        scanned: bool,
     ) -> Flow {
         if self.bytes_left == 0 {
             // Spent bytes stop only members that need some: an encrypted
@@ -1053,7 +1207,7 @@ impl Walker<'_> {
         self.produced += len;
         self.consumed += meta.compressed_size.unwrap_or(len);
         let whole = truncated.is_none();
-        let placed = self.place(seq, path.clone(), &meta, bytes, truncated);
+        let placed = self.place(seq, path.clone(), &meta, bytes, truncated, scanned);
         self.last = (placed != Placed::NotRead).then_some(Last {
             seq,
             path,
@@ -1068,7 +1222,9 @@ impl Walker<'_> {
     }
 
     /// Classify a member read into memory: open it when it is a container,
-    /// count it when it is not scanned, else keep it for the scan.
+    /// count it when it is not scanned, else keep it for the scan. An archive
+    /// found behind other data, and a binary format, are put off, and text
+    /// ahead of an archive is kept as well, unless it is `scanned` already.
     fn place(
         &mut self,
         seq: u64,
@@ -1076,6 +1232,7 @@ impl Walker<'_> {
         meta: &MemberMeta,
         bytes: Vec<u8>,
         truncated: Option<Cause>,
+        scanned: bool,
     ) -> Placed {
         let base = meta.name.rsplit('/').next().unwrap_or(&meta.name);
         let head = &bytes[..bytes.len().min(self.limits.sniff)];
@@ -1087,18 +1244,40 @@ impl Walker<'_> {
             None => bytes.len() as u64,
         };
         let first = crate::scanner::classify_member(base, head, size);
-        let class = classify::settle(first.clone(), &bytes[..], bytes.len() as u64, self.limits);
+        let len = bytes.len() as u64;
+        // An archive at the end of a member cut short is not the member's end.
+        let class = match &truncated {
+            None => classify::settle(first.clone(), &bytes[..], len, self.limits),
+            Some(_) => classify::settle_npz(first.clone(), &bytes[..], len, self.limits),
+        };
+        if let (true, &FileClass::Container(kind)) = (first.may_end_as_zip(), &class) {
+            let text = first.is_any_text() && !scanned;
+            let placed = if text {
+                self.keep(seq, path.clone(), &first, &bytes, None)
+            } else {
+                Placed::Later
+            };
+            let mut prefix = self.prefix.clone();
+            prefix.push(escape_name(&meta.name, seq));
+            self.later.archives.push_back(Found {
+                seq,
+                path,
+                name: meta.name.clone(),
+                prefix,
+                depth: self.depth,
+                kind,
+                bytes,
+                text,
+                as_text: first.is_any_text(),
+                hidden: false,
+            });
+            return placed;
+        }
         let nested = match class {
             FileClass::Container(kind) => Some(kind),
             _ => None,
         };
         if let Some(kind) = nested {
-            if self.depth >= self.limits.container_depth && first.is_any_text() {
-                // Text with an archive behind it: the archive is not opened,
-                // but the text is scanned.
-                let cause = Cause::Limit("limits.container_depth".into());
-                return self.keep(seq, path, &first, &bytes, Some(cause));
-            }
             if let Some(t) = truncated {
                 self.unread(seq, Some(path), t, false);
                 return Placed::NotRead;
@@ -1133,23 +1312,75 @@ impl Walker<'_> {
             };
         }
         if matches!(class, FileClass::Image(_) | FileClass::UnknownBinary) {
-            // The header alone does not make it a format whose content is
-            // known not to matter: see `formats`.
-            let (kind, cause) = match truncated {
-                Some(Cause::Limit(key)) => (UNKNOWN_KIND, Some(Cause::CutBinary(key))),
-                _ => match crate::formats::recognise(&bytes) {
-                    Some(kind) => (kind, None),
-                    None => (UNKNOWN_KIND, Some(Cause::UnknownBinary)),
-                },
+            let Some(Cause::Limit(key)) = truncated else {
+                self.later.binaries.push(Binary {
+                    seq,
+                    path,
+                    bytes,
+                    hidden: false,
+                });
+                return Placed::Later;
             };
-            if let Some(cause) = cause {
-                self.unread(seq, Some(path), cause, false);
-            }
-            self.out.skipped += 1;
-            bump(&mut self.out.skipped_kinds, kind);
-            return Placed::Skipped(kind);
+            self.skip_unknown(seq, path, Cause::CutBinary(key));
+            return Placed::Skipped(UNKNOWN_KIND);
         }
         self.keep(seq, path, &class, &bytes, truncated)
+    }
+
+    fn skip_unknown(&mut self, seq: u64, path: String, cause: Cause) {
+        self.unread(seq, Some(path), cause, false);
+        self.out.skipped += 1;
+        bump(&mut self.out.skipped_kinds, UNKNOWN_KIND);
+    }
+
+    /// Open an archive that was put off. One whose own bytes are scanned as
+    /// text counts as that member, read in part when the archive is not.
+    fn open_found(&mut self, found: Found) {
+        let Found { seq, path, .. } = found;
+        let Some(ext) = (self.lookup)(found.kind) else {
+            let cause = Cause::Nested(not_scanned_reason(found.kind));
+            return self.unread(seq, Some(path), cause, found.text);
+        };
+        if found.depth >= self.limits.container_depth {
+            let cause = Cause::Limit("limits.container_depth".into());
+            return self.unread(seq, Some(path), cause, found.text);
+        }
+        self.depth = found.depth + 1;
+        self.prefix = found.prefix;
+        self.own_name = found.name;
+        self.as_text = found.as_text;
+        let bytes = &found.bytes[..];
+        match ext.extract(&bytes, bytes.len() as u64, self) {
+            Err(ContainerError(e)) => {
+                self.unread(seq, Some(path), Cause::Nested(e), found.text);
+            }
+            Ok(()) if found.text || found.hidden => {}
+            Ok(()) => {
+                self.out.opened += 1;
+                bump(&mut self.out.opened_formats, ext.id());
+            }
+        }
+    }
+
+    /// Count a binary member that was put off under its format. The header
+    /// alone does not make it a format whose content is known not to matter:
+    /// see `formats`.
+    fn tell_format(&mut self, binary: Binary) {
+        if binary.hidden {
+            return;
+        }
+        let Binary { seq, path, .. } = binary;
+        if Instant::now() >= self.deadline {
+            let cause = Cause::CutBinary("limits.time_budget_ms".into());
+            return self.skip_unknown(seq, path, cause);
+        }
+        match crate::formats::recognise(&binary.bytes) {
+            Some(kind) => {
+                self.out.skipped += 1;
+                bump(&mut self.out.skipped_kinds, kind);
+            }
+            None => self.skip_unknown(seq, path, Cause::UnknownBinary),
+        }
     }
 
     /// Read a comment or region and keep it for the scan as text, as `class`

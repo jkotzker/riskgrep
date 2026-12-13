@@ -14,6 +14,9 @@ const DIRECTORY_MAX: u64 = 8_388_608;
 /// empty. Encoders write 2 bytes (a fixed block) or 5 (an empty stored block).
 const EMPTY_DEFLATE_MAX: u64 = 64;
 
+/// Bytes of an end record before its comment.
+const END_LEN: u64 = 22;
+
 pub struct Zip;
 
 /// Entry `i`'s stored name; empty when it is missing or cannot be decoded.
@@ -137,22 +140,59 @@ fn is_descriptor(gap: &[u8], e: &Entry) -> bool {
     fits(4) || fits(8)
 }
 
-/// Length of the data ahead of the first entry that is read as a member. An
-/// archive that starts with a local header has none: what is ahead of its first
-/// listed entry is an entry the central directory does not list.
-fn prefix_len(src: &dyn Source, entries: &[Option<Entry>]) -> u64 {
-    let first = entries.iter().flatten().map(|e| e.start).min().unwrap_or(0);
-    let unlisted = first >= 4 && !src.range(0, 4).is_ok_and(|b| b != b"PK\x03\x04");
-    if unlisted {
-        0
-    } else {
-        first
+/// Whether the file starts with an entry, as one classified by its first bytes
+/// does. Any other was found by its end record, behind data of its own.
+fn starts_with_entry(src: &dyn Source) -> bool {
+    !src.range(0, 4).is_ok_and(|b| b != b"PK\x03\x04")
+}
+
+/// Length of the data ahead of the first entry that is read as a member: up to
+/// the directory when no listed entry's local header can be read. An archive
+/// that starts with an entry has none: what is ahead of its first listed entry
+/// is an entry the central directory does not list.
+fn prefix_len(src: &dyn Source, entries: &[Option<Entry>], directory: u64) -> u64 {
+    if starts_with_entry(src) {
+        return 0;
+    }
+    let first = entries.iter().flatten().map(|e| e.start).min();
+    first.unwrap_or(directory).min(directory)
+}
+
+/// The archive as the `zip` crate is to see it. One found by its end record
+/// ends right after that record, with no comment: the crate takes the last end
+/// record there is, and one further on, or a signature in the comment, can be
+/// one that says nothing.
+struct Found<'a> {
+    src: &'a dyn Source,
+    /// Offset of the end record it was found by.
+    end: Option<u64>,
+}
+
+impl Source for Found<'_> {
+    fn range(&self, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+        let mut bytes = self.src.range(offset, len)?;
+        // The comment's length, the last two bytes of the record.
+        for at in self.end.into_iter().flat_map(|end| [end + 20, end + 21]) {
+            let i = at.checked_sub(offset).and_then(|i| usize::try_from(i).ok());
+            if let Some(b) = i.and_then(|i| bytes.get_mut(i)) {
+                *b = 0;
+            }
+        }
+        Ok(bytes)
     }
 }
 
+/// The comment after the end record at `end`, as far as the file goes.
+fn comment_after(src: &dyn Source, size: u64, end: u64) -> Vec<u8> {
+    let from = end + END_LEN;
+    src.range(end + 20, 2)
+        .map(|b| u64::from(u16::from_le_bytes([b[0], b[1]])))
+        .and_then(|n| src.range(from, n.min(size.saturating_sub(from))))
+        .unwrap_or_default()
+}
+
 /// Whether the first `len` bytes of `src`, ahead of an archive, are text as far
-/// as classification sees. Without the archive the file would be scanned as
-/// text, so what is ahead of it is read whatever becomes of the archive.
+/// as classification sees.
 fn starts_as_text(src: &dyn Source, len: u64) -> bool {
     let sniff = len.min(Limits::default().sniff as u64);
     len > 0
@@ -197,13 +237,19 @@ fn unaccounted(src: &dyn Source, entries: &[Option<Entry>], from: u64, directory
 }
 
 /// Bytes from the central directory on that are not its `listed` entries,
-/// a fixed-size zip64 end record and locator, or the end record and its
-/// comment. The entries are walked rather than trusting the end record's
-/// directory size, and zip64 extensible data is not read, so hidden bytes
-/// cannot be claimed as directory. Only a directory that fits the budget can
-/// have opened, so bytes past [`DIRECTORY_MAX`] are not read and count as
-/// outside.
-fn after_directory(src: &dyn Source, size: u64, directory: u64, listed: usize) -> u64 {
+/// a fixed-size zip64 end record and locator, or the end record and
+/// `comment`, the one the archive was read with. The entries are walked rather
+/// than trusting the end record's directory size, and zip64 extensible data is
+/// not read, so hidden bytes cannot be claimed as directory. Only a directory
+/// that fits the budget can have opened, so bytes past [`DIRECTORY_MAX`] are
+/// not read and count as outside.
+fn after_directory(
+    src: &dyn Source,
+    size: u64,
+    directory: u64,
+    listed: usize,
+    comment: &[u8],
+) -> u64 {
     let total = size.saturating_sub(directory);
     let Ok(buf) = src.range(directory, total.min(DIRECTORY_MAX)) else {
         return total;
@@ -233,9 +279,13 @@ fn after_directory(src: &dyn Source, size: u64, directory: u64, listed: usize) -
     } else {
         rest.windows(4).rposition(|w| w == sig)
     };
+    // Another end record's comment is not the one that is scanned.
     let end = at.filter(|at| at + 22 <= rest.len()).map_or(0, |at| {
-        let comment = usize::from(u16::from_le_bytes([rest[at + 20], rest[at + 21]]));
-        (22 + comment).min(rest.len() - at)
+        if rest[at + 22..].starts_with(comment) {
+            22 + comment.len()
+        } else {
+            22
+        }
     });
     total - walked as u64 - end as u64
 }
@@ -257,10 +307,27 @@ impl Extractor for Zip {
         size: u64,
         walk: &mut dyn Walk,
     ) -> Result<(), ContainerError> {
+        let file = size;
+        let end = match starts_with_entry(src) {
+            true => None,
+            false => zip_end(src, size),
+        };
+        let comment = end.map(|end| comment_after(src, size, end));
+        let (found, size) = match end {
+            Some(end) => (
+                Found {
+                    src,
+                    end: Some(end),
+                },
+                end + END_LEN,
+            ),
+            None => (Found { src, end: None }, size),
+        };
         let left = Cell::new(DIRECTORY_MAX);
         let over = Cell::new(false);
         let open = |offset| {
-            let reader = BufReader::with_capacity(8192, Budgeted::new(src, size, &left, &over));
+            let source: &dyn Source = &found;
+            let reader = BufReader::with_capacity(8192, Budgeted::new(source, size, &left, &over));
             zip::ZipArchive::with_config(
                 zip::read::Config {
                     archive_offset: offset,
@@ -279,26 +346,28 @@ impl Extractor for Zip {
             .or_else(|_| open(zip::read::ArchiveOffset::Detect));
         let mut zip = match opened {
             Ok(z) if !over.get() => z,
-            _ => {
-                let why = if over.get() {
-                    format!("zip central directory not read within {DIRECTORY_MAX} bytes")
-                } else {
-                    "zip central directory unreadable".into()
-                };
-                // Where the archive starts is not known, so a text prefix is
-                // read up to the end record.
-                let end = zip_end(src, size).unwrap_or(0);
-                if starts_as_text(src, end) {
-                    left.set(u64::MAX);
-                    walk.prefix(&mut Budgeted::new(src, end, &left, &over));
-                }
-                return Err(ContainerError(why));
+            _ if over.get() => {
+                return Err(ContainerError(format!(
+                    "zip central directory not read within {DIRECTORY_MAX} bytes"
+                )))
             }
+            _ => return Err(ContainerError("zip central directory unreadable".into())),
         };
         // Member data is bounded by the walk (bytes produced, ratio,
         // deadline), not by this reader.
         left.set(u64::MAX);
         let n = zip.len();
+        if n == 0 && end.is_some() {
+            return Err(ContainerError(
+                "zip end record states no entries, but a directory is there".into(),
+            ));
+        }
+        let comment = comment.unwrap_or_else(|| zip.comment().to_vec());
+        // The archive, its comment included.
+        let size = match end {
+            Some(_) => size + comment.len() as u64,
+            None => size,
+        };
         // Headers are read up front for the coverage check; past the
         // deadline the walk stops at its first member anyway, so the check
         // is skipped rather than allowed to overrun.
@@ -343,7 +412,7 @@ impl Extractor for Zip {
                 })
             })
             .collect();
-        let archive_comment = u64::from(!zip.comment().is_empty());
+        let archive_comment = u64::from(!comment.is_empty());
         let comments = entries
             .iter()
             .flatten()
@@ -355,22 +424,28 @@ impl Extractor for Zip {
             let unknown = (0..n)
                 .filter(|&i| !entry_name(&zip, i).ends_with('/') || entries[i].is_none())
                 .count() as u64;
-            let prefix = u64::from(prefix_len(src, &entries) > 0);
-            walk.rest(unknown + comments + archive_comment + prefix);
+            let ahead = u64::from(end.is_some() && !walk.scanned_as_text());
+            walk.rest(unknown + comments + archive_comment + ahead);
             return Ok(());
         }
         let directory = zip.central_directory_start();
-        let prefix = prefix_len(src, &entries);
+        let ahead = prefix_len(src, &entries, directory);
         walk.unaccounted(
-            unaccounted(src, &entries, prefix, directory)
-                + after_directory(src, size, directory, n),
+            unaccounted(src, &entries, ahead, directory)
+                + after_directory(src, size, directory, n, &comment)
+                + (file - size),
         );
+        // Scanned as text already, it can still end with another archive.
+        let prefix = if walk.scanned_as_text() && zip_end(src, ahead).is_none() {
+            0
+        } else {
+            ahead
+        };
         for e in entries.iter().flatten().filter(|e| e.is_dir) {
             if let Some(what) = e.local_name {
                 walk.directory_entry(what);
             }
         }
-        let comment = zip.comment().to_vec();
         let is_member = |e: &Option<Entry>| !e.as_ref().is_some_and(|e| e.is_dir);
         // Members, comments, and the prefix, not offered yet.
         let mut to_offer = entries.iter().filter(|e| is_member(e)).count() as u64
@@ -379,7 +454,7 @@ impl Extractor for Zip {
             + u64::from(prefix > 0);
         // A binary prefix comes last, so that a large program takes no budget
         // from the members; a text one first, so that they take none from it.
-        let text_first = starts_as_text(src, prefix);
+        let text_first = !walk.scanned_as_text() && starts_as_text(src, prefix);
         if text_first {
             to_offer -= 1;
             if walk.prefix(&mut Budgeted::new(src, prefix, &left, &over)) == Flow::Stop {

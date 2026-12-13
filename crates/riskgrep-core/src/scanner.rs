@@ -7,7 +7,7 @@
 
 use crate::bundle::{self, Sidecar};
 use crate::cache::{Cache, ContainerRow, Entry, StatKey};
-use crate::classify::{self, Content, FileClass, Known, Source, Tail};
+use crate::classify::{self, Content, FileClass, Known, Limits, Source, Tail};
 use crate::config::{self, Config};
 use crate::container::{self, Cause, Extracted, Extractor, Unread};
 use crate::engine::{Engine, ScanError};
@@ -107,7 +107,8 @@ struct Raw {
     /// False for targets that are not content (a directory that hit the walk
     /// limit): they get no scores.
     content: bool,
-    /// The content was scanned as text (see [`TargetReport::text`]).
+    /// The content was scanned as text (see [`TargetReport::text`]), besides
+    /// its members when it is a container too.
     text: bool,
     /// Set for a container whose members were read.
     container: Option<Box<ContainerInfo>>,
@@ -206,7 +207,7 @@ impl Raw {
             evidence: entry.evidence,
             rel,
             content: true,
-            text: text && container.is_none(),
+            text,
             container,
             read_failed: false,
             path_allowlisted: entry.path_allowlisted,
@@ -251,6 +252,36 @@ struct Pending {
     stat: Option<(StatKey, SystemTime)>,
     /// Set for a container: its members, scanned in place of `content`.
     container: Option<Box<Walked>>,
+    /// Set for text that ends as an archive does: read after `content` is
+    /// scanned, in the time that leaves.
+    behind: Option<Box<Behind>>,
+}
+
+/// An archive behind text: the whole file, since offsets can count from its
+/// start.
+struct Behind {
+    ext: &'static dyn Extractor,
+    name: String,
+    bytes: Bytes,
+    size: u64,
+}
+
+enum Bytes {
+    Read(Vec<u8>),
+    /// Too large to cache, so not read into memory whole.
+    File(File),
+}
+
+impl Behind {
+    fn read(&self, limits: &Limits, deadline: Instant) -> Extracted {
+        let source: &dyn Source = match &self.bytes {
+            Bytes::Read(b) => &b.as_slice(),
+            Bytes::File(f) => f,
+        };
+        container::extract_first(
+            self.ext, &self.name, source, self.size, true, limits, deadline,
+        )
+    }
 }
 
 /// A container read and classified, waiting for its members' scans.
@@ -260,6 +291,20 @@ struct Walked {
     /// time budget. Loading the rules between the walk and the scans is not
     /// counted.
     spent: Duration,
+}
+
+/// What scanning the text ahead of an archive found, before the archive is
+/// read.
+#[derive(Default)]
+struct TextScan {
+    evidence: Vec<Evidence>,
+    /// As in [`Content::partial`] and [`Content::read_failed`].
+    not_read: Option<String>,
+    read_failed: bool,
+    /// What a processor could not inspect.
+    engine_not_read: Option<String>,
+    allowlisted: bool,
+    uncached: bool,
 }
 
 enum Step {
@@ -435,11 +480,12 @@ fn relative_to(base: Option<&Path>, p: &Path) -> String {
 }
 
 /// Keep only locations whose lines meet `only`; evidence left with none is
-/// dropped. Location-free evidence (path and whole-file rules) is kept.
+/// dropped. Location-free evidence (path and whole-file rules) is kept, and
+/// so is a container member's, whose lines are the member's.
 fn keep_lines(evidence: &mut Vec<Evidence>, only: &[RangeInclusive<u32>]) {
     let hit = |a: u32, b: u32| only.iter().any(|r| a <= *r.end() && *r.start() <= b);
     evidence.retain_mut(|e| {
-        if e.locations.is_empty() {
+        if e.locations.is_empty() || e.member.is_some() {
             return true;
         }
         let keep: Vec<bool> = e
@@ -760,11 +806,14 @@ impl RiskGrep {
     pub fn scan_bytes(&mut self, name: &str, bytes: &[u8]) -> Report {
         let head = &bytes[..bytes.len().min(self.cfg.limits.sniff)];
         let size = bytes.len() as u64;
-        let class = classify::settle(classify(name, head, size), bytes, size, &self.cfg.limits);
-        let (class, container) = match class {
-            c @ FileClass::EncodedText(_) => (c, None),
-            FileClass::Container(kind) => (FileClass::Text, Some(kind)),
-            _ => (FileClass::Text, None),
+        let first = classify(name, head, size);
+        let container = match classify::settle(first.clone(), bytes, size, &self.cfg.limits) {
+            FileClass::Container(kind) => Some(kind),
+            _ => None,
+        };
+        let class = match first {
+            c @ FileClass::EncodedText(_) => c,
+            _ => FileClass::Text,
         };
         let mut raw = match classify::slice_for_scan(bytes, &class, &self.cfg.limits) {
             Err(e) => Raw::status(name.to_string(), unreadable(&e)),
@@ -778,6 +827,7 @@ impl RiskGrep {
                 hash: None,
                 stat: None,
                 container: None,
+                behind: None,
             }),
         };
         if let (Some(kind), TargetStatus::Scanned | TargetStatus::Partial { .. }) =
@@ -827,6 +877,7 @@ impl RiskGrep {
                 hash: None,
                 stat: None,
                 container: None,
+                behind: None,
             }),
         };
         let targets = self.finalize(vec![raw]);
@@ -890,6 +941,7 @@ impl RiskGrep {
                         hash: None,
                         stat: None,
                         container: None,
+                        behind: None,
                     },
                 ),
             };
@@ -926,14 +978,15 @@ impl RiskGrep {
     fn prepare_blob(&mut self, name: &str, blob_id: &[u8], bytes: &[u8]) -> Raw {
         let size = bytes.len() as u64;
         let head = &bytes[..bytes.len().min(self.cfg.limits.sniff)];
-        let class = classify::settle(classify(name, head, size), bytes, size, &self.cfg.limits);
+        let first = classify(name, head, size);
+        let class = classify::settle(first.clone(), bytes, size, &self.cfg.limits);
         if let Some(s) = not_scanned(&class) {
             return Raw::status(name.to_string(), s);
         }
         // Git numbers a blob's lines at 0x0A bytes, which a UTF-16 or
         // UTF-32 code unit other than LF can hold, so only UTF-8 text has
         // lines a diff's line ranges can be matched against.
-        let blob_text = class == FileClass::Text;
+        let blob_text = first == FileClass::Text;
         let ext = container_of(&class);
         let ekey = evidence_key(&self.key, ext, self.allowlist, name);
         let mut h = blake3::Hasher::new();
@@ -943,17 +996,19 @@ impl RiskGrep {
         if let Some(entry) = self.cache.as_ref().and_then(|c| c.entry(blob_key, &ekey)) {
             return Raw::cached(name.into(), name.into(), entry, blob_text);
         }
-        if let Some(ext) = ext {
+        let text = first.is_any_text();
+        if let Some(ext) = ext.filter(|_| !text) {
             let start = Instant::now();
-            let x = container::extract_named(
+            let x = container::extract_first(
                 ext,
                 name,
                 &bytes,
                 size,
+                false,
                 &self.cfg.limits,
                 start + self.cfg.limits.time_budget,
             );
-            if let s @ TargetStatus::Unscanned { .. } = x.status() {
+            if let (false, s @ TargetStatus::Unscanned { .. }) = (x.is_pending(), x.status()) {
                 return Raw::status(name.to_string(), s);
             }
             return self.scan_now(Pending {
@@ -961,7 +1016,7 @@ impl RiskGrep {
                 rel: name.to_string(),
                 path_ext: name.to_string(),
                 ekey,
-                hash: (x.status() == TargetStatus::Scanned).then_some(blob_key),
+                hash: Some(blob_key),
                 content: Content::default(),
                 text: false,
                 stat: None,
@@ -969,8 +1024,18 @@ impl RiskGrep {
                     extracted: x,
                     spent: start.elapsed(),
                 })),
+                behind: None,
             });
         }
+        let behind = ext.map(|ext| {
+            Box::new(Behind {
+                ext,
+                name: name.to_string(),
+                bytes: Bytes::Read(bytes.to_vec()),
+                size,
+            })
+        });
+        let class = if text { first } else { class };
         match classify::slice_for_scan(bytes, &class, &self.cfg.limits) {
             Err(e) => Raw::status(name.to_string(), unreadable(&e)),
             Ok(Content {
@@ -987,6 +1052,7 @@ impl RiskGrep {
                 text: blob_text,
                 stat: None,
                 container: None,
+                behind,
             }),
         }
     }
@@ -1099,7 +1165,8 @@ impl RiskGrep {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let class = classify::settle(classify(&name, &head, size), &file, size, &self.cfg.limits);
+        let first = classify(&name, &head, size);
+        let class = classify::settle(first.clone(), &file, size, &self.cfg.limits);
         if let Some(s) = not_scanned(&class) {
             return done(s);
         }
@@ -1110,7 +1177,7 @@ impl RiskGrep {
         let rel = relative_to(self.rel_base.as_deref(), &real);
         let beside = ext.map_or_else(Vec::new, |x| x.beside(&real));
         let cache = self.cache.as_ref().filter(|_| beside.is_empty());
-        let text = class.is_text();
+        let text = first.is_text();
         let hit = |entry: Entry| {
             Ok(Step::Done(Raw::cached(
                 target.to_string(),
@@ -1151,20 +1218,45 @@ impl RiskGrep {
                     return hit(entry);
                 }
             }
-            let deadline = start + self.cfg.limits.time_budget;
-            let mut x = match &whole {
-                Some(b) => container::extract_named(
-                    ext,
-                    &name,
-                    &b.as_slice(),
-                    size,
-                    &self.cfg.limits,
-                    deadline,
-                ),
-                None => {
-                    container::extract_named(ext, &name, &file, size, &self.cfg.limits, deadline)
+            if first.is_any_text() {
+                let content = match &whole {
+                    Some(b) => classify::slice_for_scan(b, &first, &self.cfg.limits)?,
+                    None => classify::read_for_scan(&file, size, &first, &self.cfg.limits)?,
+                };
+                if let Some(hook) = AFTER_READ.get() {
+                    hook(&real);
                 }
+                if let Some(reason) = &content.unscanned {
+                    return done(unscanned(reason));
+                }
+                let stable = fs::metadata(&real)
+                    .map(|m| StatKey::from_metadata(&real, &m) == key)
+                    .unwrap_or(false);
+                return Ok(Step::Scan(Box::new(Pending {
+                    target: target.to_string(),
+                    rel,
+                    path_ext,
+                    ekey,
+                    content,
+                    text,
+                    hash,
+                    stat: stable.then_some((key, now)),
+                    container: None,
+                    behind: Some(Box::new(Behind {
+                        ext,
+                        name,
+                        bytes: whole.map_or(Bytes::File(file), Bytes::Read),
+                        size,
+                    })),
+                })));
+            }
+            let deadline = start + self.cfg.limits.time_budget;
+            let source: &dyn Source = match &whole {
+                Some(b) => &b.as_slice(),
+                None => &file,
             };
+            let limits = &self.cfg.limits;
+            let mut x = container::extract_first(ext, &name, source, size, false, limits, deadline);
             drop(whole);
             for (member, what) in beside {
                 x.beside_not_read(member, what);
@@ -1172,8 +1264,7 @@ impl RiskGrep {
             if let Some(hook) = AFTER_READ.get() {
                 hook(&real);
             }
-            let status = x.status();
-            if let TargetStatus::Unscanned { reason } = status {
+            if let (false, TargetStatus::Unscanned { reason }) = (x.is_pending(), x.status()) {
                 return done(unscanned(&reason));
             }
             // As for other files, the content-addressed row is cached even
@@ -1181,7 +1272,6 @@ impl RiskGrep {
             let stable = fs::metadata(&real)
                 .map(|m| StatKey::from_metadata(&real, &m) == key)
                 .unwrap_or(false);
-            let hash = hash.filter(|_| status == TargetStatus::Scanned);
             return Ok(Step::Scan(Box::new(Pending {
                 target: target.to_string(),
                 rel,
@@ -1195,6 +1285,7 @@ impl RiskGrep {
                     extracted: x,
                     spent: start.elapsed(),
                 })),
+                behind: None,
             })));
         }
 
@@ -1236,18 +1327,20 @@ impl RiskGrep {
             hash,
             stat: stable.then_some((key, now)),
             container: None,
+            behind: None,
         })))
     }
 
     /// Run the engine over pending content and record the result in the
     /// cache. `None` for the engine means the rules could not be loaded.
-    fn finish(&self, engine: Option<(&Engine, &mut yara_x::Scanner<'_>)>, p: Pending) -> Raw {
+    fn finish(&self, engine: Option<(&Engine, &mut yara_x::Scanner<'_>)>, mut p: Pending) -> Raw {
         let Some((engine, scanner)) = engine else {
             return Raw::status(p.target, unscanned("rule load failure"));
         };
-        if p.container.is_some() {
-            return self.finish_container(engine, scanner, p);
+        if let Some(walked) = p.container.take() {
+            return self.finish_container(engine, scanner, p, *walked, None);
         }
+        let start = Instant::now();
         let scan = match engine.scan_content_checked(scanner, &p.path_ext, &p.content.bytes) {
             Ok(scan) => scan,
             Err(ScanError::Timeout) => return Raw::status(p.target, unscanned("timeout")),
@@ -1262,6 +1355,23 @@ impl RiskGrep {
             d.place(&mut ev);
         } else if let Some(tail) = p.content.tail {
             place_tail(&mut ev, tail);
+        }
+        if let Some(behind) = p.behind.take() {
+            let text = TextScan {
+                evidence: ev,
+                not_read: p.content.partial.take(),
+                engine_not_read,
+                read_failed: p.content.read_failed,
+                allowlisted,
+                uncached,
+            };
+            let deadline = start + self.cfg.limits.time_budget;
+            let walked = Walked {
+                extracted: behind.read(&self.cfg.limits, deadline),
+                spent: start.elapsed(),
+            };
+            drop(behind);
+            return self.finish_container(engine, scanner, p, walked, Some(text));
         }
         // Evidence from content a processor could not fully inspect is not
         // cached: a hit means a full scan, as with partial reads. Content
@@ -1288,28 +1398,43 @@ impl RiskGrep {
 
     /// Scan each member of a walked container under the time left before
     /// its deadline, attribute the evidence to its member, and record the
-    /// result in the cache when the container was read whole.
+    /// result in the cache when the container was read whole. What the walk
+    /// put off is done once its members are scanned. `text` is the scan of a
+    /// container found behind text, whose evidence is the file's own.
     fn finish_container(
         &self,
         engine: &Engine,
         scanner: &mut yara_x::Scanner<'_>,
-        mut p: Pending,
+        p: Pending,
+        walked: Walked,
+        text: Option<TextScan>,
     ) -> Raw {
         let Walked {
-            extracted: x,
+            extracted: mut x,
             spent,
-        } = *p.container.take().expect("container");
+        } = walked;
         let deadline = Instant::now() + self.cfg.limits.time_budget.saturating_sub(spent);
-        let mut unread = x.unread;
-        let mut ev_all: Vec<Evidence> = Vec::new();
+        let mut unread: Vec<Unread> = Vec::new();
+        let text_scanned = text.is_some();
+        let text = text.unwrap_or_default();
+        let mut ev_all: Vec<Evidence> = text.evidence;
         let mut scanned: Vec<u64> = Vec::new();
         // Paths of the members a path allowlist applied to.
         let mut allowlisted: BTreeSet<String> = BTreeSet::new();
         // Set when a member's content is almost all low-entropy values: the
         // container is then not cached, as a file of that content would not
         // be (the container's digest can be as guessable as the member's).
-        let mut uncached = false;
-        for m in x.members {
+        let mut uncached = text.uncached;
+        let mut members = std::mem::take(&mut x.members).into_iter();
+        loop {
+            let Some(m) = members.next() else {
+                if !x.is_pending() {
+                    break;
+                }
+                x.resume(&self.cfg.limits, deadline);
+                members = std::mem::take(&mut x.members).into_iter();
+                continue;
+            };
             let left = deadline.saturating_duration_since(Instant::now());
             let cause = if left.is_zero() {
                 Some(Cause::Limit("limits.time_budget_ms".into()))
@@ -1359,9 +1484,9 @@ impl RiskGrep {
             }
         }
         scanner.set_timeout(self.cfg.limits.time_budget);
-        let any = !scanned.is_empty();
-        let status = container::status(
-            any,
+        unread.splice(0..0, std::mem::take(&mut x.unread));
+        let mut status = container::status(
+            text_scanned || !scanned.is_empty(),
             &unread,
             x.uncovered,
             &x.directories,
@@ -1369,6 +1494,15 @@ impl RiskGrep {
         );
         if let TargetStatus::Unscanned { reason } = status {
             return Raw::status(p.target, TargetStatus::Unscanned { reason });
+        }
+        let read_failed = text.read_failed || text.engine_not_read.is_some();
+        if let Some(not_read) = text.not_read.or(text.engine_not_read) {
+            status = TargetStatus::Partial {
+                not_read: match status {
+                    TargetStatus::Partial { not_read: more } => format!("{not_read}; {more}"),
+                    _ => not_read,
+                },
+            };
         }
         let (not_read, in_part) = container::unread_counts(&unread);
         let counts = ContainerRow {
@@ -1391,7 +1525,7 @@ impl RiskGrep {
                 .cloned()
                 .collect(),
         };
-        let any_allowlisted = !allowlisted.is_empty();
+        let any_allowlisted = text.allowlisted || !allowlisted.is_empty();
         if status == TargetStatus::Scanned && !uncached {
             if let (Some(c), Some(h)) = (self.cache.as_ref(), p.hash) {
                 c.put_entry(h, &p.ekey, &ev_all, Some(&counts), any_allowlisted);
@@ -1407,10 +1541,11 @@ impl RiskGrep {
             opened: x.opened,
             unread,
         };
-        if status == TargetStatus::Scanned && info.all_skipped() {
+        if status == TargetStatus::Scanned && !text_scanned && info.all_skipped() {
             return Raw::all_skipped(p.target, info);
         }
-        let mut raw = Raw::scanned(p.target, p.rel, status, ev_all, false);
+        let mut raw = Raw::scanned(p.target, p.rel, status, ev_all, p.text);
+        raw.read_failed = read_failed;
         raw.container = Some(Box::new(info));
         raw.path_allowlisted = any_allowlisted;
         raw

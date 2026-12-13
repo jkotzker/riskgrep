@@ -216,7 +216,7 @@ fn a_text_prefix_is_read_when_the_archive_does_not_open() {
     let z = behind(&long_script(12), &inner, false);
     let t = scan("install.run", &z);
     assert!(secret(&t) >= 95.0, "{:?}", t.status);
-    assert_eq!(members(&t), ["prefix!"]);
+    assert_eq!(members(&t), [""; 0]);
     assert_eq!(
         t.status,
         TargetStatus::Partial {
