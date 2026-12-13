@@ -140,8 +140,9 @@ impl View {
 /// of the characters [`changed`] names, also a scan of its view in what is
 /// left of `budget`, the time limit `scanner` is set to. Evidence offsets are
 /// in `content`. The view's scan never takes a finding of the stored text
-/// away: should it run out of time or fail, the result keeps those findings
-/// and says in `not_read` that the view was not scanned.
+/// away: with too little time left for it ([`time_left`]), or should it run
+/// out of time or fail, the result keeps those findings and says in
+/// `not_read` that the view was not scanned.
 pub(crate) fn scan(
     engine: &Engine,
     scanner: &mut yara_x::Scanner<'_>,
@@ -155,16 +156,26 @@ pub(crate) fn scan(
     let Some(view) = is_text.then(|| View::of(content)).flatten() else {
         return Ok(stored);
     };
-    let left = budget.saturating_sub(started.elapsed());
-    let normalized = if left.is_zero() {
-        Err(ScanError::Timeout)
-    } else {
-        scanner.set_timeout(left);
-        let r = engine.scan_content_checked(scanner, path, &view.text);
-        scanner.set_timeout(budget);
-        r
+    let normalized = match time_left(budget, started.elapsed()) {
+        None => Err(ScanError::Timeout),
+        Some(left) => {
+            scanner.set_timeout(left);
+            let r = engine.scan_content_checked(scanner, path, &view.text);
+            scanner.set_timeout(budget);
+            r
+        }
     };
     Ok(merge(stored, normalized, &view))
+}
+
+/// The time for the scan of the view after the stored text's took `spent`,
+/// or `None` when less is left than that took. The view takes about as long,
+/// and YARA-X rounds its limit up to a whole second, so a scan begun with
+/// less would run past the budget, and an agent hook waiting for both would
+/// give up on the findings it already has.
+fn time_left(budget: Duration, spent: Duration) -> Option<Duration> {
+    let left = budget.saturating_sub(spent);
+    (!left.is_zero() && left >= spent).then_some(left)
 }
 
 /// The findings of the stored text and of its view, each once.
@@ -183,14 +194,16 @@ fn merge(mut stored: Scan, normalized: Result<Scan, ScanError>, view: &View) -> 
         }
     };
     for mut ev in normalized.evidence {
+        // A rule that lowers the score counts only what it matches in the
+        // stored text, so that the view never lowers that text's score.
+        if ev.weight < 0.0 {
+            continue;
+        }
         for l in &mut ev.locations {
             view.place(l);
         }
         match stored.evidence.iter_mut().find(|e| e.rule == ev.rule) {
             Some(have) => add(have, ev),
-            // A rule that lowers the score says nothing against a finding of
-            // the stored text unless it matches that text.
-            None if ev.weight < 0.0 => {}
             None => stored.evidence.push(ev),
         }
     }
@@ -489,5 +502,24 @@ mod tests {
         // Placed on the text as stored: `a`, the soft hyphen, and `b`.
         assert_eq!(got.evidence[1].locations, [at(0, 4)]);
         assert_eq!(got.not_read.as_deref(), Some("note"));
+    }
+
+    #[test]
+    fn a_dampening_rule_of_both_texts_counts_the_stored_text_only() {
+        let view = View::of("a\u{ad}bcdef".as_bytes()).unwrap();
+        let stored = scan_of(vec![evidence("low", -50.0, &[(0, 1)], 1)], None);
+        let normalized = scan_of(vec![evidence("low", -50.0, &[(0, 1), (3, 5)], 2)], None);
+        let got = merge(stored.clone(), Ok(normalized), &view);
+        assert_eq!(got.evidence, stored.evidence);
+    }
+
+    #[test]
+    fn the_second_scan_starts_only_when_as_much_time_is_left() {
+        let ms = Duration::from_millis;
+        assert_eq!(time_left(ms(2000), ms(0)), Some(ms(2000)));
+        assert_eq!(time_left(ms(2000), ms(1000)), Some(ms(1000)));
+        assert_eq!(time_left(ms(2000), ms(1001)), None);
+        assert_eq!(time_left(ms(2000), ms(3000)), None);
+        assert_eq!(time_left(ms(0), ms(0)), None);
     }
 }

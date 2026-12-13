@@ -370,13 +370,15 @@ fn container_members_are_normalized() {
 fn binary_formats_are_scanned_as_stored() {
     let dir = tempfile::tempdir().unwrap();
     let mut g = scanner();
-    let name = "speaker\u{200b}_embedding\u{2014}a";
-    let plain = synth::safetensors(&[("speaker_embedding", "F32", &[1, 192])]);
-    let odd = synth::safetensors(&[(name, "F32", &[1, 192])]);
-    let a = g.scan_paths(&[write(&dir, "a.safetensors", &plain)]);
-    let b = g.scan_paths(&[write(&dir, "b.safetensors", &odd)]);
-    assert!(of(only(&a), "safetensors_named_embedding").is_some());
-    assert!(of(only(&b), "safetensors_named_embedding").is_none());
+    let aws = synth::fake_secret("aws_access_key", 21);
+    let file = |name: &str| synth::safetensors(&[(name, "F32", &[1, 192])]);
+    let mut found = |file_name: &str, tensor: &str| {
+        let p = write(&dir, file_name, &file(tensor));
+        let r = g.scan_paths(&[p]);
+        of(only(&r), "aws_access_token").is_some()
+    };
+    assert!(found("a.safetensors", &aws));
+    assert!(!found("b.safetensors", &insert(&aws, 9, '\u{200b}')));
 }
 
 #[test]
@@ -423,6 +425,26 @@ fn a_sampled_file_maps_view_findings_in_both_samples() {
             (at(&b), at(&b) + b.len() as u64, 0)
         ]
     );
+}
+
+/// With the time budget spent on the text as stored, its findings stay and
+/// the target says that the view was not scanned.
+#[test]
+fn findings_stay_when_no_time_is_left_for_the_view() {
+    let mut cfg = Config::default();
+    // YARA-X rounds its limit up to a second; any scan takes over 1 us.
+    cfg.limits.time_budget = std::time::Duration::from_micros(1);
+    let mut g = scanner_with(cfg);
+    let aws = synth::fake_secret("aws_access_key", 20);
+    let t = scan(&mut g, format!("id = {aws}\na \u{2014} b\n").as_bytes());
+    assert_eq!(secret(&t), 95.0);
+    match &t.status {
+        TargetStatus::Partial { not_read } => assert!(not_read.ends_with("timeout")),
+        other => panic!("not partial: {other:?}"),
+    }
+    // Text without such characters needs no second scan.
+    let t = scan(&mut g, format!("id = {aws}\n").as_bytes());
+    assert_eq!(t.status, TargetStatus::Scanned);
 }
 
 #[test]
