@@ -415,7 +415,7 @@ pub fn show_file(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let head = &bytes[..bytes.len().min(Limits::default().sniff)];
-    let class = crate::classify::settle_npz(
+    let class = crate::classify::settle(
         crate::scanner::classify(&name, head, bytes.len() as u64),
         bytes.as_slice(),
         bytes.len() as u64,

@@ -205,11 +205,14 @@ pub struct ContainerReport {
     /// Members read and scanned only in part: sampled, cut at a limit, or
     /// holding bytes their stream does not show.
     pub read_in_part: u64,
-    /// Members of formats that are not scanned (images, binary files of
-    /// unknown format).
+    /// Members that are not scanned: images and other binary formats, and
+    /// binary files of unknown format. The unknown ones make a container
+    /// `partial` when anything else in it was read, and are then listed.
     pub skipped: u64,
-    /// `skipped` by kind: an image's format (`png`, `jpeg`), `unknown` for a
-    /// binary of no format the scanner recognises, or `link_or_device` for
+    /// `skipped` by kind: the format of an image (`png`, `jpeg`) or another
+    /// recognised binary (`class`, `elf`), `unknown` for a binary of no format
+    /// the scanner recognises or whose structure does not account for all of
+    /// it, or `link_or_device` for
     /// an entry with nothing to read. Each member counts once, at any
     /// nesting level, so the counts add up to `skipped`; no member is named.
     /// Serialized only when not empty.

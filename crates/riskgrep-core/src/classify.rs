@@ -654,6 +654,94 @@ fn npz_member_headers<S: Source + ?Sized>(src: &S, size: u64) -> Content {
     }
 }
 
+/// `class`, the class of `src` from its first bytes, unless more of the file
+/// says otherwise: a file of no archive format that ends as a zip archive does
+/// is one, with data ahead of it (see [`ends_as_zip`]), and an `.npz` may be a
+/// zip like any other (see [`settle_npz`]). A prefixed `.npz` is always read as
+/// a zip: the tensor path reads nothing ahead of the members.
+pub fn settle<S: Source + ?Sized>(
+    class: FileClass,
+    src: &S,
+    size: u64,
+    limits: &Limits,
+) -> FileClass {
+    match class {
+        FileClass::Text
+        | FileClass::EncodedText(_)
+        | FileClass::Image(_)
+        | FileClass::UnknownBinary
+            if ends_as_zip(src, size) =>
+        {
+            FileClass::Container(ContainerKind::Zip)
+        }
+        _ => settle_npz(class, src, size, limits),
+    }
+}
+
+/// Bytes of a zip end record before its comment, and of a directory header
+/// before its name.
+const ZIP_END: usize = 22;
+const ZIP_HEADER: u64 = 46;
+
+/// Whether a file ends as a zip archive does: an end record where tools look
+/// for one (within the longest comment of the end), listing at least one entry
+/// in a directory that is where the record puts it. Offsets count from the
+/// start of the file or of the archive, so the directory is looked for right
+/// before the end record, where encoders write it, and at the offset stated.
+/// The signature alone is four bytes that any binary can hold, and programs
+/// that read zip files do.
+fn ends_as_zip<S: Source + ?Sized>(src: &S, size: u64) -> bool {
+    let n = size.min(ZIP_END as u64 + u64::from(u16::MAX));
+    if n < ZIP_END as u64 + ZIP_HEADER {
+        return false;
+    }
+    let Ok(tail) = src.range(size - n, n) else {
+        return false;
+    };
+    // Text holds no such byte, so this is all it costs.
+    if !tail.contains(&5) {
+        return false;
+    }
+    (0..=tail.len() - ZIP_END).rev().any(|i| {
+        tail[i..].starts_with(b"PK\x05\x06")
+            && zip_directory_exists(src, &tail[i..i + ZIP_END], size - n + i as u64)
+    })
+}
+
+/// Whether the end record `end`, found at `at`, points at a directory.
+fn zip_directory_exists<S: Source + ?Sized>(src: &S, end: &[u8], at: u64) -> bool {
+    let le = |b: &[u8], i: usize, n: usize| {
+        b[i..i + n]
+            .iter()
+            .rev()
+            .fold(0u64, |v, &x| (v << 8) | u64::from(x))
+    };
+    let (mut entries, mut len, mut offset) = (le(end, 10, 2), le(end, 12, 4), le(end, 16, 4));
+    let mut stop = at;
+    if entries == 0xFFFF || len == 0xFFFF_FFFF || offset == 0xFFFF_FFFF {
+        // The zip64 end record, 56 bytes, then its locator, 20.
+        let record = at
+            .checked_sub(76)
+            .and_then(|r| Some((r, src.range(r, 56).ok()?)))
+            .filter(|(_, b)| b.starts_with(b"PK\x06\x06"));
+        if let Some((r, b)) = record {
+            (entries, len, offset) = (le(&b, 32, 8), le(&b, 40, 8), le(&b, 48, 8));
+            stop = r;
+        }
+    }
+    let is_directory = |start: u64| {
+        // Its first header, whole, within the directory.
+        len >= ZIP_HEADER
+            && start.checked_add(len).is_some_and(|e| e <= stop)
+            && src.range(start, ZIP_HEADER).is_ok_and(|h| {
+                h.starts_with(b"PK\x01\x02")
+                    && le(&h, 28, 2) > 0
+                    && ZIP_HEADER + le(&h, 28, 2) + le(&h, 30, 2) + le(&h, 32, 2) <= len
+            })
+    };
+    entries > 0 && (stop.checked_sub(len).is_some_and(is_directory) || is_directory(offset))
+}
+
 /// `class`, unless it is an `.npz` that the tensor path would not read in
 /// full: one with a member not named `.npy`, with an archive or entry comment,
 /// or whose directory does not parse from offset 0, is a zip like any other.

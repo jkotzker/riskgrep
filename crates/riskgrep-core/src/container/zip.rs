@@ -137,15 +137,28 @@ fn is_descriptor(gap: &[u8], e: &Entry) -> bool {
     fits(4) || fits(8)
 }
 
-/// Bytes before the central directory that no entry covers (data ahead of
-/// the first entry, an entry the central directory does not list, such as
+/// Length of the data ahead of the first entry that is read as a member. An
+/// archive that starts with a local header has none: what is ahead of its first
+/// listed entry is an entry the central directory does not list.
+fn prefix_len(src: &dyn Source, entries: &[Option<Entry>]) -> u64 {
+    let first = entries.iter().flatten().map(|e| e.start).min().unwrap_or(0);
+    let unlisted = first >= 4 && !src.range(0, 4).is_ok_and(|b| b != b"PK\x03\x04");
+    if unlisted {
+        0
+    } else {
+        first
+    }
+}
+
+/// Bytes from `from`, the end of the prefix, to the central directory that no
+/// entry covers (an entry the central directory does not list, such as
 /// one hidden by a later entry of the same name, anything between entries
 /// other than a data descriptor, or bytes held by a directory entry).
-fn unaccounted(src: &dyn Source, entries: &[Option<Entry>], directory: u64) -> u64 {
+fn unaccounted(src: &dyn Source, entries: &[Option<Entry>], from: u64, directory: u64) -> u64 {
     let mut spans: Vec<&Entry> = entries.iter().flatten().collect();
     spans.sort_by_key(|e| e.start);
     let mut missing = spans.iter().fold(0u64, |n, e| n.saturating_add(e.stray));
-    let mut cursor = 0u64;
+    let mut cursor = from;
     let mut prev: Option<&Entry> = None;
     let gap = |from: u64, to: u64, prev: Option<&Entry>| {
         if to <= from {
@@ -224,7 +237,7 @@ impl Extractor for Zip {
     }
 
     fn version(&self) -> u32 {
-        3
+        4
     }
 
     fn extract(
@@ -250,9 +263,7 @@ impl Extractor for Zip {
         // the directory ends where the end record starts (the size the end
         // record gives says where it begins); otherwise, and always for a
         // zip64 end record, it searches forward from the stated offset
-        // through every byte before the end record. Bytes ahead of the
-        // archive are covered by no member, so such an archive is never
-        // `scanned`.
+        // through every byte before the end record.
         let opened = open(zip::read::ArchiveOffset::Known(0))
             .or_else(|_| open(zip::read::ArchiveOffset::Detect));
         let mut zip = match opened {
@@ -324,12 +335,15 @@ impl Extractor for Zip {
             let unknown = (0..n)
                 .filter(|&i| !entry_name(&zip, i).ends_with('/') || entries[i].is_none())
                 .count() as u64;
-            walk.rest(unknown + comments + archive_comment);
+            let prefix = u64::from(prefix_len(src, &entries) > 0);
+            walk.rest(unknown + comments + archive_comment + prefix);
             return Ok(());
         }
         let directory = zip.central_directory_start();
+        let prefix = prefix_len(src, &entries);
         walk.unaccounted(
-            unaccounted(src, &entries, directory) + after_directory(src, size, directory, n),
+            unaccounted(src, &entries, prefix, directory)
+                + after_directory(src, size, directory, n),
         );
         for e in entries.iter().flatten().filter(|e| e.is_dir) {
             if let Some(what) = e.local_name {
@@ -338,9 +352,11 @@ impl Extractor for Zip {
         }
         let comment = zip.comment().to_vec();
         let is_member = |e: &Option<Entry>| !e.as_ref().is_some_and(|e| e.is_dir);
-        // Members and comments not offered yet.
-        let mut to_offer =
-            entries.iter().filter(|e| is_member(e)).count() as u64 + comments + archive_comment;
+        // Members, comments, and the prefix, not offered yet.
+        let mut to_offer = entries.iter().filter(|e| is_member(e)).count() as u64
+            + comments
+            + archive_comment
+            + u64::from(prefix > 0);
         for (i, entry) in entries.iter().enumerate() {
             if is_member(entry) {
                 to_offer -= 1;
@@ -403,7 +419,15 @@ impl Extractor for Zip {
             }
         }
         if !comment.is_empty() {
-            walk.comment(None, &mut &comment[..]);
+            to_offer -= 1;
+            if walk.comment(None, &mut &comment[..]) == Flow::Stop {
+                walk.rest(to_offer);
+                return Ok(());
+            }
+        }
+        // Last, so that a large one takes no budget from the members.
+        if prefix > 0 {
+            walk.prefix(&mut Budgeted::new(src, prefix, &left, &over));
         }
         Ok(())
     }

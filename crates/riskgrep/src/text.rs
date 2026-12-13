@@ -24,6 +24,16 @@ pub fn render(report: &Report) -> String {
     if allowlisted > 0 {
         let _ = write!(summary, "; {allowlisted} under a path allowlist");
     }
+    let members: u64 = report
+        .targets
+        .iter()
+        .filter_map(|t| t.container.as_ref())
+        .map(|c| c.skipped)
+        .sum();
+    if members > 0 {
+        let noun = if members == 1 { "member" } else { "members" };
+        let _ = write!(summary, "; {members} archive {noun} skipped");
+    }
     out.push_str(&summary);
     out.push('\n');
     out
@@ -271,6 +281,31 @@ mod tests {
              b  partial: tail\n\
              2 targets: 0 scanned, 2 partial, 0 skipped, 0 unscanned; max secret 50.0\n"
         );
+    }
+
+    #[test]
+    fn skipped_members_are_counted_in_the_summary() {
+        let archive = |skipped| {
+            let mut t = target("a", TargetStatus::Scanned, 0.0, vec![]);
+            t.container = Some(riskgrep_core::model::ContainerReport {
+                format: "zip".into(),
+                members: skipped + 1,
+                scanned: 1,
+                read_in_part: 0,
+                skipped,
+                skipped_kinds: BTreeMap::new(),
+                not_read: 0,
+                opened: 0,
+                opened_formats: BTreeMap::new(),
+                path_allowlisted: 0,
+                listed: vec![],
+            });
+            t
+        };
+        let summary = |targets| render(&Report::from_targets("0", "b", targets));
+        assert!(summary(vec![archive(2), archive(1)]).ends_with("; 3 archive members skipped\n"));
+        assert!(summary(vec![archive(1)]).ends_with("; 1 archive member skipped\n"));
+        assert!(!summary(vec![archive(0)]).contains("archive"));
     }
 
     #[test]

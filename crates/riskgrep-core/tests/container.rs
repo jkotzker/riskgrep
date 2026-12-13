@@ -50,8 +50,6 @@ fn text(s: &str) -> Vec<u8> {
     s.as_bytes().to_vec()
 }
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
-
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let p = dir.join(name);
     fs::write(&p, bytes).unwrap();
@@ -114,7 +112,7 @@ fn findings_in_members_are_attributed_to_them() {
     let z = synth::zip(&[
         ("README.md", text("# Demo\n\nNothing to see.\n")),
         ("config/app.env", aws_file(1)),
-        ("logo.png", PNG.to_vec()),
+        ("logo.png", synth::png_1x1()),
     ]);
     let p = write(d.path(), "backup.zip", &z);
     let r = scan(&mut scanner(), &p);
@@ -297,7 +295,10 @@ fn whole_archives_are_cached_and_partial_ones_are_not() {
     let p = write(
         d.path(),
         "c.zip",
-        &synth::zip(&[("config/app.env", aws_file(5)), ("logo.png", PNG.to_vec())]),
+        &synth::zip(&[
+            ("config/app.env", aws_file(5)),
+            ("logo.png", synth::png_1x1()),
+        ]),
     );
     let first = scan(&mut mk().unwrap(), &p);
     let mut g = mk().unwrap();
@@ -589,24 +590,6 @@ fn a_large_prefix_ahead_of_zip64_end_records_is_not_searched_past_the_budget() {
 }
 
 #[test]
-fn a_zip_behind_a_stub_is_skipped_as_an_unknown_binary() {
-    let d = tempfile::tempdir().unwrap();
-    let inner = synth::zip(&[("config.ini", aws_file(32))]);
-    for stub in [&b"#!/bin/sh\nexit 0\n"[..], b"MZ\x90\0\0\0\0\0"] {
-        let mut z = stub.to_vec();
-        z.extend(&inner);
-        let p = write(d.path(), "installer.zip", &z);
-        let t = only(&scan(&mut scanner(), &p)).clone();
-        assert!(
-            matches!(t.status, TargetStatus::Skipped { .. }),
-            "{:?}",
-            t.status
-        );
-        assert!(t.evidence.is_empty());
-    }
-}
-
-#[test]
 fn data_descriptors_are_accounted_for() {
     use std::io::Write as _;
     let d = tempfile::tempdir().unwrap();
@@ -715,11 +698,18 @@ fn archives_over_the_hash_cap_are_walked_from_the_file_and_not_cached() {
             .large_file(true);
         w.start_file("config.ini", stored).unwrap();
         w.write_all(&aws_file(18)).unwrap();
-        w.start_file("zeros.bin", stored).unwrap();
+        // A PNG of one 65 MiB data chunk.
+        w.start_file("large.png", stored).unwrap();
+        let png = synth::png_1x1();
+        w.write_all(&png[..33]).unwrap();
+        w.write_all(&(65u32 << 20).to_be_bytes()).unwrap();
+        w.write_all(b"IDAT").unwrap();
         let chunk = vec![0u8; 1 << 20];
         for _ in 0..65 {
             w.write_all(&chunk).unwrap();
         }
+        w.write_all(&[0; 4]).unwrap();
+        w.write_all(&png[png.len() - 12..]).unwrap();
         w.finish().unwrap();
     }
     assert!(fs::metadata(&p).unwrap().len() > 64 << 20);
@@ -731,7 +721,7 @@ fn archives_over_the_hash_cap_are_walked_from_the_file_and_not_cached() {
     let mk = || RiskGrep::with_cache_dir(cfg.clone(), None, Some(cache.path().into())).unwrap();
     let first = scan(&mut mk(), &p);
     let t = only(&first);
-    // Read whole from the file (the zero-filled member is a skipped binary).
+    // Read whole from the file (the image is a skipped binary).
     assert_eq!(t.status, TargetStatus::Scanned);
     assert_eq!(t.scores[&secret()], 95.0);
     assert_eq!(t.container.as_ref().unwrap().skipped, 1);
@@ -1546,7 +1536,7 @@ fn bytes_after_the_stream_of_a_nested_archive_or_skipped_member_count_it_as_part
 
     let t = scan_zip(&hand_zip(&[
         Hand::deflated("a.txt", b"a\n"),
-        Hand::deflated("l.png", PNG).then(b"hidden"),
+        Hand::deflated("l.png", &synth::png_1x1()).then(b"hidden"),
     ]));
     assert_eq!(buckets(&t), (2, 1, 1, 0, 0, 0));
     assert!(partial(&t).contains("6 bytes after its data"));
@@ -1740,11 +1730,11 @@ fn an_archive_with_a_differing_directory_name_is_not_cached() {
 fn a_lone_skipped_member_with_hidden_bytes_is_partial_and_keeps_its_counts() {
     for (entry, reason) in [
         (
-            Hand::deflated("l.png", PNG).then(b"hidden"),
+            Hand::deflated("l.png", &synth::png_1x1()).then(b"hidden"),
             "member 1 read only in part (6 bytes after its data not read)",
         ),
         (
-            Hand::deflated("l.png", PNG).named_locally(b"m.png"),
+            Hand::deflated("l.png", &synth::png_1x1()).named_locally(b"m.png"),
             "member 1 read only in part (local header name differs from the directory)",
         ),
         (
@@ -1763,7 +1753,7 @@ fn a_lone_skipped_member_with_hidden_bytes_is_partial_and_keeps_its_counts() {
 
 #[test]
 fn a_nested_archive_of_skipped_members_with_hidden_bytes_is_partial() {
-    let inner = synth::zip(&[("l.png", PNG.to_vec())]);
+    let inner = synth::zip(&[("l.png", synth::png_1x1())]);
     let t = scan_zip(&hand_zip(
         &[Hand::deflated("i.zip", &inner).then(b"hidden")],
     ));
@@ -1790,7 +1780,7 @@ fn every_member_is_in_exactly_one_count() {
     let nested = synth::zip(&[("x.txt", text("x\n"))]);
     let mut z = synth::zip(&[
         ("whole.txt", text("a\n")),
-        ("logo.png", PNG.to_vec()),
+        ("logo.png", synth::png_1x1()),
         ("locked.txt", text("b\n")),
         ("long.txt", vec![b'c'; 4096]),
         ("inner.zip", nested),
@@ -1812,7 +1802,7 @@ fn a_cached_archive_reports_the_same_counts() {
     let mk = || RiskGrep::with_cache_dir(Config::default(), None, Some(cache.path().into()));
     let z = synth::zip(&[
         ("a.txt", text("a\n")),
-        ("l.png", PNG.to_vec()),
+        ("l.png", synth::png_1x1()),
         ("i.zip", synth::zip(&[("x.txt", text("x\n"))])),
     ]);
     let p = write(d.path(), "c.zip", &z);
@@ -2100,8 +2090,7 @@ fn an_integer_npy_member_is_not_mistaken_for_one_without_the_magic() {
     );
 }
 
-const ALL_SKIPPED: &str =
-    "every member is an image, a binary of unknown format, or an archive of them";
+const ALL_SKIPPED: &str = "every member is an image, another binary file, or an archive of them";
 
 #[test]
 fn a_container_of_only_skipped_members_is_skipped_and_keeps_its_counts() {
@@ -2110,12 +2099,12 @@ fn a_container_of_only_skipped_members_is_skipped_and_keeps_its_counts() {
     for (name, bytes, counts) in [
         (
             "image.zip",
-            synth::zip(&[("logo.png", PNG.to_vec())]),
+            synth::zip(&[("logo.png", synth::png_1x1())]),
             (1, 0, 0, 1, 0, 0),
         ),
         (
             "two.zip",
-            synth::zip(&[("logo.png", PNG.to_vec()), ("blob", blob.clone())]),
+            synth::zip(&[("logo.png", synth::png_1x1()), ("blob", blob.clone())]),
             (2, 0, 0, 2, 0, 0),
         ),
         (
@@ -2159,7 +2148,11 @@ fn a_member_is_an_image_only_when_its_structure_says_so() {
         ("nul.png", nul_png),
     ]);
     let t = scan_zip(&z);
-    assert_eq!(t.status, TargetStatus::Scanned);
+    assert_eq!(
+        partial(&t),
+        "member 3 not read (binary of unknown format)",
+        "the real image is not in doubt"
+    );
     // Only the real image and the binary of unknown format are skipped; the
     // text that starts like a GIF is read, and its key is found.
     assert_eq!(buckets(&t), (3, 1, 0, 2, 0, 0));
@@ -2175,7 +2168,7 @@ fn a_member_is_an_image_only_when_its_structure_says_so() {
 #[test]
 fn a_container_with_any_member_read_stays_scanned() {
     let d = tempfile::tempdir().unwrap();
-    let z = synth::zip(&[("logo.png", PNG.to_vec()), ("a.txt", text("plain\n"))]);
+    let z = synth::zip(&[("logo.png", synth::png_1x1()), ("a.txt", text("plain\n"))]);
     let p = write(d.path(), "mixed.zip", &z);
     let r = scan(&mut scanner(), &p);
     assert_eq!(only(&r).status, TargetStatus::Scanned);
@@ -2206,7 +2199,7 @@ fn a_container_of_only_skipped_members_is_cached() {
     let p = write(
         d.path(),
         "n.zip",
-        &synth::zip(&[("in.zip", synth::zip(&[("logo.png", PNG.to_vec())]))]),
+        &synth::zip(&[("in.zip", synth::zip(&[("logo.png", synth::png_1x1())]))]),
     );
     let first = scan(&mut mk().unwrap(), &p);
     let mut g = mk().unwrap();

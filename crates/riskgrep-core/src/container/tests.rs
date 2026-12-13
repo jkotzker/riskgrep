@@ -158,15 +158,13 @@ fn unscanned(x: &Extracted) -> String {
     }
 }
 
-const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0, 0, 0, 0];
-
 #[test]
 fn scanned_reads_every_member_and_skips_unscannable_ones() {
     let x = run(
         &[
             Entry::Data("config/.env", text("A=1\n")),
-            Entry::Data("logo.png", PNG.to_vec()),
-            Entry::Data("bin.dat", vec![0, 1, 2, 0]),
+            Entry::Data("logo.png", crate::synth::png_1x1()),
+            Entry::Data("A.class", crate::synth::class_file("A")),
             Entry::Data("notes.txt", text("hello\n")),
         ],
         &Limits::default(),
@@ -524,6 +522,9 @@ impl Walk for Expiring {
     }
     fn own_name(&self) -> &str {
         ""
+    }
+    fn prefix(&mut self, _: &mut dyn Read) -> Flow {
+        panic!("offered a prefix past the deadline");
     }
     fn region(&mut self, _: Region<'_>, _: &mut dyn Read) -> Flow {
         panic!("offered a region past the deadline");

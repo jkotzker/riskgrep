@@ -234,8 +234,13 @@ pub trait Walk {
     /// The deadline has passed: work done before offering members (such as
     /// reading headers) should stop.
     fn expired(&self) -> bool;
+    /// What is ahead of an archive's first entry, offered after its members
+    /// under [`PREFIX_MEMBER`] and treated as a member is: scanned as text when
+    /// it is text, opened when it is a container, and skipped when it is
+    /// binary (the program of a self-extracting archive).
+    fn prefix(&mut self, data: &mut dyn Read) -> Flow;
     /// Bytes of the container that belong to no member or comment offered
-    /// (data before the first member or between members): they are not read,
+    /// (an entry the directory does not list, data between members): they are not read,
     /// so the container is never reported whole.
     fn unaccounted(&mut self, bytes: u64);
     /// What a stream wrapped around this container's members may produce now.
@@ -271,6 +276,10 @@ pub const COMMENT_MEMBER: &str = "comment!";
 /// member can take it, as for [`COMMENT_MEMBER`].
 pub const ENTRY_COMMENT: &str = "!comment!";
 
+/// The member name the data ahead of an archive's first entry is read under.
+/// Reserved as [`COMMENT_MEMBER`] is.
+pub const PREFIX_MEMBER: &str = "prefix!";
+
 /// Longest member path reported, in bytes; longer names are cut and marked.
 pub const NAME_MAX: usize = 1024;
 
@@ -298,9 +307,21 @@ pub enum Cause {
     /// A file beside the container holding part of its content, as the
     /// extractor describes it (see [`Extractor::beside`]).
     Beside(String),
+    /// Binary, and not of a format whose structure accounts for all of it.
+    /// The member counts as skipped, not as unread.
+    UnknownBinary,
+    /// Binary, and cut at this limit, so its structure could not be followed
+    /// to its end. Counts as [`Cause::UnknownBinary`] does.
+    CutBinary(String),
 }
 
 impl Cause {
+    /// The member is in [`Extracted::skipped`] rather than in the counts of
+    /// [`unread_counts`].
+    fn is_skipped(&self) -> bool {
+        matches!(self, Cause::UnknownBinary | Cause::CutBinary(_))
+    }
+
     /// How the cause reads in a reason: `encrypted`,
     /// `not read (limits.container_members)`.
     pub fn phrase(&self) -> String {
@@ -311,7 +332,8 @@ impl Cause {
             Cause::Corrupt => "unreadable".into(),
             Cause::Nested(reason) => format!("not opened ({reason})"),
             Cause::Scan(reason) => format!("not scanned ({reason})"),
-            Cause::Beside(what) => format!("not read ({what})"),
+            Cause::Beside(what) | Cause::CutBinary(what) => format!("not read ({what})"),
+            Cause::UnknownBinary => "not read (binary of unknown format)".into(),
             Cause::Sampled(_) | Cause::Hidden(_) => self.truncated_phrase(),
         }
     }
@@ -361,13 +383,14 @@ pub struct Extracted {
     pub members: Vec<Member>,
     /// Members examined or counted, nested members included.
     pub total: u64,
-    /// Members classified as formats that are not scanned (images, binary
-    /// files of unknown format); they do not make the container partial.
+    /// Members that are not scanned: images and other binary formats, and
+    /// binary files of unknown format. The unknown ones are in `unread` too,
+    /// and make a container in which anything else was read partial.
     pub skipped: u64,
     /// Nested containers opened; their members are counted as members.
     pub opened: u64,
-    /// `skipped` by kind: an image's format (`png`), [`UNKNOWN_KIND`], or
-    /// [`LINK_KIND`]. Each member counts once, at any nesting level, so the
+    /// `skipped` by kind: a recognised format (`png`, `class`),
+    /// [`UNKNOWN_KIND`], or [`LINK_KIND`]. Each member counts once, at any nesting level, so the
     /// counts add up to `skipped`. No member is named.
     pub skipped_kinds: BTreeMap<&'static str, u64>,
     /// `opened` by the extractor that read each nested container (`zip`,
@@ -410,7 +433,8 @@ impl Extracted {
     }
 }
 
-/// The kind of a skipped member of no format the scanner recognises.
+/// The kind of a skipped member of no format the scanner recognises, or whose
+/// structure does not account for all of it.
 pub const UNKNOWN_KIND: &str = "unknown";
 /// The kind of a skipped entry with nothing to read (a link or a device).
 pub const LINK_KIND: &str = "link_or_device";
@@ -433,13 +457,16 @@ fn unbump(map: &mut BTreeMap<&'static str, u64>, kind: &'static str) {
 /// Why a container is `skipped`: all of its members were, and nothing in it
 /// went unread for any other reason.
 pub const ALL_SKIPPED: &str =
-    "every member is an image, a binary of unknown format, or an archive of them";
+    "every member is an image, another binary file, or an archive of them";
 
 /// A container's status: `unscanned` when no member in scope was read, whole
 /// (`read_any`) or in part (listed in `unread` as such), but something was not,
 /// or its structure could not be read at all; `partial` when some member was
 /// not read whole, an entry's stored form was not all seen, or the structure
-/// failed part way; else `scanned`.
+/// failed part way; else `scanned`. Skipped members of unknown format count as
+/// not read whole only beside something that was read: a container of nothing
+/// but skipped members is `scanned` here, and the scanner reports it `skipped`,
+/// as it does a lone file like them.
 pub fn status(
     read_any: bool,
     unread: &[Unread],
@@ -448,17 +475,19 @@ pub fn status(
     error: Option<&str>,
 ) -> TargetStatus {
     let reason = || describe(unread, uncovered, directories, error);
+    let mut nothing_unread = unread.is_empty();
     if !read_any && unread_counts(unread).1.is_empty() {
         if let (Some(e), true) = (error, unread.is_empty()) {
             return TargetStatus::Unscanned {
                 reason: e.to_string(),
             };
         }
-        if !unread.is_empty() || uncovered > 0 {
+        nothing_unread = unread.iter().all(|u| u.cause.is_skipped());
+        if !nothing_unread || uncovered > 0 {
             return TargetStatus::Unscanned { reason: reason() };
         }
     }
-    if unread.is_empty() && uncovered == 0 && directories.is_empty() && error.is_none() {
+    if nothing_unread && uncovered == 0 && directories.is_empty() && error.is_none() {
         TargetStatus::Scanned
     } else {
         TargetStatus::Partial { not_read: reason() }
@@ -479,13 +508,13 @@ fn merge(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 }
 
 /// The members in `unread` not read at all, each counted once, and those
-/// read only in part. A member can be listed as both (read in part, then its
+/// read only in part; members that count as skipped are in neither. A member can be listed as both (read in part, then its
 /// scan did not finish): it counts as not read.
 pub fn unread_counts(unread: &[Unread]) -> (u64, BTreeSet<u64>) {
     let none = merge(
         unread
             .iter()
-            .filter(|u| !u.partly)
+            .filter(|u| !u.partly && !u.cause.is_skipped())
             .map(|u| (u.seq, u.last))
             .collect(),
     );
@@ -801,41 +830,24 @@ impl Walk for Walker<'_> {
             }
         };
         let path = self.path(&meta.name, seq);
-        if self.bytes_left == 0 {
-            // Spent bytes stop only members that need some: an encrypted
-            // member after this keeps its own cause.
-            let cause = Cause::Limit("limits.container_bytes".into());
-            self.unread(seq, Some(path), cause, false);
-            return Flow::Continue;
-        }
-        let (bytes, truncated) = match self.read(data, meta.compressed_size) {
-            Got::Bytes(b, t) => (b, t),
-            Got::Failed(cause) => {
-                let stop = matches!(&cause, Cause::Limit(k) if k == "limits.time_budget_ms");
-                if stop {
-                    self.halt(cause.clone());
-                }
-                self.unread(seq, Some(path), cause, false);
-                return if stop { Flow::Stop } else { Flow::Continue };
+        self.read_member(seq, path, meta, data)
+    }
+
+    fn prefix(&mut self, data: &mut dyn Read) -> Flow {
+        let seq = match self.admit() {
+            Ok(s) => s,
+            Err(cause) => {
+                self.unread(self.seq, None, cause, false);
+                return Flow::Stop;
             }
         };
-        let len = bytes.len() as u64;
-        self.bytes_left -= len;
-        self.produced += len;
-        self.consumed += meta.compressed_size.unwrap_or(len);
-        let whole = truncated.is_none();
-        let placed = self.place(seq, path.clone(), &meta, bytes, truncated);
-        self.last = (placed != Placed::NotRead).then_some(Last {
-            seq,
-            path,
-            placed,
-            whole,
-        });
-        if self.stop.is_some() {
-            Flow::Stop
-        } else {
-            Flow::Continue
-        }
+        let path = self.join(PREFIX_MEMBER.to_string());
+        let meta = MemberMeta {
+            name: PREFIX_MEMBER.to_string(),
+            declared_size: None,
+            compressed_size: None,
+        };
+        self.read_member(seq, path, meta, data)
     }
 
     fn not_read(&mut self, meta: MemberMeta, why: NotRead) -> Flow {
@@ -944,6 +956,10 @@ impl Walk for Walker<'_> {
             Placed::Skipped(kind) => {
                 self.out.skipped -= 1;
                 unbump(&mut self.out.skipped_kinds, kind);
+                let seq = last.seq;
+                self.out
+                    .unread
+                    .retain(|u| u.seq != seq || !u.cause.is_skipped());
             }
             Placed::Opened(format) => {
                 self.out.opened -= 1;
@@ -1004,6 +1020,51 @@ impl Walk for Walker<'_> {
 }
 
 impl Walker<'_> {
+    /// Read the member admitted at `seq` and place it.
+    fn read_member(
+        &mut self,
+        seq: u64,
+        path: String,
+        meta: MemberMeta,
+        data: &mut dyn Read,
+    ) -> Flow {
+        if self.bytes_left == 0 {
+            // Spent bytes stop only members that need some: an encrypted
+            // member after this keeps its own cause.
+            let cause = Cause::Limit("limits.container_bytes".into());
+            self.unread(seq, Some(path), cause, false);
+            return Flow::Continue;
+        }
+        let (bytes, truncated) = match self.read(data, meta.compressed_size) {
+            Got::Bytes(b, t) => (b, t),
+            Got::Failed(cause) => {
+                let stop = matches!(&cause, Cause::Limit(k) if k == "limits.time_budget_ms");
+                if stop {
+                    self.halt(cause.clone());
+                }
+                self.unread(seq, Some(path), cause, false);
+                return if stop { Flow::Stop } else { Flow::Continue };
+            }
+        };
+        let len = bytes.len() as u64;
+        self.bytes_left -= len;
+        self.produced += len;
+        self.consumed += meta.compressed_size.unwrap_or(len);
+        let whole = truncated.is_none();
+        let placed = self.place(seq, path.clone(), &meta, bytes, truncated);
+        self.last = (placed != Placed::NotRead).then_some(Last {
+            seq,
+            path,
+            placed,
+            whole,
+        });
+        if self.stop.is_some() {
+            Flow::Stop
+        } else {
+            Flow::Continue
+        }
+    }
+
     /// Classify a member read into memory: open it when it is a container,
     /// count it when it is not scanned, else keep it for the scan.
     fn place(
@@ -1023,7 +1084,7 @@ impl Walker<'_> {
                 .max(bytes.len() as u64),
             None => bytes.len() as u64,
         };
-        let class = classify::settle_npz(
+        let class = classify::settle(
             crate::scanner::classify_member(base, head, size),
             &bytes[..],
             bytes.len() as u64,
@@ -1067,12 +1128,19 @@ impl Walker<'_> {
                 }
             };
         }
-        let skipped = match class {
-            FileClass::Image(kind) => Some(kind),
-            FileClass::UnknownBinary => Some(UNKNOWN_KIND),
-            _ => None,
-        };
-        if let Some(kind) = skipped {
+        if matches!(class, FileClass::Image(_) | FileClass::UnknownBinary) {
+            // The header alone does not make it a format whose content is
+            // known not to matter: see `formats`.
+            let (kind, cause) = match truncated {
+                Some(Cause::Limit(key)) => (UNKNOWN_KIND, Some(Cause::CutBinary(key))),
+                _ => match crate::formats::recognise(&bytes) {
+                    Some(kind) => (kind, None),
+                    None => (UNKNOWN_KIND, Some(Cause::UnknownBinary)),
+                },
+            };
+            if let Some(cause) = cause {
+                self.unread(seq, Some(path), cause, false);
+            }
             self.out.skipped += 1;
             bump(&mut self.out.skipped_kinds, kind);
             return Placed::Skipped(kind);

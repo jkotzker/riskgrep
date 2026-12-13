@@ -752,13 +752,16 @@ impl RiskGrep {
     /// transcoded, with evidence offsets in the input's bytes. Any other
     /// input is scanned as text, including bytes a file of that kind would
     /// skip as binary of unknown format. Input that starts like an archive,
-    /// a database, or a compressed stream is scanned as bytes too, since its
+    /// a database, or a compressed stream, or ends as a zip archive does, is
+    /// scanned as bytes too, since its
     /// members are not read, and is reported `unscanned` with the format's
     /// name, so that a gate which treats `unscanned` as an error does not
     /// take the word `scanned` to mean that the members were read.
     pub fn scan_bytes(&mut self, name: &str, bytes: &[u8]) -> Report {
         let head = &bytes[..bytes.len().min(self.cfg.limits.sniff)];
-        let (class, container) = match classify(name, head, bytes.len() as u64) {
+        let size = bytes.len() as u64;
+        let class = classify::settle(classify(name, head, size), bytes, size, &self.cfg.limits);
+        let (class, container) = match class {
             c @ FileClass::EncodedText(_) => (c, None),
             FileClass::Container(kind) => (FileClass::Text, Some(kind)),
             _ => (FileClass::Text, None),
@@ -923,7 +926,7 @@ impl RiskGrep {
     fn prepare_blob(&mut self, name: &str, blob_id: &[u8], bytes: &[u8]) -> Raw {
         let size = bytes.len() as u64;
         let head = &bytes[..bytes.len().min(self.cfg.limits.sniff)];
-        let class = classify::settle_npz(classify(name, head, size), bytes, size, &self.cfg.limits);
+        let class = classify::settle(classify(name, head, size), bytes, size, &self.cfg.limits);
         if let Some(s) = not_scanned(&class) {
             return Raw::status(name.to_string(), s);
         }
@@ -1096,8 +1099,7 @@ impl RiskGrep {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let class =
-            classify::settle_npz(classify(&name, &head, size), &file, size, &self.cfg.limits);
+        let class = classify::settle(classify(&name, &head, size), &file, size, &self.cfg.limits);
         if let Some(s) = not_scanned(&class) {
             return done(s);
         }
