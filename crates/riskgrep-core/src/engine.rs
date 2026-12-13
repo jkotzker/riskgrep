@@ -202,6 +202,20 @@ impl Engine {
         path_for_rules: &str,
         content: &[u8],
     ) -> Result<Scan, ScanError> {
+        self.scan_content_until(scanner, path_for_rules, content, &|| false)
+    }
+
+    /// Like [`Engine::scan_content_checked`], but also stops with
+    /// [`ScanError::Timeout`] once `expired` says so. The scanner's own
+    /// timeout ends with the search for matches; `expired` is asked before
+    /// each matching rule and each match that the post-processors take on.
+    pub(crate) fn scan_content_until(
+        &self,
+        scanner: &mut yara_x::Scanner,
+        path_for_rules: &str,
+        content: &[u8],
+        expired: &dyn Fn() -> bool,
+    ) -> Result<Scan, ScanError> {
         let mut not_read: Option<String> = None;
         scanner
             .set_global("path", path_for_rules)
@@ -229,6 +243,9 @@ impl Engine {
             }
             if rule.is_private() {
                 continue;
+            }
+            if expired() {
+                return Err(ScanError::Timeout);
             }
             let chain = self.chain(&key).map_err(ScanError::Yara)?;
             let meta = &self.bundle.meta[&key];
@@ -310,6 +327,9 @@ impl Engine {
                     let mut work: Vec<(Range<usize>, Vec<ShapeFacts>, usize)> =
                         vec![(seed, Vec::new(), start_at)];
                     while let Some((mut range, mut shapes, from)) = work.pop() {
+                        if expired() {
+                            return Err(ScanError::Timeout);
+                        }
                         let mut alive = true;
                         for (i, post) in chain.iter().enumerate().skip(from) {
                             if producer_idx == Some(i) {

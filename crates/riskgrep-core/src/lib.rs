@@ -3,6 +3,7 @@ pub mod agent;
 pub mod bundle;
 pub mod cache;
 pub mod classify;
+mod clock;
 pub mod config;
 pub mod container;
 pub mod encoding;

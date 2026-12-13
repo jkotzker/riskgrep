@@ -3,12 +3,14 @@
 use crate::agent::decide::{error_decision, Decision};
 use crate::agent::resolve;
 use crate::agent::WORKER_STACK;
+use crate::clock;
 use crate::config::{Action, Config};
 use crate::mcp::McpPlan;
+use crate::scanner::Progress;
 use crate::{Report, RiskGrep, TargetReport, TargetStatus};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 /// What a tool call has scanned.
 #[derive(Debug, Clone)]
@@ -72,14 +74,29 @@ pub fn plan_job(plan: McpPlan, name: &str) -> Result<Option<Job>, Decision> {
     }))
 }
 
+/// What the scanning thread sends.
+enum Sent {
+    Progress(Progress),
+    /// When the views of the report just sent must end.
+    Until(Instant),
+    Done(Result<Report, String>),
+}
+
 /// [`scan`] on a thread of its own, waited for until `deadline`. The error
 /// is the reason to give with the integration's `on_error` action.
+///
+/// Every file is scanned as stored before the normalized view of any text
+/// is, and the views never cost a finding: when they do not end in time, the
+/// report has what was found until then, with the files whose view is missing
+/// `partial`. `decides` says whether the findings of a report already give a
+/// decision to explain (see [`views_end`]).
 pub fn scan_within(
     cfg: Config,
     root: Option<PathBuf>,
     cwd: &Path,
     job: Job,
     deadline: Instant,
+    decides: impl Fn(&Report) -> bool + Send + 'static,
 ) -> Result<Report, String> {
     let (tx, rx) = mpsc::channel();
     let spawned = {
@@ -88,19 +105,62 @@ pub fn scan_within(
             .name("riskgrep-scan".into())
             .stack_size(WORKER_STACK)
             .spawn(move || {
-                let _ = tx.send(scan(cfg, root.as_deref(), &cwd, job));
+                let mut until = deadline;
+                let done = scan_telling(cfg, root.as_deref(), &cwd, job, &mut |p| {
+                    if let Progress::Stored(report) = &p {
+                        until = views_end(decides(report), clock::now(), deadline);
+                        let _ = tx.send(Sent::Until(until));
+                    }
+                    let _ = tx.send(Sent::Progress(p));
+                    until
+                });
+                let _ = tx.send(Sent::Done(done));
             })
     };
     if spawned.is_err() {
         return Err("RiskGrep: could not start scan".to_string());
     }
-    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(Ok(report)) => Ok(report),
-        Ok(Err(reason)) => Err(format!("RiskGrep: {reason}")),
-        Err(RecvTimeoutError::Timeout) => Err("RiskGrep: scan exceeded time budget".to_string()),
-        Err(RecvTimeoutError::Disconnected) => {
-            Err("RiskGrep: scan failed unexpectedly".to_string())
+    receive(&rx, deadline)
+}
+
+/// When the views must end, once the stored texts are scanned at `now`. When
+/// those already give a decision (`decided`), there is still work to do on it
+/// before `deadline`, such as trying the masked view it may offer, so half of
+/// the time left stays free for that.
+fn views_end(decided: bool, now: Instant, deadline: Instant) -> Instant {
+    if decided {
+        now + deadline.saturating_duration_since(now) / 2
+    } else {
+        deadline
+    }
+}
+
+/// The report of the scanning thread, or the best it sent in time.
+fn receive(rx: &Receiver<Sent>, deadline: Instant) -> Result<Report, String> {
+    let mut until = deadline;
+    let mut best: Option<Report> = None;
+    let failed = loop {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(Sent::Until(t)) => until = t.min(deadline),
+            Ok(Sent::Progress(Progress::Stored(report))) => best = Some(report),
+            Ok(Sent::Progress(Progress::Viewed(at, t))) => {
+                if let Some(target) = best.as_mut().and_then(|r| r.targets.get_mut(at)) {
+                    *target = *t;
+                }
+            }
+            Ok(Sent::Done(Ok(report))) => return Ok(report),
+            Ok(Sent::Done(Err(reason))) => return Err(format!("RiskGrep: {reason}")),
+            Err(RecvTimeoutError::Timeout) => break "RiskGrep: scan exceeded time budget",
+            Err(RecvTimeoutError::Disconnected) => break "RiskGrep: scan failed unexpectedly",
         }
+    };
+    match best {
+        Some(r) => Ok(Report::from_targets(
+            &r.riskgrep_version,
+            &r.rules_bundle,
+            r.targets,
+        )),
+        None => Err(failed.to_string()),
     }
 }
 
@@ -138,6 +198,18 @@ fn scan_names(
 /// Scans what `job` reads. A walk that reaches `limits.walk_files` adds an
 /// `unscanned` target (`walk limit`) for the root it stopped in.
 pub fn scan(cfg: Config, root: Option<&Path>, cwd: &Path, job: Job) -> Result<Report, String> {
+    let far = clock::now() + Duration::from_secs(24 * 60 * 60);
+    scan_telling(cfg, root, cwd, job, &mut |_| far)
+}
+
+/// [`scan`], telling `tell` about its progress ([`RiskGrep::scan_call`]).
+pub(crate) fn scan_telling(
+    cfg: Config,
+    root: Option<&Path>,
+    cwd: &Path,
+    job: Job,
+    tell: &mut dyn FnMut(Progress) -> Instant,
+) -> Result<Report, String> {
     let limit = cfg.limits.walk_files;
     let mut limit_hit = None;
     let files = match job {
@@ -169,35 +241,135 @@ pub fn scan(cfg: Config, root: Option<&Path>, cwd: &Path, job: Job) -> Result<Re
             return scan_names(cfg, root, cwd, &w.entries);
         }
     };
-    let mut report = if files.is_empty() {
-        Report::from_targets("", "", Vec::new())
-    } else {
-        let mut rg =
-            RiskGrep::new(cfg, root).map_err(|e| format!("could not start scanner ({})", e.0))?;
-        let report = rg.scan_paths(&files);
-        // Close the evidence cache normally (the SQLite close checkpoints
-        // the WAL), then skip the rules and scanner destructors: the process
-        // exits right after the decision and the OS reclaims their memory.
-        rg.close_cache();
-        std::mem::forget(rg);
-        report
+    if files.is_empty() {
+        return Ok(with_limit(
+            Report::from_targets("", "", Vec::new()),
+            limit_hit,
+        ));
+    }
+    let mut rg =
+        RiskGrep::new(cfg, root).map_err(|e| format!("could not start scanner ({})", e.0))?;
+    let report = rg.scan_call(&files, &mut |p| {
+        tell(match p {
+            Progress::Stored(r) => Progress::Stored(with_limit(r, limit_hit.clone())),
+            viewed => viewed,
+        })
+    });
+    // Close the evidence cache normally (the SQLite close checkpoints
+    // the WAL), then skip the rules and scanner destructors: the process
+    // exits right after the decision and the OS reclaims their memory.
+    rg.close_cache();
+    std::mem::forget(rg);
+    Ok(with_limit(report, limit_hit))
+}
+
+/// `report` with an `unscanned` target for `dir`, the root a walk stopped in.
+fn with_limit(report: Report, dir: Option<String>) -> Report {
+    let Some(dir) = dir else {
+        return report;
     };
-    if let Some(dir) = limit_hit {
-        let mut targets = report.targets;
-        targets.push(TargetReport {
-            target: dir,
-            status: TargetStatus::Unscanned {
-                reason: "walk limit".to_string(),
+    let mut targets = report.targets;
+    targets.push(TargetReport {
+        target: dir,
+        status: TargetStatus::Unscanned {
+            reason: "walk limit".to_string(),
+        },
+        scores: Default::default(),
+        evidence: Vec::new(),
+        suppressed: 0,
+        text: false,
+        container: None,
+        read_failed: false,
+        path_allowlisted: false,
+    });
+    Report::from_targets(&report.riskgrep_version, &report.rules_bundle, targets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Category;
+
+    fn target(name: &str, partial: bool, secret: f64) -> TargetReport {
+        TargetReport {
+            target: name.into(),
+            status: if partial {
+                TargetStatus::Partial {
+                    not_read: "x".into(),
+                }
+            } else {
+                TargetStatus::Scanned
             },
-            scores: Default::default(),
+            scores: [(Category("secret".into()), secret)].into(),
             evidence: Vec::new(),
             suppressed: 0,
-            text: false,
+            text: true,
             container: None,
-            read_failed: false,
+            read_failed: partial,
             path_allowlisted: false,
-        });
-        report = Report::from_targets(&report.riskgrep_version, &report.rules_bundle, targets);
+        }
     }
-    Ok(report)
+
+    fn stored() -> Report {
+        Report::from_targets(
+            "0",
+            "b",
+            vec![target("a", true, 0.0), target("b", true, 95.0)],
+        )
+    }
+
+    /// The deadline has passed and the scanning thread is still at a view:
+    /// the report has all it sent before.
+    #[test]
+    fn a_view_that_does_not_end_costs_no_finding() {
+        let (tx, rx) = mpsc::channel();
+        let now = Instant::now();
+        tx.send(Sent::Until(now)).unwrap();
+        tx.send(Sent::Progress(Progress::Stored(stored()))).unwrap();
+        tx.send(Sent::Progress(Progress::Viewed(
+            0,
+            Box::new(target("a", false, 80.0)),
+        )))
+        .unwrap();
+        let r = receive(&rx, now + Duration::from_secs(1000)).unwrap();
+        assert_eq!(
+            r.targets,
+            [target("a", false, 80.0), target("b", true, 95.0)]
+        );
+        assert_eq!((r.summary.scanned, r.summary.partial), (1, 1));
+    }
+
+    /// A thread that ends without a report, as after a panic in a view.
+    #[test]
+    fn a_thread_that_fails_in_a_view_costs_no_finding() {
+        let far = Instant::now() + Duration::from_secs(1000);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Sent::Progress(Progress::Stored(stored()))).unwrap();
+        drop(tx);
+        assert_eq!(receive(&rx, far), Ok(stored()));
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        assert_eq!(
+            receive(&rx, far),
+            Err("RiskGrep: scan failed unexpectedly".into())
+        );
+    }
+
+    #[test]
+    fn nothing_sent_in_time_is_an_error() {
+        let (_tx, rx) = mpsc::channel();
+        assert_eq!(
+            receive(&rx, Instant::now()),
+            Err("RiskGrep: scan exceeded time budget".into())
+        );
+    }
+
+    #[test]
+    fn views_leave_time_for_a_decision_already_made() {
+        let now = Instant::now();
+        let secs = |n| now + Duration::from_secs(n);
+        assert_eq!(views_end(true, now, secs(10)), secs(5));
+        assert_eq!(views_end(false, now, secs(10)), secs(10));
+        assert_eq!(views_end(true, secs(3), secs(2)), secs(3));
+    }
 }

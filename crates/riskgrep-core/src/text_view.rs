@@ -10,8 +10,9 @@
 //! that needs a word boundary; the view joins them. [`merge`] keeps every
 //! finding of the stored text and adds what only the view gives.
 
+use crate::clock;
 use crate::engine::{Engine, Scan, ScanError};
-use crate::model::{Evidence, Location};
+use crate::model::{Evidence, Location, TargetStatus};
 use std::time::{Duration, Instant};
 
 /// The character at the start of `b`, when the view changes it: its length
@@ -57,6 +58,17 @@ fn next_change(text: &[u8], from: usize) -> Option<usize> {
     None
 }
 
+/// The offset of the first character of `text` that its view changes. A
+/// byte-order mark at the very start is not inside the text and stays.
+fn first_change(text: &[u8]) -> Option<usize> {
+    let start = if text.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    next_change(text, start)
+}
+
 /// One changed character.
 #[derive(Debug, Clone, Copy)]
 struct Change {
@@ -79,15 +91,9 @@ struct View {
 }
 
 impl View {
-    /// The view of `text`, or `None` when it would be the same text. A
-    /// byte-order mark at the very start is not inside the text and stays.
+    /// The view of `text`, or `None` when it would be the same text.
     fn of(text: &[u8]) -> Option<View> {
-        let start = if text.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            3
-        } else {
-            0
-        };
-        let mut next = next_change(text, start)?;
+        let mut next = first_change(text)?;
         let mut v = View {
             text: Vec::with_capacity(text.len()),
             changes: Vec::new(),
@@ -141,46 +147,111 @@ impl View {
     }
 }
 
-/// [`Engine::scan_content_checked`], and for text (`is_text`) that holds any
-/// of the characters [`changed`] names, also a scan of its view in what is
-/// left of `budget`, the time limit `scanner` is set to. Evidence offsets are
-/// in `content`. The view's scan never takes a finding of the stored text
-/// away: with too little time left for it ([`time_left`]), or should it run
-/// out of time or fail, the result keeps those findings and says in
-/// `not_read` that the view was not scanned.
-pub(crate) fn scan(
-    engine: &Engine,
-    scanner: &mut yara_x::Scanner<'_>,
-    path: &str,
-    content: &[u8],
-    is_text: bool,
-    budget: Duration,
-) -> Result<Scan, ScanError> {
-    let started = Instant::now();
-    let stored = engine.scan_content_checked(scanner, path, content)?;
-    let Some(view) = is_text.then(|| View::of(content)).flatten() else {
-        return Ok(stored);
-    };
-    let normalized = match time_left(budget, started.elapsed()) {
-        None => Err(ScanError::Timeout),
-        Some(left) => {
-            scanner.set_timeout(left);
-            let r = engine.scan_content_checked(scanner, path, &view.text);
-            scanner.set_timeout(budget);
-            r
-        }
-    };
-    Ok(merge(stored, normalized, &view))
+/// What [`Scan::not_read`] says first when the view was not scanned.
+pub(crate) const NOT_SCANNED: &str =
+    "text without its invisible and typographic characters not scanned";
+
+/// Whether a target's `status` is `partial` only because its view was not
+/// scanned: the text as stored was read whole, so the lines of its findings
+/// are known.
+pub(crate) fn only_view_missing(status: &TargetStatus) -> bool {
+    matches!(status, TargetStatus::Partial { not_read } if not_read.starts_with(NOT_SCANNED))
 }
 
-/// The time for the scan of the view after the stored text's took `spent`,
-/// or `None` when less is left than that took. The view takes about as long,
+/// The scan of a text as stored. Its view, if it has one, is scanned in a
+/// second step, [`Stored::with_view`], so that whatever shares a time budget
+/// is first all scanned as stored and no finding is lost to a view.
+#[derive(Debug)]
+pub(crate) struct Stored {
+    scan: Scan,
+    took: Duration,
+    waits: bool,
+}
+
+impl Stored {
+    /// [`Engine::scan_content_checked`]. Only text (`is_text`) has a view.
+    pub(crate) fn of(
+        engine: &Engine,
+        scanner: &mut yara_x::Scanner<'_>,
+        path: &str,
+        content: &[u8],
+        is_text: bool,
+    ) -> Result<Stored, ScanError> {
+        let started = clock::now();
+        clock::scan_begins(path, false);
+        let scan = engine.scan_content_checked(scanner, path, content)?;
+        Ok(Stored {
+            scan,
+            took: clock::now().saturating_duration_since(started),
+            waits: is_text && first_change(content).is_some(),
+        })
+    }
+
+    /// Whether the text has a view that is still to be scanned.
+    pub(crate) fn waits(&self) -> bool {
+        self.waits
+    }
+
+    /// The findings of the stored text, for use until the view is scanned.
+    pub(crate) fn without_view(&self) -> Scan {
+        let mut scan = self.scan.clone();
+        if self.waits {
+            not_scanned(&mut scan, &ScanError::Timeout);
+        }
+        scan
+    }
+
+    /// The findings of the stored text and of its view, in what is left
+    /// until `until`; `path` and `content` are those given to
+    /// [`Stored::of`]. Evidence offsets are in `content`. The view never
+    /// takes a finding of the stored text away: with too little time left
+    /// for it ([`time_left`]), or should it run out of time or fail, the
+    /// result keeps those findings and says in `not_read` that the view was
+    /// not scanned. Changes the scanner's timeout.
+    pub(crate) fn with_view(
+        mut self,
+        engine: &Engine,
+        scanner: &mut yara_x::Scanner<'_>,
+        path: &str,
+        content: &[u8],
+        until: Instant,
+    ) -> Scan {
+        if !self.waits {
+            return self.scan;
+        }
+        let left = until.saturating_duration_since(clock::now());
+        let Some(left) = time_left(left, self.took) else {
+            not_scanned(&mut self.scan, &ScanError::Timeout);
+            return self.scan;
+        };
+        let Some(view) = View::of(content) else {
+            return self.scan;
+        };
+        scanner.set_timeout(left);
+        clock::scan_begins(path, true);
+        let normalized =
+            engine.scan_content_until(scanner, path, &view.text, &|| clock::now() > until);
+        merge(self.scan, normalized, &view)
+    }
+}
+
+/// The time for the scan of a view with `left` to spare whose stored text
+/// took `took`, or `None` when that is more. The view takes about as long,
 /// and YARA-X rounds its limit up to a whole second, so a scan begun with
-/// less would run past the budget, and an agent hook waiting for both would
-/// give up on the findings it already has.
-fn time_left(budget: Duration, spent: Duration) -> Option<Duration> {
-    let left = budget.saturating_sub(spent);
-    (!left.is_zero() && left >= spent).then_some(left)
+/// less would run past the budget.
+fn time_left(left: Duration, took: Duration) -> Option<Duration> {
+    (!left.is_zero() && left >= took).then_some(left)
+}
+
+/// Note in `stored` that its view was not scanned, for `why`.
+fn not_scanned(stored: &mut Scan, why: &ScanError) {
+    let why = match why {
+        ScanError::Timeout => "timeout",
+        ScanError::Yara(_) => "scan error",
+    };
+    stored
+        .not_read
+        .get_or_insert_with(|| format!("{NOT_SCANNED}: {why}"));
 }
 
 /// The findings of the stored text and of its view, each once.
@@ -188,13 +259,7 @@ fn merge(mut stored: Scan, normalized: Result<Scan, ScanError>, view: &View) -> 
     let normalized = match normalized {
         Ok(s) => s,
         Err(e) => {
-            let why = match e {
-                ScanError::Timeout => "timeout",
-                ScanError::Yara(_) => "scan error",
-            };
-            stored.not_read.get_or_insert(format!(
-                "text without its invisible and typographic characters not scanned: {why}"
-            ));
+            not_scanned(&mut stored, &e);
             return stored;
         }
     };
@@ -289,6 +354,9 @@ fn add(have: &mut Evidence, ev: Evidence) {
         }
     }
 }
+
+#[cfg(test)]
+mod budget_tests;
 
 #[cfg(test)]
 mod tests {
@@ -538,9 +606,8 @@ mod tests {
     fn the_second_scan_starts_only_when_as_much_time_is_left() {
         let ms = Duration::from_millis;
         assert_eq!(time_left(ms(2000), ms(0)), Some(ms(2000)));
-        assert_eq!(time_left(ms(2000), ms(1000)), Some(ms(1000)));
-        assert_eq!(time_left(ms(2000), ms(1001)), None);
-        assert_eq!(time_left(ms(2000), ms(3000)), None);
+        assert_eq!(time_left(ms(1000), ms(1000)), Some(ms(1000)));
+        assert_eq!(time_left(ms(999), ms(1000)), None);
         assert_eq!(time_left(ms(0), ms(0)), None);
     }
 }
