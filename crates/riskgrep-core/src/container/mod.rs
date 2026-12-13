@@ -234,14 +234,15 @@ pub trait Walk {
     /// The deadline has passed: work done before offering members (such as
     /// reading headers) should stop.
     fn expired(&self) -> bool;
-    /// What is ahead of an archive's first entry, offered after its members
-    /// under [`PREFIX_MEMBER`] and treated as a member is: scanned as text when
+    /// What is ahead of an archive's first entry, offered before its members
+    /// when it is text and after them when it is not. It is read under
+    /// [`PREFIX_MEMBER`] and treated as a member is: scanned as text when
     /// it is text, opened when it is a container, and skipped when it is
     /// binary (the program of a self-extracting archive).
     fn prefix(&mut self, data: &mut dyn Read) -> Flow;
     /// Bytes of the container that belong to no member or comment offered
-    /// (an entry the directory does not list, data between members): they are not read,
-    /// so the container is never reported whole.
+    /// (an entry the directory does not list, data between members): they are
+    /// not read, so the container is never reported whole.
     fn unaccounted(&mut self, bytes: u64);
     /// What a stream wrapped around this container's members may produce now.
     fn stream_limits(&self) -> StreamLimits;
@@ -390,8 +391,8 @@ pub struct Extracted {
     /// Nested containers opened; their members are counted as members.
     pub opened: u64,
     /// `skipped` by kind: a recognised format (`png`, `class`),
-    /// [`UNKNOWN_KIND`], or [`LINK_KIND`]. Each member counts once, at any nesting level, so the
-    /// counts add up to `skipped`. No member is named.
+    /// [`UNKNOWN_KIND`], or [`LINK_KIND`]. Each member counts once, at any
+    /// nesting level, so the counts add up to `skipped`. No member is named.
     pub skipped_kinds: BTreeMap<&'static str, u64>,
     /// `opened` by the extractor that read each nested container (`zip`,
     /// `tar`, `gzip`, `sqlite`), counted as `skipped_kinds` is.
@@ -483,7 +484,7 @@ pub fn status(
             };
         }
         nothing_unread = unread.iter().all(|u| u.cause.is_skipped());
-        if !nothing_unread || uncovered > 0 {
+        if !nothing_unread || uncovered > 0 || error.is_some() {
             return TargetStatus::Unscanned { reason: reason() };
         }
     }
@@ -508,8 +509,9 @@ fn merge(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 }
 
 /// The members in `unread` not read at all, each counted once, and those
-/// read only in part; members that count as skipped are in neither. A member can be listed as both (read in part, then its
-/// scan did not finish): it counts as not read.
+/// read only in part; members that count as skipped are in neither. A member
+/// can be listed as both (read in part, then its scan did not finish): it
+/// counts as not read.
 pub fn unread_counts(unread: &[Unread]) -> (u64, BTreeSet<u64>) {
     let none = merge(
         unread

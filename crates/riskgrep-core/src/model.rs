@@ -212,9 +212,9 @@ pub struct ContainerReport {
     /// `skipped` by kind: the format of an image (`png`, `jpeg`) or another
     /// recognised binary (`class`, `elf`), `unknown` for a binary of no format
     /// the scanner recognises or whose structure does not account for all of
-    /// it, or `link_or_device` for
-    /// an entry with nothing to read. Each member counts once, at any
-    /// nesting level, so the counts add up to `skipped`; no member is named.
+    /// it, or `link_or_device` for an entry with nothing to read. Each member
+    /// counts once, at any nesting level, so the counts add up to `skipped`;
+    /// no member is named.
     /// Serialized only when not empty.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub skipped_kinds: BTreeMap<String, u64>,

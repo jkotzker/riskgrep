@@ -34,7 +34,14 @@ pub(crate) fn recognise(bytes: &[u8]) -> Option<&'static str> {
         [0, 1, 0, 0] | b"OTTO" | b"true" => &[("sfnt", sfnt)],
         b"wOFF" => &[("woff", woff)],
         b"wOF2" => &[("woff2", woff2)],
-        _ if bytes.get(4..8) == Some(b"ftyp") => &[("heic", heic)],
+        // Video, audio, and AVIF have the same structure under other brands.
+        _ if matches!(
+            bytes.get(4..12),
+            Some(b"ftypheic" | b"ftypheix" | b"ftypmif1")
+        ) =>
+        {
+            &[("heic", heic)]
+        }
         _ => &[],
     };
     checks

@@ -164,20 +164,75 @@ fn a_prefix_follows_the_rule_for_members() {
 }
 
 #[test]
-fn members_come_before_the_prefix_in_the_byte_budget() {
+fn members_come_before_a_binary_prefix_in_the_byte_budget() {
     let inner = synth::zip(&[("a.ini", aws_file(3))]);
     let mut cfg = Config::default();
     cfg.limits.container_bytes = 4096;
     let t = scan_with(
         cfg,
-        "install.run",
-        &behind(&b"# a line\n".repeat(2000), &inner, false),
+        "setup.exe",
+        &behind(&binary_stub(20_000), &inner, false),
     );
     assert!(secret(&t) >= 95.0);
+    assert_eq!(members(&t), ["a.ini"]);
+    assert!(matches!(t.status, TargetStatus::Partial { .. }));
+}
+
+/// A script too long for the archive behind it to show in the first bytes,
+/// with a secret in it: a file that is scanned as text when nothing follows.
+fn long_script(seed: u64) -> Vec<u8> {
+    let mut s = b"#!/bin/sh\n".to_vec();
+    s.extend(aws_file(seed));
+    s.extend(b"# a line of a script\n".repeat(1000));
+    s
+}
+
+#[test]
+fn a_text_prefix_is_read_whatever_limit_the_members_reach() {
+    let many: Vec<(String, Vec<u8>)> = (0..20)
+        .map(|i| (format!("{i}.txt"), b"plain\n".to_vec()))
+        .collect();
+    let many: Vec<(&str, Vec<u8>)> = many.iter().map(|(n, d)| (&n[..], d.clone())).collect();
+    let z = behind(&long_script(11), &synth::zip(&many), false);
+    let mut cfg = Config::default();
+    cfg.limits.container_members = 10;
+    let t = scan_with(cfg, "install.run", &z);
+    assert!(secret(&t) >= 95.0, "{:?}", t.status);
+    assert!(matches!(t.status, TargetStatus::Partial { .. }));
+}
+
+#[test]
+fn a_text_prefix_is_read_when_the_archive_does_not_open() {
+    let mut inner = synth::zip(&[
+        ("a.txt", b"plain\n".to_vec()),
+        ("b.txt", b"plain\n".to_vec()),
+    ]);
+    // Damage the second directory header; the first still says a zip is there.
+    let second = inner
+        .windows(4)
+        .rposition(|w| w == b"PK\x01\x02")
+        .expect("two headers");
+    inner[second] = 0;
+    let z = behind(&long_script(12), &inner, false);
+    let t = scan("install.run", &z);
+    assert!(secret(&t) >= 95.0, "{:?}", t.status);
+    assert_eq!(members(&t), ["prefix!"]);
     assert_eq!(
         t.status,
         TargetStatus::Partial {
-            not_read: "member 2 read only in part (limits.container_bytes)".into()
+            not_read: "container structure: zip central directory unreadable".into()
+        }
+    );
+    // As a member of another archive too.
+    let t = scan("outer.zip", &synth::zip(&[("install.run", z)]));
+    assert!(secret(&t) >= 95.0, "{:?}", t.status);
+    assert!(matches!(t.status, TargetStatus::Partial { .. }));
+    // Nothing is read of a program ahead of one, as before.
+    let t = scan("setup.exe", &behind(&binary_stub(9000), &inner, false));
+    assert_eq!(
+        t.status,
+        TargetStatus::Unscanned {
+            reason: "zip central directory unreadable".into()
         }
     );
 }

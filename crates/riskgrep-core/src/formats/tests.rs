@@ -343,3 +343,14 @@ fn damaged_files_end_without_a_panic_or_a_long_walk() {
     assert_eq!(recognise(&t), None);
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
 }
+
+#[test]
+fn other_media_in_the_same_boxes_are_not_images() {
+    // Video, audio, and AVIF share HEIC's structure; only the brand differs.
+    assert_eq!(recognise(&heic()), Some("heic"));
+    for brand in [b"isom", b"mp42", b"qt  ", b"M4A ", b"avif"] {
+        let mut b = heic();
+        b[8..12].copy_from_slice(brand);
+        assert_eq!(recognise(&b), None, "{}", String::from_utf8_lossy(brand));
+    }
+}

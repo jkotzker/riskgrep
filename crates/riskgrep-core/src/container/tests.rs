@@ -740,3 +740,27 @@ fn a_member_read_in_part_whose_scan_failed_counts_as_not_read() {
     assert_eq!(none, 4);
     assert_eq!(in_part.into_iter().collect::<Vec<_>>(), vec![3]);
 }
+
+#[test]
+fn a_structure_that_fails_after_only_unknown_members_is_unscanned() {
+    let unread = [Unread {
+        seq: 1,
+        last: 1,
+        path: Some("x.bin".into()),
+        cause: Cause::UnknownBinary,
+        partly: false,
+    }];
+    let none = BTreeMap::new();
+    assert_eq!(
+        status(false, &unread, 0, &none, None),
+        TargetStatus::Scanned
+    );
+    assert!(matches!(
+        status(false, &unread, 0, &none, Some("tar header unreadable")),
+        TargetStatus::Unscanned { reason } if reason.contains("tar header unreadable")
+    ));
+    assert!(matches!(
+        status(true, &unread, 0, &none, Some("tar header unreadable")),
+        TargetStatus::Partial { .. }
+    ));
+}

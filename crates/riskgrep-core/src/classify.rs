@@ -656,7 +656,7 @@ fn npz_member_headers<S: Source + ?Sized>(src: &S, size: u64) -> Content {
 
 /// `class`, the class of `src` from its first bytes, unless more of the file
 /// says otherwise: a file of no archive format that ends as a zip archive does
-/// is one, with data ahead of it (see [`ends_as_zip`]), and an `.npz` may be a
+/// is one, with data ahead of it (see [`zip_end`]), and an `.npz` may be a
 /// zip like any other (see [`settle_npz`]). A prefixed `.npz` is always read as
 /// a zip: the tensor path reads nothing ahead of the members.
 pub fn settle<S: Source + ?Sized>(
@@ -670,7 +670,7 @@ pub fn settle<S: Source + ?Sized>(
         | FileClass::EncodedText(_)
         | FileClass::Image(_)
         | FileClass::UnknownBinary
-            if ends_as_zip(src, size) =>
+            if zip_end(src, size).is_some() =>
         {
             FileClass::Container(ContainerKind::Zip)
         }
@@ -683,29 +683,31 @@ pub fn settle<S: Source + ?Sized>(
 const ZIP_END: usize = 22;
 const ZIP_HEADER: u64 = 46;
 
-/// Whether a file ends as a zip archive does: an end record where tools look
-/// for one (within the longest comment of the end), listing at least one entry
-/// in a directory that is where the record puts it. Offsets count from the
+/// Where the end record of a file that ends as a zip archive does starts: a
+/// record where tools look for one (within the longest comment of the end),
+/// listing at least one entry in a directory that is where it puts it. Offsets count from the
 /// start of the file or of the archive, so the directory is looked for right
 /// before the end record, where encoders write it, and at the offset stated.
 /// The signature alone is four bytes that any binary can hold, and programs
 /// that read zip files do.
-fn ends_as_zip<S: Source + ?Sized>(src: &S, size: u64) -> bool {
+pub(crate) fn zip_end<S: Source + ?Sized>(src: &S, size: u64) -> Option<u64> {
     let n = size.min(ZIP_END as u64 + u64::from(u16::MAX));
     if n < ZIP_END as u64 + ZIP_HEADER {
-        return false;
+        return None;
     }
-    let Ok(tail) = src.range(size - n, n) else {
-        return false;
-    };
+    let tail = src.range(size - n, n).ok()?;
     // Text holds no such byte, so this is all it costs.
     if !tail.contains(&5) {
-        return false;
+        return None;
     }
-    (0..=tail.len() - ZIP_END).rev().any(|i| {
-        tail[i..].starts_with(b"PK\x05\x06")
-            && zip_directory_exists(src, &tail[i..i + ZIP_END], size - n + i as u64)
-    })
+    let at = |i: usize| size - n + i as u64;
+    (0..=tail.len() - ZIP_END)
+        .rev()
+        .find(|&i| {
+            tail[i..].starts_with(b"PK\x05\x06")
+                && zip_directory_exists(src, &tail[i..i + ZIP_END], at(i))
+        })
+        .map(at)
 }
 
 /// Whether the end record `end`, found at `at`, points at a directory.

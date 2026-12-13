@@ -2,7 +2,7 @@
 //! Every use of the `zip` crate's API is in this module.
 
 use super::{ContainerError, Extractor, Flow, Hidden, MemberMeta, NotRead, Walk};
-use crate::classify::{Budgeted, Source};
+use crate::classify::{zip_end, Budgeted, Limits, Source};
 use std::cell::Cell;
 use std::io::BufReader;
 
@@ -150,6 +150,17 @@ fn prefix_len(src: &dyn Source, entries: &[Option<Entry>]) -> u64 {
     }
 }
 
+/// Whether the first `len` bytes of `src`, ahead of an archive, are text as far
+/// as classification sees. Without the archive the file would be scanned as
+/// text, so what is ahead of it is read whatever becomes of the archive.
+fn starts_as_text(src: &dyn Source, len: u64) -> bool {
+    let sniff = len.min(Limits::default().sniff as u64);
+    len > 0
+        && src
+            .range(0, sniff)
+            .is_ok_and(|head| crate::scanner::classify_member("", &head, len).is_text())
+}
+
 /// Bytes from `from`, the end of the prefix, to the central directory that no
 /// entry covers (an entry the central directory does not list, such as
 /// one hidden by a later entry of the same name, anything between entries
@@ -268,12 +279,21 @@ impl Extractor for Zip {
             .or_else(|_| open(zip::read::ArchiveOffset::Detect));
         let mut zip = match opened {
             Ok(z) if !over.get() => z,
-            _ if over.get() => {
-                return Err(ContainerError(format!(
-                    "zip central directory not read within {DIRECTORY_MAX} bytes"
-                )))
+            _ => {
+                let why = if over.get() {
+                    format!("zip central directory not read within {DIRECTORY_MAX} bytes")
+                } else {
+                    "zip central directory unreadable".into()
+                };
+                // Where the archive starts is not known, so a text prefix is
+                // read up to the end record.
+                let end = zip_end(src, size).unwrap_or(0);
+                if starts_as_text(src, end) {
+                    left.set(u64::MAX);
+                    walk.prefix(&mut Budgeted::new(src, end, &left, &over));
+                }
+                return Err(ContainerError(why));
             }
-            _ => return Err(ContainerError("zip central directory unreadable".into())),
         };
         // Member data is bounded by the walk (bytes produced, ratio,
         // deadline), not by this reader.
@@ -357,6 +377,16 @@ impl Extractor for Zip {
             + comments
             + archive_comment
             + u64::from(prefix > 0);
+        // A binary prefix comes last, so that a large program takes no budget
+        // from the members; a text one first, so that they take none from it.
+        let text_first = starts_as_text(src, prefix);
+        if text_first {
+            to_offer -= 1;
+            if walk.prefix(&mut Budgeted::new(src, prefix, &left, &over)) == Flow::Stop {
+                walk.rest(to_offer);
+                return Ok(());
+            }
+        }
         for (i, entry) in entries.iter().enumerate() {
             if is_member(entry) {
                 to_offer -= 1;
@@ -425,8 +455,7 @@ impl Extractor for Zip {
                 return Ok(());
             }
         }
-        // Last, so that a large one takes no budget from the members.
-        if prefix > 0 {
+        if prefix > 0 && !text_first {
             walk.prefix(&mut Budgeted::new(src, prefix, &left, &over));
         }
         Ok(())

@@ -753,10 +753,10 @@ impl RiskGrep {
     /// input is scanned as text, including bytes a file of that kind would
     /// skip as binary of unknown format. Input that starts like an archive,
     /// a database, or a compressed stream, or ends as a zip archive does, is
-    /// scanned as bytes too, since its
-    /// members are not read, and is reported `unscanned` with the format's
-    /// name, so that a gate which treats `unscanned` as an error does not
-    /// take the word `scanned` to mean that the members were read.
+    /// scanned as bytes too, since its members are not read, and is reported
+    /// `unscanned` with the format's name, so that a gate which treats
+    /// `unscanned` as an error does not take the word `scanned` to mean that
+    /// the members were read.
     pub fn scan_bytes(&mut self, name: &str, bytes: &[u8]) -> Report {
         let head = &bytes[..bytes.len().min(self.cfg.limits.sniff)];
         let size = bytes.len() as u64;
