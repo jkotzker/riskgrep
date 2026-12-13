@@ -8,6 +8,11 @@ All notable changes to RiskGrep are recorded here. The format follows [Keep a Ch
 
 - Upgraded the YARA-X engine from 1.23.0 to 1.25.0. Detection results and scores are unchanged on the evaluation corpus (`cargo xtask eval`). The `git pre-commit` hook is faster on commits with many files, because scanners now share compiled regular expressions; reading an archive or scanning one large file is somewhat slower, within the latency targets. YARA-X 1.24.0 and 1.25.0 also fix matching bugs and limit expression nesting to 100 levels, which can affect custom rulesets; see the [YARA-X release notes](https://github.com/VirusTotal/yara-x/releases). The upgrade removes the unmaintained `bincode` crate (RUSTSEC-2025-0141).
 - `Cargo.lock` moves to `wasmtime` 48.0.11 (from 48.0.8), `serde_json` 1.0.157 (from 1.0.154), and `rustix` 1.1.6 (from 1.1.5), which fix 26 RustSec advisories published between 2026-10-27 and 2026-12-06. No way to reach any of them through RiskGrep was found: they need `wasmtime` features or settings RiskGrep does not use, or WebAssembly other than what YARA-X generates from rules; `serde_json`'s `raw_value` feature, which is off, or maps with boolean keys; and calls to `rustix`'s extended-attribute functions. Installing with `--locked` now gets these versions; installing without it already resolves to them or newer. Detection and scores are unchanged (`cargo xtask eval`).
+- Upgraded brush-parser, which reads shell commands for the agent hook, from 0.4.0 to 0.5.0. `((cat x) )` and `( ( cat x ) )` are now read as the nested subshells they are, so they are no longer reported unresolved when everything in them is known.
+
+### Fixed
+
+- The Claude Code hook missed files named by a zero-padded number range: `cat f{01..03}.txt` was looked up as `f1.txt`, `f2.txt`, and `f3.txt`, so `f01.txt` to `f03.txt` were not scanned and the command got no decision. The padded names are now scanned, and the unpadded ones too, because bash before 4.0 (macOS's `/bin/bash`) drops the padding.
 
 ## [1.4.0] – 2026-12-01
 
