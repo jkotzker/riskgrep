@@ -9,7 +9,9 @@
 //! here must ask, which only a JSON decision does reliably.
 
 use riskgrep_claude::bash::bash_targets_within;
-use riskgrep_claude::decide::{decide, decide_names, decide_offering, error_decision, Decision};
+use riskgrep_claude::decide::{
+    decide, decide_names, decide_offering, error_decision, findings_decide, Decision,
+};
 use riskgrep_claude::input::{self, HookInput};
 use riskgrep_claude::mcp;
 use riskgrep_claude::resolve;
@@ -250,15 +252,16 @@ fn work(
     let names = job.names();
     let show_root = root.clone();
     let show_bin = OnceCell::new();
-    match scan_within(cfg, root, cwd, job, deadline) {
+    let lines = input::requested_lines(hook);
+    let decides = {
+        let cc = cc.clone();
+        move |r: &Report| findings_decide(r, unresolved, &cc, lines)
+    };
+    match scan_within(cfg, root, cwd, job, deadline, decides) {
         Ok(report) if names => decide_names(&report, &cc),
-        Ok(report) => decide_offering(
-            &report,
-            unresolved,
-            &cc,
-            input::requested_lines(hook),
-            &|target| masked_view_for(target, VERSION, show_root.as_deref(), deadline, &show_bin),
-        ),
+        Ok(report) => decide_offering(&report, unresolved, &cc, lines, &|target| {
+            masked_view_for(target, VERSION, show_root.as_deref(), deadline, &show_bin)
+        }),
         Err(reason) => error_decision(cc.on_error, &reason),
     }
 }
