@@ -59,6 +59,7 @@ rule keepass_xml_key_file {
   meta:
     category = "secret"
     weight = 85
+    unmaskable = true
   strings:
     $hdr = /<KeyFile>[ \t\r\n]*<Meta>[ \t\r\n]*<Version>[ \t\r\n]*[12]\.[0-9]+[ \t\r\n]*<\/Version>[ \t\r\n]*<\/Meta>[ \t\r\n]*<Key>[ \t\r\n]*<Data[ >]/
   condition:

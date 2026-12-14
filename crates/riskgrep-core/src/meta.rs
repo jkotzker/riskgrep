@@ -118,6 +118,11 @@ pub struct RuleMeta {
     /// ([`crate::suppress::Baseline::create`]).
     #[serde(default)]
     pub low_entropy: bool,
+    /// Meta `unmaskable = true`: the rule's locations do not cover the
+    /// secrets it stands for (a header row, a layout, or one of several
+    /// values), so [`crate::show`] refuses a file the rule matches.
+    #[serde(default)]
+    pub unmaskable: bool,
 }
 
 struct Raw<'a> {
@@ -275,6 +280,7 @@ impl RuleMeta {
             line_complete: raw.boolean("line_complete")?.unwrap_or(false),
             path_allowlist: raw.boolean("path_allowlist")?.unwrap_or(false),
             low_entropy: raw.boolean("low_entropy")?.unwrap_or(false),
+            unmaskable: raw.boolean("unmaskable")?.unwrap_or(false),
         })
     }
 
