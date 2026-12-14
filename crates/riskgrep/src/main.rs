@@ -71,6 +71,7 @@ pub fn stdout_result<T>(r: std::io::Result<T>) -> Result<T, CliError> {
 }
 
 fn main() {
+    riskgrep_core::pdf::use_helper("riskgrep-pdf-reader");
     std::process::exit(start(cli::parse()));
 }
 

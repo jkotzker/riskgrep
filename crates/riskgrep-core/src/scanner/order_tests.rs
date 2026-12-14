@@ -402,3 +402,124 @@ fn a_call_with_time_reports_what_a_scan_does() {
     let call = scanner().scan_files(&paths, Some(call));
     assert_eq!(alone, call);
 }
+
+/// A document whose reader, a script, finds one page with this text in it.
+const PDF: &[u8] = b"%PDF-1.7\n";
+
+fn use_script() {
+    static HELPER: OnceLock<TempDir> = OnceLock::new();
+    HELPER.get_or_init(|| {
+        use std::os::unix::fs::PermissionsExt;
+        let page = split_key(40);
+        let octal = |b: &[u8]| b.iter().map(|b| format!("\\{b:03o}")).collect::<String>();
+        let mut answer = crate::pdf::GREETING.to_vec();
+        answer.extend(b"N\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0T\0");
+        answer.extend((page.len() as u32).to_le_bytes());
+        answer.extend(page.as_bytes());
+        answer.push(b'D');
+        let d = tempfile::tempdir().unwrap();
+        let script = d.path().join("helper");
+        let body = format!("#!/bin/sh\nprintf '{}'\n", octal(&answer));
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::pdf::use_helper_at(&script);
+        d
+    });
+}
+
+/// Documents come after everything else, the views of late archives included,
+/// and the members of each are scanned before the next document is read.
+#[test]
+fn documents_are_read_after_everything_else() {
+    use_script();
+    let files = [
+        ("a.pdf", PDF.to_vec()),
+        (
+            "b.zip",
+            zip_of(&[
+                ("b1.pdf", PDF.to_vec()),
+                ("b2.pdf", PDF.to_vec()),
+                ("b3.txt", text(DASH)),
+            ]),
+        ),
+        (
+            "c.txt",
+            behind(
+                PLAIN,
+                &[("c1.pdf", PDF.to_vec()), ("c2.txt", text(&split_key(41)))],
+            ),
+        ),
+        ("z.ini", text(&key(42))),
+    ];
+    let order = [
+        "b.zip!/b3.txt",
+        "c.txt",
+        "z.ini",
+        "b.zip!/b3.txt+",
+        "c.txt!/c2.txt",
+        "c.txt!/c2.txt+",
+        "a.pdf!/page/1",
+        "b.zip!/b1.pdf!/page/1",
+        "b.zip!/b2.pdf!/page/1",
+        "c.txt!/c1.pdf!/page/1",
+        "a.pdf!/page/1+",
+        "b.zip!/b1.pdf!/page/1+",
+        "b.zip!/b2.pdf!/page/1+",
+        "c.txt!/c1.pdf!/page/1+",
+    ];
+    let (early, last, scans) = call(&files, secs(500));
+    assert_eq!(scans, order);
+    let timeout = TargetStatus::Unscanned {
+        reason: "timeout".into(),
+    };
+    assert_eq!(early.targets[0].status, timeout);
+    assert!(partial(&early.targets[1]) && partial(&early.targets[2]));
+    for t in &last.targets {
+        assert_eq!(t.status, TargetStatus::Scanned, "{}", t.target);
+        assert!(secret(t) >= 80.0, "{}", t.target);
+    }
+    // Time ends after the second document: what was found before stays.
+    let (_, last, scans) = call(&files, secs(50));
+    assert_eq!(scans, order[..8]);
+    assert!(partial(&last.targets[0]) && partial(&last.targets[1]));
+    assert!(secret(&last.targets[2]) >= 80.0 && partial(&last.targets[2]));
+    // Without a deadline to share, the result is the same.
+    let d = tempfile::tempdir().unwrap();
+    let paths: Vec<PathBuf> = files.iter().map(|(n, _)| d.path().join(n)).collect();
+    for (p, (_, data)) in paths.iter().zip(&files) {
+        fs::write(p, data).unwrap();
+    }
+    let alone = scanner().scan_paths(&paths);
+    let call = call(&files, secs(500)).1;
+    for (a, b) in alone.targets.iter().zip(&call.targets) {
+        assert_eq!((&a.status, &a.evidence), (&b.status, &b.evidence));
+    }
+}
+
+/// The documents in archives are held until their turn, so only as many as
+/// [`HELD_MAX`] allows. Those of the other archives are not read, and it is
+/// said so.
+#[test]
+fn documents_in_archives_are_held_up_to_a_size() {
+    use_script();
+    let pdf = [PDF, &vec![b' '; HELD_MAX as usize / 2]].concat();
+    let names = ["a.zip", "b.zip", "c.zip", "d.zip"];
+    let files = names.map(|n| {
+        let members = [("in.pdf", pdf.clone()), ("in.txt", text(&key(50)))];
+        (n, zip_of(&members))
+    });
+    let (_, last, _) = call(&files, secs(500));
+    let released = TargetStatus::Partial {
+        not_read: "member 1 not read (the call's memory limit)".into(),
+    };
+    let whole = last
+        .targets
+        .iter()
+        .filter(|t| t.status == TargetStatus::Scanned);
+    assert_eq!(whole.count(), 1);
+    assert_eq!(last.targets[0].status, TargetStatus::Scanned);
+    for t in &last.targets[1..] {
+        assert_eq!(t.status, released);
+        assert!(secret(t) >= 80.0);
+    }
+}

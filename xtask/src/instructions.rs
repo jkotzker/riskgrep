@@ -1,8 +1,8 @@
 //! `cargo xtask instructions`: instruction counts of the benchmark cases.
 //!
-//! Runs every case of `cargo xtask bench` (the same fixtures, isolated HOME,
-//! and warm rules bundle) under an instruction counter, and compares the
-//! smallest count of each case with
+//! Runs every case of `cargo xtask bench` but [`bench::NOT_COUNTED`] (the same
+//! fixtures, isolated HOME, and warm rules bundle) under an instruction
+//! counter, and compares the smallest count of each case with
 //! `bench/instructions-<os>-<arch>-<counter>.json`. Instruction counts depend
 //! far less on what else the machine is doing than wall-clock time does, so
 //! this answers "did this change make it slower?"; whether it is fast enough
@@ -388,7 +388,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     );
 
     let mut counts: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-    for case in &p.cases {
+    let counted = |c: &&CaseSpec| !bench::NOT_COUNTED.contains(&c.name);
+    for case in p.cases.iter().filter(counted) {
         // One uncounted run first, as the wall-clock benchmark warms up.
         p.bench.check_case(case)?;
         let mut v = Vec::with_capacity(runs as usize);
@@ -610,6 +611,7 @@ mod tests {
         let b: BTreeMap<String, u64> =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let mut ours: Vec<&str> = bench::CASE_NAMES.to_vec();
+        ours.retain(|name| !bench::NOT_COUNTED.contains(name));
         ours.sort();
         assert_eq!(b.keys().map(String::as_str).collect::<Vec<_>>(), ours);
         assert!(b.values().all(|n| *n > 0));

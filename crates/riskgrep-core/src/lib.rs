@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod meta;
 pub mod model;
 pub mod paths;
+pub mod pdf;
 pub mod post;
 pub mod prune;
 pub mod repo;
