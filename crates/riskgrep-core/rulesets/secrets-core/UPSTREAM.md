@@ -45,6 +45,8 @@ cargo xtask convert-gitleaks --config xtask/upstream/gitleaks.toml --tag v8.30.1
 
 A rule is "fixed provider prefix" when every match of its secret starts with a literal of at least 3 bytes (for example `ghp_`). `private-key` and `pkcs12-file` are private keys; ids starting `generic` are generic; the rest are "provider context" (a provider name near a value). `pkcs12-file` is in family `pkcs12` with cap 90, shared with `pkcs12_keystore` in `keystores.yar`; `generic-api-key` is in family `credential_assignment` with cap 80, shared with the rules in `config.yar`.
 
+Marked `unmaskable = true`, because a match names only some of the values it covers, so `riskgrep show` refuses a file the rule matches: `kubernetes-secret-yaml`.
+
 ## Local changes
 
 Applied by the converter (`LOCAL_CHANGES` in `xtask/src/convert.rs`) before translation; the weight replaces the rule's class weight.

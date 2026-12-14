@@ -39,6 +39,11 @@ const FAMILIES: &[(&str, &str, u32)] = &[
     ("generic-api-key", "credential_assignment", 80),
 ];
 
+/// Rules that locate only some of the values they match, so `riskgrep show`
+/// refuses a file they match (rule meta `unmaskable`): one match of
+/// `kubernetes-secret-yaml` names one entry of a `data` mapping.
+const UNMASKABLE: &[&str] = &["kubernetes-secret-yaml"];
+
 /// A local change to one upstream rule: its regex has `find` replaced by
 /// `replace` (exactly once; an upstream regex without `find` is an error, so
 /// a changed upstream rule gets reviewed), and its weight is set.
@@ -1142,6 +1147,9 @@ fn generate(config: &[u8], tag: &str) -> Result<Generated, String> {
                 meta.push(format!("family = {}", yara_str(fam)));
                 meta.push(format!("family_cap = {cap}"));
             }
+            if UNMASKABLE.contains(&r.id.as_str()) {
+                meta.push("unmaskable = true".into());
+            }
             let mut strings: Vec<String> = Vec::new();
             if let Some(re) = emitted {
                 let mut post = vec!["span"];
@@ -1362,6 +1370,20 @@ fn upstream_md(
          `generic-api-key` is in family `credential_assignment` with cap 80, shared with the rules in `config.yar`.\n"
     )
     .unwrap();
+
+    let unmaskable: Vec<String> = UNMASKABLE
+        .iter()
+        .filter(|id| cfg.rules.iter().any(|r| r.id == **id))
+        .map(|id| format!("`{id}`"))
+        .collect();
+    if !unmaskable.is_empty() {
+        writeln!(
+            s,
+            "Marked `unmaskable = true`, because a match names only some of the values it covers, so `riskgrep show` refuses a file the rule matches: {}.\n",
+            unmaskable.join(", ")
+        )
+        .unwrap();
+    }
 
     writeln!(s, "## Local changes\n").unwrap();
     let applied: Vec<&LocalChange> = LOCAL_CHANGES

@@ -8,6 +8,7 @@ rule pkcs12_keystore {
   meta:
     category = "secret"
     weight = 90
+    unmaskable = true
     family = "pkcs12"
     family_cap = 90
   strings:
@@ -28,6 +29,7 @@ rule der_key_file {
   meta:
     category = "secret"
     weight = 90
+    unmaskable = true
   strings:
     $hdr = { 30 ( 0? | 1? | 2? | 3? | 4? | 5? | 6? | 7? | 81 ?? | 82 ?? ?? ) 02 01 ( 00 ( 02 | 30 ) | 01 ( 04 | 30 ) ) }
   condition:

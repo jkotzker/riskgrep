@@ -15,8 +15,10 @@
 //!
 //! Everything that prevents that guarantee is a [`Refusal`]: the file is
 //! larger than `[show] max_bytes`, a scan errors, times out, or reads only
-//! part of the content, a step panics, or a rule matched the content without a location
-//! (path rules, which describe the file's name, are not content). A text
+//! part of the content, a step panics, a rule matched the content without a location
+//! (path rules, which describe the file's name, are not content), or a rule
+//! marked `unmaskable` matched, one whose locations do not cover its secrets
+//! (a password export located by its header row). A text
 //! file no rule matched in its content is refused too: there is nothing to
 //! mask, and the command is not a way to read ordinary files. A refusal
 //! carries a reason and never file content. Formats read by structure
@@ -513,6 +515,12 @@ fn spans_of(
     path_rules: &HashSet<String>,
     len: usize,
 ) -> Result<Vec<Span>, Refusal> {
+    if let Some(e) = evidence.iter().find(|e| rg.unmaskable(&e.rule)) {
+        return refuse(format!(
+            "rule {} does not locate every secret in what it matches",
+            e.rule
+        ));
+    }
     let mut spans = Vec::new();
     for e in evidence {
         if !e.shape.is_empty() {

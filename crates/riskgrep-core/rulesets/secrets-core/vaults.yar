@@ -11,6 +11,7 @@ rule keepass_database {
   meta:
     category = "secret"
     weight = 85
+    unmaskable = true
   strings:
     $hdr = { 03 D9 A2 9A ( 65 | 67 ) FB 4B B5 }
   condition:
@@ -22,6 +23,7 @@ rule macos_keychain_file {
   meta:
     category = "secret"
     weight = 85
+    unmaskable = true
   strings:
     $hdr = { 6B 79 63 68 00 01 00 00 }
   condition:
@@ -43,6 +45,7 @@ rule password_safe_database {
   meta:
     category = "secret"
     weight = 85
+    unmaskable = true
   strings:
     $hdr = { 50 57 53 33 }
   condition:
@@ -59,6 +62,7 @@ rule keepass_xml_key_file {
   meta:
     category = "secret"
     weight = 85
+    unmaskable = true
   strings:
     $hdr = /<KeyFile>[ \t\r\n]*<Meta>[ \t\r\n]*<Version>[ \t\r\n]*[12]\.[0-9]+[ \t\r\n]*<\/Version>[ \t\r\n]*<\/Meta>[ \t\r\n]*<Key>[ \t\r\n]*<Data[ >]/
   condition:

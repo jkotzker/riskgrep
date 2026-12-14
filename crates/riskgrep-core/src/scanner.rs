@@ -1454,6 +1454,17 @@ impl RiskGrep {
         }
     }
 
+    /// Whether rule `rule` is marked `unmaskable`
+    /// ([`crate::meta::RuleMeta::unmaskable`]).
+    pub(crate) fn unmaskable(&self, rule: &str) -> bool {
+        match &self.meta {
+            MetaState::Loaded(sm) => (sm.keys.get(rule))
+                .and_then(|k| sm.meta.get(k))
+                .is_some_and(|m| m.unmaskable),
+            _ => false,
+        }
+    }
+
     /// Every rule that scores in this scanner, keyed `namespace:rule` (the
     /// namespace is the ruleset id), in key order, with weight overrides
     /// applied: the enabled rulesets' rules in the scored categories. Path

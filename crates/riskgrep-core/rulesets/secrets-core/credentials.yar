@@ -5,7 +5,8 @@
 //
 // Header rows of the exports are matched at offset 0 and need at least one
 // data line after them, so an empty import template is not flagged. Evidence
-// locations are the structural lines, never the credentials.
+// locations are the structural lines, never the credentials, so the export
+// rules are `unmaskable`: `riskgrep show` refuses a file they match.
 
 // ---- one-time-password seeds -------------------------------------------------
 // An `otpauth` URI with a base32 `secret` parameter (Key URI Format, as
@@ -53,6 +54,7 @@ rule lastpass_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?url,username,password,(totp,)?extra,name,grouping,fav\r?\n[^\r\n]/ nocase
   condition:
@@ -67,6 +69,7 @@ rule chrome_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?name,url,username,password(,note)?\r?\n[^\r\n]/ nocase
   condition:
@@ -80,6 +83,7 @@ rule apple_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?title,url,username,password,notes(,otpauth)?\r?\n[^\r\n]/ nocase
   condition:
@@ -93,6 +97,7 @@ rule bitwarden_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?(folder,favorite|collections),type,name,notes,fields,(reprompt,)?login_uri,login_username,login_password,login_totp\r?\n[^\r\n]/ nocase
   condition:
@@ -106,6 +111,7 @@ rule bitwarden_json_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /"encrypted"[ \t\r\n]*:[ \t\r\n]*false/
     $items = /"items"[ \t\r\n]*:[ \t\r\n]*\[/
@@ -126,6 +132,7 @@ rule onepassword_json_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /\{[ \t\r\n]*"accounts"[ \t\r\n]*:[ \t\r\n]*\[[ \t\r\n]*\{[ \t\r\n]*"attrs"/
     $vaults = /"vaults"[ \t\r\n]*:/
@@ -194,6 +201,7 @@ rule onepassword_1pif_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /\*\*\*5642bee8-a5ff-11dc-8314-0800200c9a66\*\*\*/
     $pw_field = /"designation"[ \t]*:[ \t]*"password"/
@@ -212,6 +220,7 @@ rule firefox_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?"?url"?,"?username"?,"?password"?,"?httpRealm"?,"?formActionOrigin"?,"?guid"?,"?timeCreated"?,"?timeLastUsed"?,"?timePasswordChanged"?\r?\n[^\r\n]/
   condition:
@@ -228,6 +237,7 @@ rule keepass_xml_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /<KeePassFile[ \t\r\n>]/
     $pw = /<Key>Password<\/Key>[ \t\r\n]*<Value[^>]*>[^<]/
@@ -241,6 +251,7 @@ rule keepass_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?"?Account"?,"?Login Name"?,"?Password"?,"?Web Site"?,"?Comments"?\r?\n[^\r\n]/
   condition:
@@ -257,6 +268,7 @@ rule keepassxc_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?"?Group"?,"?Title"?,"?Username"?,"?Password"?,"?URL"?,"?Notes"?(,"?TOTP"?,"?Icon"?,"?Last Modified"?,"?Created"?)?\r?\n[^\r\n]/
   condition:
@@ -271,6 +283,7 @@ rule dashlane_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?username,username2,username3,title,password,note,url,category,otp(Secret|Url)\r?\n[^\r\n]/
   condition:
@@ -283,6 +296,7 @@ rule dashlane_json_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /"AUTHENTIFIANT"[ \t\r\n]*:[ \t\r\n]*\[/
     $pw = /"password"[ \t\r\n]*:[ \t\r\n]*"[^"]/
@@ -299,6 +313,7 @@ rule keeper_json_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /"records"[ \t\r\n]*:[ \t\r\n]*\[/
     $login = /"login"[ \t\r\n]*:[ \t\r\n]*"/
@@ -317,6 +332,7 @@ rule protonpass_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?(type,)?name,url,(autofillUrls,)?email,username,password,note,totp,createTime,modifyTime,vault\r?\n[^\r\n]/
   condition:
@@ -331,6 +347,7 @@ rule protonpass_json_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /"encrypted"[ \t\r\n]*:[ \t\r\n]*false/
     $vaults = /"vaults"[ \t\r\n]*:[ \t\r\n]*\{/
