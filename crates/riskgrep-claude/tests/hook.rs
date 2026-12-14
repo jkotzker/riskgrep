@@ -1953,6 +1953,23 @@ fn read_range_in_a_utf16_file() {
 }
 
 #[test]
+fn read_range_in_a_file_with_an_invisible_character_in_a_key() {
+    // Only the normalized view shows the key; its line is the file's.
+    let e = Env::new();
+    let line = aws_line(18);
+    let at = line.find("AKIA").unwrap() + 10;
+    let line = format!("{}\u{ad}{}", &line[..at], &line[at..]);
+    let text = numbered(30, &[(3, "a \u{2014} b\u{200b}".into()), (10, line)]);
+    let f = e.write("notes.txt", text.as_bytes());
+    let (d, reason) = read_decision(&e, &f, None, None);
+    assert_eq!(d, "deny");
+    assert!(reason.contains(") on line 10."), "{reason}");
+    assert_eq!(read_decision(&e, &f, Some(1), Some(8)).0, "none");
+    assert_eq!(read_decision(&e, &f, Some(1), Some(9)).0, "deny");
+    assert_eq!(read_decision(&e, &f, Some(12), None).0, "none");
+}
+
+#[test]
 fn no_partial_read_for_utf16_be_text() {
     // Claude Code reads UTF-16 BE as bytes and splits lines at 0x0A bytes,
     // which a code unit other than LF can hold, so its lines are not used.

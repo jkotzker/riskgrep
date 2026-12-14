@@ -8,9 +8,10 @@
 use crate::bundle::{self, Sidecar};
 use crate::cache::{Cache, ContainerRow, Entry, StatKey};
 use crate::classify::{self, Content, FileClass, Known, Source, Tail};
+use crate::clock;
 use crate::config::{self, Config};
 use crate::container::{self, Cause, Extracted, Extractor, Unread};
-use crate::engine::{Engine, ScanError};
+use crate::engine::{Engine, Scan, ScanError};
 use crate::meta::RuleMeta;
 use crate::model::{
     Category, ContainerReport, Evidence, MemberReport, Report, TargetReport, TargetStatus,
@@ -19,6 +20,7 @@ use crate::repo::SearchEnv;
 use crate::ruleset::{builtin_manifests, BuiltinManifest, Ruleset};
 use crate::score::{score_container, score_target};
 use crate::suppress::{self, Baseline};
+use crate::text_view::{self, Missing};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -44,6 +46,8 @@ pub enum Stage {
     Load,
     /// The rules run over the target's content, or over a member's.
     Scan,
+    /// They run over the normalized view of it ([`crate::text_view`]).
+    View,
     /// Its evidence is suppressed and scored.
     Score,
     /// [`crate::show`] masks its text.
@@ -90,6 +94,10 @@ struct ScoringMeta {
     keys: HashMap<String, String>,
 }
 
+/// No longer time budget is honoured; keeps deadline arithmetic far from
+/// overflow.
+const BUDGET_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
 enum MetaState {
     NotLoaded,
     Loaded(ScoringMeta),
@@ -125,8 +133,6 @@ pub struct RiskGrep {
     roots: RefCell<HashMap<PathBuf, Option<PathBuf>>>,
     /// [`Config::path_allowlist_applies`].
     allowlist: bool,
-    /// See [`RiskGrep::stop_reading_at`].
-    until: Option<Instant>,
 }
 
 /// A target before suppression and scoring.
@@ -292,6 +298,40 @@ struct Walked {
     /// time budget. Loading the rules between the walk and the scans is not
     /// counted.
     spent: Duration,
+}
+
+/// A target scanned as stored. The views of its texts ([`text_view`]) may
+/// still be to scan.
+struct Started {
+    p: Pending,
+    /// One for the content, or one for each member of a container, in order.
+    texts: Vec<Result<text_view::Stored, Cause>>,
+}
+
+impl Started {
+    fn waits(&self) -> bool {
+        self.texts.iter().flatten().any(text_view::Stored::waits)
+    }
+}
+
+/// What a scan of several files on one deadline tells its caller on the way
+/// ([`RiskGrep::scan_call`]).
+#[cfg_attr(not(feature = "agent"), allow(dead_code))]
+pub(crate) enum Progress {
+    /// Every file is scanned as stored, and some of their texts have a view
+    /// still to be scanned. They are `partial` for now.
+    Stored(Report),
+    /// The target at this index of that report, with its views.
+    Viewed(usize, Box<TargetReport>),
+}
+
+/// The deadline that the files of one tool call share.
+pub(crate) struct Call<'t> {
+    /// No more matches of a stored text are checked after this, so that the
+    /// report of them is done in time.
+    pub(crate) until: Instant,
+    /// Takes the call's progress and returns when its views must end.
+    pub(crate) tell: &'t mut dyn FnMut(Progress) -> Instant,
 }
 
 enum Step {
@@ -537,6 +577,11 @@ fn place_tail(evidence: &mut [Evidence], tail: Tail) {
     }
 }
 
+/// The path the rules see for a member of a container.
+fn member_path(p: &Pending, m: &container::Member) -> String {
+    format!("{}!/{}", p.path_ext, m.path)
+}
+
 fn new_scanner<'r>(engine: &'r Engine, cfg: &Config) -> yara_x::Scanner<'r> {
     let mut s = yara_x::Scanner::new(engine.rules());
     s.set_timeout(cfg.limits.time_budget);
@@ -716,15 +761,7 @@ impl RiskGrep {
             search: SearchEnv::from_env(),
             roots: RefCell::new(HashMap::new()),
             allowlist,
-            until: None,
         })
-    }
-
-    /// Read no archive, database, or document past `until`, whatever is left of
-    /// its own time budget: the caller needs an answer for all of its files by
-    /// then.
-    pub fn stop_reading_at(&mut self, until: Instant) {
-        self.until = Some(until);
     }
 
     /// The path the rules see (the `path` global) for the canonical path
@@ -777,6 +814,18 @@ impl RiskGrep {
     /// walks do not, ignore `.gitignore`, and stop at `limits.walk_files`
     /// (the directory is then reported unscanned).
     pub fn scan_paths(&mut self, paths: &[PathBuf]) -> Report {
+        self.scan_files(paths, None)
+    }
+
+    /// [`RiskGrep::scan_paths`] for files that share one deadline, as those of
+    /// one tool call do: no view is scanned until every file has been scanned
+    /// as stored and `call.tell` has the report of that.
+    #[cfg(feature = "agent")]
+    pub(crate) fn scan_call(&mut self, paths: &[PathBuf], call: Call) -> Report {
+        self.scan_files(paths, Some(call))
+    }
+
+    fn scan_files(&mut self, paths: &[PathBuf], call: Option<Call>) -> Report {
         let jobs = self.expand(paths);
         let mut raws = Vec::with_capacity(jobs.len());
         let mut jobs = jobs.into_iter();
@@ -790,6 +839,7 @@ impl RiskGrep {
                 }
             }
         }
+        let mut waiting: Vec<(usize, Started)> = Vec::new();
         if let Some(p) = first {
             self.load_engine();
             let engine = match &self.engine {
@@ -797,16 +847,73 @@ impl RiskGrep {
                 _ => None,
             };
             let mut scanner = engine.map(|e| new_scanner(e, &self.cfg));
-            raws.push(self.finish_contained(engine, &mut scanner, p));
+            let until = call.as_ref().map(|c| c.until);
+            let mut finish = |p: Pending, at: usize| {
+                let (Some(engine), Some(_)) = (engine, until) else {
+                    return self.finish_contained(engine, &mut scanner, p);
+                };
+                let target = p.target.clone();
+                let scanner = scanner.get_or_insert_with(|| new_scanner(engine, &self.cfg));
+                let step = contained(|| {
+                    announce(Stage::Scan, &p.target);
+                    let started = self.start(engine, scanner, p, until);
+                    let raw = if started.waits() {
+                        self.without_views(&started, Missing::Timeout)
+                    } else {
+                        self.complete(engine, scanner, &started, None)
+                    };
+                    (raw, started)
+                });
+                match step {
+                    Some((raw, started)) => {
+                        if started.waits() {
+                            waiting.push((at, started));
+                        }
+                        raw
+                    }
+                    None => {
+                        *scanner = new_scanner(engine, &self.cfg);
+                        panicked(target)
+                    }
+                }
+            };
+            raws.push(finish(p, raws.len()));
             for job in jobs {
                 let raw = match self.prepare(job) {
                     Step::Done(r) => r,
-                    Step::Scan(p) => self.finish_contained(engine, &mut scanner, *p),
+                    Step::Scan(p) => finish(*p, raws.len()),
                 };
                 raws.push(raw);
             }
         }
-        let targets = self.finalize(raws);
+        let mut targets = self.finalize(raws);
+        if let (Some(Call { tell, .. }), false) = (call, waiting.is_empty()) {
+            let until = tell(Progress::Stored(self.report(targets.clone())));
+            if let EngineState::Loaded(engine) = &self.engine {
+                let mut scanner = new_scanner(engine, &self.cfg);
+                for (at, started) in waiting {
+                    // A panic in scoring what the views gave leaves what the
+                    // stored texts gave.
+                    let viewed = contained(|| {
+                        self.finalize_one(self.complete_contained(
+                            engine,
+                            &mut scanner,
+                            &started,
+                            Some(until),
+                        ))
+                    })
+                    .or_else(|| {
+                        contained(|| {
+                            self.finalize_one(self.without_views(&started, Missing::Panic))
+                        })
+                    });
+                    if let Some(target) = viewed {
+                        targets[at] = target;
+                        tell(Progress::Viewed(at, Box::new(targets[at].clone())));
+                    }
+                }
+            }
+        }
         self.report(targets)
     }
 
@@ -978,7 +1085,9 @@ impl RiskGrep {
     /// lines is dropped before scoring, unless the blob was only partly read
     /// (line numbers of its tail are unknown) or is not text (a key store or
     /// tensor file, whose offsets are not lines of a diff): then all evidence
-    /// is kept.
+    /// is kept. A blob that is `partial` only because its view was not scanned
+    /// ([`text_view`]), or because time ran out before all matches were
+    /// checked, was read whole, and keeps the filter.
     pub fn scan_blob(
         &mut self,
         name: &str,
@@ -988,7 +1097,7 @@ impl RiskGrep {
     ) -> TargetReport {
         let mut raw = self.contain(name, |g| g.prepare_blob(name, blob_id, bytes));
         if let Some(only) = only_lines {
-            if raw.text && !matches!(raw.status, TargetStatus::Partial { .. }) {
+            if raw.text && text_view::lines_known(&raw.status) {
                 keep_lines(&mut raw.evidence, only);
             }
         }
@@ -1242,8 +1351,7 @@ impl RiskGrep {
                     return hit(entry);
                 }
             }
-            let own = start + self.cfg.limits.time_budget;
-            let deadline = self.until.map_or(own, |until| until.min(own));
+            let deadline = start + self.cfg.limits.time_budget;
             let mut x = match &whole {
                 Some(b) => container::extract_named(
                     ext,
@@ -1353,17 +1461,151 @@ impl RiskGrep {
 
     /// Run the engine over pending content and record the result in the
     /// cache. `None` for the engine means the rules could not be loaded.
-    fn finish(&self, engine: Option<(&Engine, &mut yara_x::Scanner<'_>)>, p: Pending) -> Raw {
+    fn finish<'e>(
+        &self,
+        engine: Option<(&'e Engine, &mut yara_x::Scanner<'e>)>,
+        p: Pending,
+    ) -> Raw {
         let Some((engine, scanner)) = engine else {
             return Raw::status(p.target, unscanned("rule load failure"));
         };
-        if p.container.is_some() {
-            return self.finish_container(engine, scanner, p);
+        let started = self.start(engine, scanner, p, None);
+        self.complete_contained(engine, scanner, &started, None)
+    }
+
+    /// [`RiskGrep::complete`], with a panic outside a view's scan, such as in
+    /// placing what the views gave, costing only the views: the target is then
+    /// what its stored texts gave, and `partial`.
+    fn complete_contained<'e>(
+        &self,
+        engine: &'e Engine,
+        scanner: &mut yara_x::Scanner<'e>,
+        started: &Started,
+        until: Option<Instant>,
+    ) -> Raw {
+        contained(|| self.complete(engine, scanner, started, until)).unwrap_or_else(|| {
+            *scanner = new_scanner(engine, &self.cfg);
+            self.without_views(started, Missing::Panic)
+        })
+    }
+
+    /// Scan a target's content, or each member of a walked container, as
+    /// stored. Members are scanned in the time left before the container's
+    /// deadline. `until` is the end of the time that the target shares with
+    /// others, if it does: no more matches are checked after it.
+    fn start(
+        &self,
+        engine: &Engine,
+        scanner: &mut yara_x::Scanner<'_>,
+        p: Pending,
+        until: Option<Instant>,
+    ) -> Started {
+        let budget = self.cfg.limits.time_budget;
+        let spent = p.container.as_ref().map_or(Duration::ZERO, |w| w.spent);
+        let own = clock::now() + budget.saturating_sub(spent).min(BUDGET_MAX);
+        let limit = match until {
+            Some(until) if until < own => (until, "the call's time budget"),
+            _ => (own, "limits.time_budget_ms"),
+        };
+        let failed = |e| {
+            Cause::Scan(match e {
+                ScanError::Timeout => "timeout".into(),
+                ScanError::Yara(_) => "scan error".into(),
+            })
+        };
+        let texts = match &p.container {
+            None => {
+                let content = &p.content;
+                let text = p.text || content.decoded.is_some();
+                let (path, bytes) = (&p.path_ext, &content.bytes);
+                let scan = text_view::Stored::of(engine, scanner, path, bytes, text, limit);
+                vec![scan.map_err(failed)]
+            }
+            Some(w) => {
+                let member = |m: &container::Member| {
+                    let left = own.saturating_duration_since(clock::now());
+                    if left.is_zero() {
+                        return Err(Cause::Limit("limits.time_budget_ms".into()));
+                    }
+                    scanner.set_timeout(left);
+                    announce(Stage::Scan, &m.path);
+                    let path = member_path(&p, m);
+                    let text = m.text || m.content.decoded.is_some();
+                    let bytes = &m.content.bytes;
+                    text_view::Stored::of(engine, scanner, &path, bytes, text, limit)
+                        .map_err(failed)
+                };
+                w.extracted.members.iter().map(member).collect()
+            }
+        };
+        scanner.set_timeout(budget);
+        Started { p, texts }
+    }
+
+    /// Scan the views of a started target and settle it. The views have a
+    /// time budget of their own, as long as the one the stored texts had, and
+    /// end before `until` if the target shares a deadline with others. A view
+    /// whose scan panics is missing like one that ran out of time, and the
+    /// scanner is replaced.
+    fn complete<'e>(
+        &self,
+        engine: &'e Engine,
+        scanner: &mut yara_x::Scanner<'e>,
+        started: &Started,
+        until: Option<Instant>,
+    ) -> Raw {
+        let Started { p, texts } = started;
+        let own = clock::now() + self.cfg.limits.time_budget.min(BUDGET_MAX);
+        let until = until.map_or(own, |u| u.min(own));
+        let mut view = |text: &Result<text_view::Stored, Cause>, path: &str, content: &Content| {
+            let text = text.as_ref().map_err(Cause::clone)?;
+            let viewed = contained(|| {
+                let bytes = &content.bytes;
+                text.with_view(engine, scanner, path, bytes, until)
+            });
+            Ok(viewed.unwrap_or_else(|| {
+                *scanner = new_scanner(engine, &self.cfg);
+                text.without_view(Missing::Panic)
+            }))
+        };
+        let scans = match &p.container {
+            None => texts
+                .iter()
+                .map(|t| view(t, &p.path_ext, &p.content))
+                .collect(),
+            Some(w) => texts
+                .iter()
+                .zip(&w.extracted.members)
+                .map(|(t, m)| view(t, &member_path(p, m), &m.content))
+                .collect(),
+        };
+        scanner.set_timeout(self.cfg.limits.time_budget);
+        self.settle(p, scans)
+    }
+
+    /// A started target by its stored texts alone, its views being `missing`.
+    fn without_views(&self, started: &Started, missing: Missing) -> Raw {
+        let scans = started
+            .texts
+            .iter()
+            .map(|t| match t {
+                Ok(t) => Ok(t.without_view(missing)),
+                Err(cause) => Err(cause.clone()),
+            })
+            .collect();
+        self.settle(&started.p, scans)
+    }
+
+    /// The result of a target whose content, or whose members in order, gave
+    /// `scans`, recorded in the cache when all of it was scanned.
+    fn settle(&self, p: &Pending, mut scans: Vec<Result<Scan, Cause>>) -> Raw {
+        if let Some(w) = &p.container {
+            return self.settle_container(p, &w.extracted, scans);
         }
-        let scan = match engine.scan_content_checked(scanner, &p.path_ext, &p.content.bytes) {
+        let scan = match scans.pop().expect("one for the content") {
             Ok(scan) => scan,
-            Err(ScanError::Timeout) => return Raw::status(p.target, unscanned("timeout")),
-            Err(ScanError::Yara(_)) => return Raw::status(p.target, unscanned("scan error")),
+            Err(Cause::Scan(why)) => return Raw::status(p.target.clone(), unscanned(&why)),
+            Err(cause) => return Raw::status(p.target.clone(), unscanned(&cause.phrase())),
         };
         let (mut ev, engine_not_read) = (scan.evidence, scan.not_read);
         let allowlisted = scan.path_allowlisted;
@@ -1388,31 +1630,22 @@ impl RiskGrep {
             }
         }
         let read_failed = p.content.read_failed || engine_not_read.is_some();
-        let status = match p.content.partial.or(engine_not_read) {
+        let not_read = text_view::note_with(p.content.partial.clone(), engine_not_read);
+        let status = match not_read {
             Some(not_read) => TargetStatus::Partial { not_read },
             None => TargetStatus::Scanned,
         };
-        let mut raw = Raw::scanned(p.target, p.rel, status, ev, p.text);
+        let mut raw = Raw::scanned(p.target.clone(), p.rel.clone(), status, ev, p.text);
         raw.read_failed = read_failed;
         raw.path_allowlisted = allowlisted;
         raw
     }
 
-    /// Scan each member of a walked container under the time left before
-    /// its deadline, attribute the evidence to its member, and record the
-    /// result in the cache when the container was read whole.
-    fn finish_container(
-        &self,
-        engine: &Engine,
-        scanner: &mut yara_x::Scanner<'_>,
-        mut p: Pending,
-    ) -> Raw {
-        let Walked {
-            extracted: x,
-            spent,
-        } = *p.container.take().expect("container");
-        let deadline = Instant::now() + self.cfg.limits.time_budget.saturating_sub(spent);
-        let mut unread = x.unread;
+    /// [`RiskGrep::settle`] for a walked container: attribute the evidence of
+    /// each member to it, and record the result in the cache when the
+    /// container was read whole.
+    fn settle_container(&self, p: &Pending, x: &Extracted, scans: Vec<Result<Scan, Cause>>) -> Raw {
+        let mut unread = x.unread.clone();
         let mut ev_all: Vec<Evidence> = Vec::new();
         let mut scanned: Vec<u64> = Vec::new();
         // Paths of the members a path allowlist applied to.
@@ -1421,57 +1654,47 @@ impl RiskGrep {
         // container is then not cached, as a file of that content would not
         // be (the container's digest can be as guessable as the member's).
         let mut uncached = false;
-        for m in x.members {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let cause = if left.is_zero() {
-                Some(Cause::Limit("limits.time_budget_ms".into()))
-            } else {
-                scanner.set_timeout(left);
-                announce(Stage::Scan, &m.path);
-                let path = format!("{}!/{}", p.path_ext, m.path);
-                match engine.scan_content_checked(scanner, &path, &m.content.bytes) {
-                    Ok(scan) => {
-                        if scan.path_allowlisted {
-                            allowlisted.insert(m.path.clone());
-                        }
-                        let mut ev = scan.evidence;
-                        uncached |= mostly_low_entropy(&m.content.bytes, &ev);
-                        if let Some(note) = scan.not_read {
-                            unread.push(Unread {
-                                seq: m.seq,
-                                last: m.seq,
-                                path: Some(m.path.clone()),
-                                cause: Cause::Scan(note),
-                                partly: true,
-                            });
-                        }
-                        if let Some(d) = &m.content.decoded {
-                            d.place(&mut ev);
-                        } else if let Some(tail) = m.content.tail {
-                            place_tail(&mut ev, tail);
-                        }
-                        for e in &mut ev {
-                            e.member = Some(m.path.clone());
-                        }
-                        ev_all.extend(ev);
-                        scanned.push(m.seq);
-                        None
+        for (m, scan) in x.members.iter().zip(scans) {
+            let cause = match scan {
+                Ok(scan) => {
+                    if scan.path_allowlisted {
+                        allowlisted.insert(m.path.clone());
                     }
-                    Err(ScanError::Timeout) => Some(Cause::Scan("timeout".into())),
-                    Err(ScanError::Yara(_)) => Some(Cause::Scan("scan error".into())),
+                    let mut ev = scan.evidence;
+                    uncached |= mostly_low_entropy(&m.content.bytes, &ev);
+                    if let Some(note) = scan.not_read {
+                        unread.push(Unread {
+                            seq: m.seq,
+                            last: m.seq,
+                            path: Some(m.path.clone()),
+                            cause: Cause::Scan(note),
+                            partly: true,
+                        });
+                    }
+                    if let Some(d) = &m.content.decoded {
+                        d.place(&mut ev);
+                    } else if let Some(tail) = m.content.tail {
+                        place_tail(&mut ev, tail);
+                    }
+                    for e in &mut ev {
+                        e.member = Some(m.path.clone());
+                    }
+                    ev_all.extend(ev);
+                    scanned.push(m.seq);
+                    None
                 }
+                Err(cause) => Some(cause),
             };
             if let Some(cause) = cause {
                 unread.push(Unread {
                     seq: m.seq,
                     last: m.seq,
-                    path: Some(m.path),
+                    path: Some(m.path.clone()),
                     cause,
                     partly: false,
                 });
             }
         }
-        scanner.set_timeout(self.cfg.limits.time_budget);
         let any = !scanned.is_empty();
         let status = container::status(
             any,
@@ -1481,7 +1704,7 @@ impl RiskGrep {
             x.error.as_deref(),
         );
         if let TargetStatus::Unscanned { reason } = status {
-            return Raw::status(p.target, TargetStatus::Unscanned { reason });
+            return Raw::status(p.target.clone(), TargetStatus::Unscanned { reason });
         }
         let (not_read, in_part) = container::unread_counts(&unread);
         let counts = ContainerRow {
@@ -1521,9 +1744,9 @@ impl RiskGrep {
             unread,
         };
         if status == TargetStatus::Scanned && info.all_skipped() {
-            return Raw::all_skipped(p.target, info);
+            return Raw::all_skipped(p.target.clone(), info);
         }
-        let mut raw = Raw::scanned(p.target, p.rel, status, ev_all, false);
+        let mut raw = Raw::scanned(p.target.clone(), p.rel.clone(), status, ev_all, false);
         raw.container = Some(Box::new(info));
         raw.path_allowlisted = any_allowlisted;
         raw
