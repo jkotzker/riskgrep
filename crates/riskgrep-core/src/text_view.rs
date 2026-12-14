@@ -172,7 +172,8 @@ pub(crate) fn lines_known(status: &TargetStatus) -> bool {
     }
 }
 
-/// Matches of a stored text that are checked whatever the time. The search
+/// About as many matches of a stored text are checked whatever the time (each
+/// rule that matches counts as one too). The search
 /// for matches may itself end past the budget, and this many, checked in some
 /// hundredths of a second, are more than almost any file has.
 const ALWAYS_CHECKED: usize = 1000;

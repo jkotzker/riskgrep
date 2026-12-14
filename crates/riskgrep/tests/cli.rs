@@ -500,6 +500,37 @@ fn baseline_roundtrip() {
         .stdout(predicate::str::contains("1 fingerprint"));
 }
 
+/// What went unread or unchecked in a file is not in its baseline, so the
+/// command says that there are such files.
+#[test]
+fn baseline_names_files_read_in_part() {
+    let (dir, _, _) = key_dir();
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
+        .status()
+        .unwrap();
+    let note = "riskgrep: 1 target(s) were not read or checked whole";
+    riskgrep(dir.path())
+        .args(["baseline", "key.txt"])
+        .assert()
+        .code(0)
+        .stderr(predicate::str::contains(note).not());
+    fs::write(dir.path().join("long.txt"), "a line of text\n".repeat(1000)).unwrap();
+    fs::write(
+        dir.path().join(".riskgrep.toml"),
+        "[limits]\ntext_max = 4096\nsample = 1024\n",
+    )
+    .unwrap();
+    riskgrep(dir.path())
+        .args(["baseline", "key.txt", "long.txt"])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::contains("1 fingerprint"))
+        .stderr(predicate::str::contains(note));
+}
+
 #[test]
 fn rules_list_names_both_rulesets() {
     let dir = tempfile::tempdir().unwrap();

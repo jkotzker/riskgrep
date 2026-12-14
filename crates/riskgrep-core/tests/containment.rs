@@ -202,7 +202,7 @@ fn a_panic_in_a_view_keeps_what_the_stored_text_gave() {
         fs::write(f, both_keys(seed)).unwrap();
     }
     let z = synth::zip(&[
-        ("ok.rs", aws_line(206).into_bytes()),
+        ("ok.rs", both_keys(205).into_bytes()),
         ("view-panics.rs", both_keys(207).into_bytes()),
     ]);
     arm(At::View, "view-panics.rs");
@@ -218,13 +218,13 @@ fn a_panic_in_a_view_keeps_what_the_stored_text_gave() {
     let archive = g.scan_blob("a.zip", b"view-2", &z, None);
     let why = archive.unseen_part().expect("partial");
     assert!(why.contains("scan failed unexpectedly"), "{why}");
-    assert_eq!(keys(&archive), 2);
+    assert_eq!(keys(&archive), 3, "the other member's view still counts");
     // Nothing of it was cached: the next scan has the view's finding too.
     disarm("view-panics.rs");
     let again = g.scan_paths(&files[1..2]);
     assert_eq!(again.targets[0].status, TargetStatus::Scanned);
     assert_eq!(keys(&again.targets[0]), 2);
-    assert_eq!(keys(&g.scan_blob("a.zip", b"view-2", &z, None)), 3);
+    assert_eq!(keys(&g.scan_blob("a.zip", b"view-2", &z, None)), 4);
 }
 
 /// In a tool call the views are a pass of their own after all files. A panic

@@ -1473,9 +1473,9 @@ impl RiskGrep {
         self.complete_contained(engine, scanner, &started, None)
     }
 
-    /// [`RiskGrep::complete`], with a panic costing only the views: the
-    /// target is then what its stored texts gave, and `partial`. The scanner
-    /// is replaced, as in [`RiskGrep::finish_contained`].
+    /// [`RiskGrep::complete`], with a panic outside a view's scan, such as in
+    /// placing what the views gave, costing only the views: the target is then
+    /// what its stored texts gave, and `partial`.
     fn complete_contained<'e>(
         &self,
         engine: &'e Engine,
@@ -1544,11 +1544,13 @@ impl RiskGrep {
 
     /// Scan the views of a started target and settle it. The views have a
     /// time budget of their own, as long as the one the stored texts had, and
-    /// end before `until` if the target shares a deadline with others.
-    fn complete(
+    /// end before `until` if the target shares a deadline with others. A view
+    /// whose scan panics is missing like one that ran out of time, and the
+    /// scanner is replaced.
+    fn complete<'e>(
         &self,
-        engine: &Engine,
-        scanner: &mut yara_x::Scanner<'_>,
+        engine: &'e Engine,
+        scanner: &mut yara_x::Scanner<'e>,
         started: &Started,
         until: Option<Instant>,
     ) -> Raw {
@@ -1557,7 +1559,14 @@ impl RiskGrep {
         let until = until.map_or(own, |u| u.min(own));
         let mut view = |text: &Result<text_view::Stored, Cause>, path: &str, content: &Content| {
             let text = text.as_ref().map_err(Cause::clone)?;
-            Ok(text.with_view(engine, scanner, path, &content.bytes, until))
+            let viewed = contained(|| {
+                let bytes = &content.bytes;
+                text.with_view(engine, scanner, path, bytes, until)
+            });
+            Ok(viewed.unwrap_or_else(|| {
+                *scanner = new_scanner(engine, &self.cfg);
+                text.without_view(Missing::Panic)
+            }))
         };
         let scans = match &p.container {
             None => texts
