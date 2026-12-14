@@ -190,6 +190,13 @@ impl TargetReport {
             _ => None,
         }
     }
+
+    /// Whether time ran out for some of what [`TargetReport::unseen_part`]
+    /// names, so that a larger `limits.time_budget_ms` can have it read.
+    pub fn out_of_time(&self) -> bool {
+        self.unseen_part()
+            .is_some_and(|what| what.contains("limits.time_budget_ms") || what.contains("timeout"))
+    }
 }
 
 /// What a container's members held.
@@ -363,5 +370,64 @@ mod escape_tests {
         );
         // Escaping twice changes nothing more.
         assert_eq!(escape_controls(&escape_controls("a\nb")), "a\\nb");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::container::{describe, Cause, Unread};
+    use crate::engine::UNCHECKED;
+    use crate::text_view::NOT_SCANNED;
+
+    fn out_of_time(not_read: &str) -> bool {
+        TargetReport {
+            target: "f".into(),
+            status: TargetStatus::Partial {
+                not_read: not_read.into(),
+            },
+            scores: BTreeMap::new(),
+            evidence: Vec::new(),
+            suppressed: 0,
+            text: true,
+            container: None,
+            read_failed: false,
+            path_allowlisted: false,
+        }
+        .out_of_time()
+    }
+
+    #[test]
+    fn only_a_part_left_for_lack_of_time_is_out_of_time() {
+        let unchecked = format!("{UNCHECKED} (limits.time_budget_ms)");
+        let view = format!("{NOT_SCANNED}: timeout");
+        let member = |cause, partly| {
+            let unread = Unread {
+                seq: 2,
+                last: 2,
+                path: None,
+                cause,
+                partly,
+            };
+            describe(&[unread], 0, &BTreeMap::new(), None)
+        };
+        for what in [
+            unchecked.clone(),
+            view.clone(),
+            member(Cause::Scan(unchecked), true),
+            member(Cause::Scan(view), true),
+            member(Cause::Scan("timeout".into()), false),
+            member(Cause::Limit("limits.time_budget_ms".into()), false),
+        ] {
+            assert!(out_of_time(&what), "{what}");
+        }
+        for what in [
+            "bytes 1048576..8388608 not read".to_string(),
+            format!("{NOT_SCANNED}: scan error"),
+            member(Cause::Encrypted, false),
+            member(Cause::Limit("limits.container_members".into()), false),
+        ] {
+            assert!(!out_of_time(&what), "{what}");
+        }
     }
 }
