@@ -184,8 +184,10 @@ impl Raw {
         raw
     }
 
-    /// A target answered from the cache.
-    fn cached(target: String, rel: String, entry: Entry, text: bool) -> Raw {
+    /// A target answered from the cache; `first` is its class from its first
+    /// bytes. A container found behind text was scanned as text too, so it is
+    /// not skipped for what its members are.
+    fn cached(target: String, rel: String, entry: Entry, text: bool, first: &FileClass) -> Raw {
         // Only a container read whole is cached, and the row does not count
         // the nested containers: they are the members left over.
         let container = entry.container.map(|counts| ContainerInfo {
@@ -198,7 +200,9 @@ impl Raw {
             unread: Vec::new(),
         });
         let container = match container {
-            Some(info) if info.all_skipped() => return Raw::all_skipped(target, info),
+            Some(info) if !first.is_any_text() && info.all_skipped() => {
+                return Raw::all_skipped(target, info)
+            }
             other => other.map(Box::new),
         };
         Raw {
@@ -297,6 +301,8 @@ struct Walked {
 /// read.
 #[derive(Default)]
 struct TextScan {
+    /// Set when the scan did not finish: why, and nothing below is set.
+    failed: Option<&'static str>,
     evidence: Vec<Evidence>,
     /// As in [`Content::partial`] and [`Content::read_failed`].
     not_read: Option<String>,
@@ -994,7 +1000,7 @@ impl RiskGrep {
         h.update(blob_id);
         let blob_key = *h.finalize().as_bytes();
         if let Some(entry) = self.cache.as_ref().and_then(|c| c.entry(blob_key, &ekey)) {
-            return Raw::cached(name.into(), name.into(), entry, blob_text);
+            return Raw::cached(name.into(), name.into(), entry, blob_text, &first);
         }
         let text = first.is_any_text();
         if let Some(ext) = ext.filter(|_| !text) {
@@ -1184,6 +1190,7 @@ impl RiskGrep {
                 rel.clone(),
                 entry,
                 text,
+                &first,
             )))
         };
         if let Some(c) = cache {
@@ -1343,8 +1350,20 @@ impl RiskGrep {
         let start = Instant::now();
         let scan = match engine.scan_content_checked(scanner, &p.path_ext, &p.content.bytes) {
             Ok(scan) => scan,
-            Err(ScanError::Timeout) => return Raw::status(p.target, unscanned("timeout")),
-            Err(ScanError::Yara(_)) => return Raw::status(p.target, unscanned("scan error")),
+            Err(e) => {
+                let why = match e {
+                    ScanError::Timeout => "timeout",
+                    ScanError::Yara(_) => "scan error",
+                };
+                let text = TextScan {
+                    failed: Some(why),
+                    ..TextScan::default()
+                };
+                return match p.behind.take() {
+                    Some(behind) => self.finish_behind(engine, scanner, p, *behind, start, text),
+                    None => Raw::status(p.target, unscanned(why)),
+                };
+            }
         };
         let (mut ev, engine_not_read) = (scan.evidence, scan.not_read);
         let allowlisted = scan.path_allowlisted;
@@ -1358,6 +1377,7 @@ impl RiskGrep {
         }
         if let Some(behind) = p.behind.take() {
             let text = TextScan {
+                failed: None,
                 evidence: ev,
                 not_read: p.content.partial.take(),
                 engine_not_read,
@@ -1365,13 +1385,7 @@ impl RiskGrep {
                 allowlisted,
                 uncached,
             };
-            let deadline = start + self.cfg.limits.time_budget;
-            let walked = Walked {
-                extracted: behind.read(&self.cfg.limits, deadline),
-                spent: start.elapsed(),
-            };
-            drop(behind);
-            return self.finish_container(engine, scanner, p, walked, Some(text));
+            return self.finish_behind(engine, scanner, p, *behind, start, text);
         }
         // Evidence from content a processor could not fully inspect is not
         // cached: a hit means a full scan, as with partial reads. Content
@@ -1396,6 +1410,30 @@ impl RiskGrep {
         raw
     }
 
+    /// Read the archive behind text whose scan began at `start`, and scan its
+    /// members, in the time that scan left: at least a quarter of the budget,
+    /// on top of it if need be, so that neither scan can take all of it.
+    fn finish_behind(
+        &self,
+        engine: &Engine,
+        scanner: &mut yara_x::Scanner<'_>,
+        p: Pending,
+        behind: Behind,
+        start: Instant,
+        text: TextScan,
+    ) -> Raw {
+        let budget = self.cfg.limits.time_budget;
+        let deadline = (start + budget).max(Instant::now() + budget / 4);
+        let extracted = behind.read(&self.cfg.limits, deadline);
+        drop(behind);
+        let left = deadline.saturating_duration_since(Instant::now());
+        let walked = Walked {
+            extracted,
+            spent: budget.saturating_sub(left),
+        };
+        self.finish_container(engine, scanner, p, walked, Some(text))
+    }
+
     /// Scan each member of a walked container under the time left before
     /// its deadline, attribute the evidence to its member, and record the
     /// result in the cache when the container was read whole. What the walk
@@ -1415,7 +1453,7 @@ impl RiskGrep {
         } = walked;
         let deadline = Instant::now() + self.cfg.limits.time_budget.saturating_sub(spent);
         let mut unread: Vec<Unread> = Vec::new();
-        let text_scanned = text.is_some();
+        let text_scanned = text.as_ref().is_some_and(|t| t.failed.is_none());
         let text = text.unwrap_or_default();
         let mut ev_all: Vec<Evidence> = text.evidence;
         let mut scanned: Vec<u64> = Vec::new();
@@ -1484,6 +1522,9 @@ impl RiskGrep {
             }
         }
         scanner.set_timeout(self.cfg.limits.time_budget);
+        if let (Some(why), true) = (text.failed, scanned.is_empty()) {
+            return Raw::status(p.target, unscanned(why));
+        }
         unread.splice(0..0, std::mem::take(&mut x.unread));
         let mut status = container::status(
             text_scanned || !scanned.is_empty(),
@@ -1495,8 +1536,9 @@ impl RiskGrep {
         if let TargetStatus::Unscanned { reason } = status {
             return Raw::status(p.target, TargetStatus::Unscanned { reason });
         }
-        let read_failed = text.read_failed || text.engine_not_read.is_some();
-        if let Some(not_read) = text.not_read.or(text.engine_not_read) {
+        let failed = text.failed.map(|why| format!("text not scanned ({why})"));
+        let read_failed = text.read_failed || text.engine_not_read.is_some() || failed.is_some();
+        if let Some(not_read) = failed.or(text.not_read).or(text.engine_not_read) {
             status = TargetStatus::Partial {
                 not_read: match status {
                     TargetStatus::Partial { not_read: more } => format!("{not_read}; {more}"),
@@ -1544,7 +1586,8 @@ impl RiskGrep {
         if status == TargetStatus::Scanned && !text_scanned && info.all_skipped() {
             return Raw::all_skipped(p.target, info);
         }
-        let mut raw = Raw::scanned(p.target, p.rel, status, ev_all, p.text);
+        let text = p.text && text.failed.is_none();
+        let mut raw = Raw::scanned(p.target, p.rel, status, ev_all, text);
         raw.read_failed = read_failed;
         raw.container = Some(Box::new(info));
         raw.path_allowlisted = any_allowlisted;

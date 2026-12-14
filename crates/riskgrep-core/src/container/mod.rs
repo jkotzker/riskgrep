@@ -1273,6 +1273,11 @@ impl Walker<'_> {
             });
             return placed;
         }
+        if let (true, true, Some(cut)) = (scanned, first.is_any_text(), &truncated) {
+            // The archive at its end is past the cut, and the rest is scanned.
+            self.unread(seq, Some(path), cut.clone(), false);
+            return Placed::NotRead;
+        }
         let nested = match class {
             FileClass::Container(kind) => Some(kind),
             _ => None,

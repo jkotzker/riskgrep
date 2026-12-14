@@ -38,8 +38,53 @@ fn scan_with(cfg: Config, name: &str, bytes: &[u8]) -> TargetReport {
     scanner(cfg).scan_paths(&[p]).targets.remove(0)
 }
 
+/// The report of a scan, after checking that two more scans with the same
+/// cache give it again: one that looks the file up by its content, and one by
+/// its path and times.
 fn scan(name: &str, bytes: &[u8]) -> TargetReport {
-    scan_with(Config::default(), name, bytes)
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join(name);
+    fs::write(&p, bytes).unwrap();
+    let run = || {
+        let mut g = scanner(Config::default());
+        let t = g.scan_paths(std::slice::from_ref(&p)).targets.remove(0);
+        (t, g.bundle_loaded())
+    };
+    let (first, _) = run();
+    let f = fs::File::options().write(true).open(&p).unwrap();
+    f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+        .unwrap();
+    for _ in 0..2 {
+        same(name, &first, run());
+    }
+    first
+}
+
+/// As [`scan`], for a git blob.
+fn scan_blob(name: &str, id: &str, bytes: &[u8]) -> TargetReport {
+    let run = || {
+        let mut g = scanner(Config::default());
+        let t = g.scan_blob(name, id.as_bytes(), bytes, None);
+        (t, g.bundle_loaded())
+    };
+    let (first, _) = run();
+    same(name, &first, run());
+    first
+}
+
+/// What a report says of a target, whether or not the cache answered; a whole
+/// scan must be answered by it.
+fn same(name: &str, first: &TargetReport, (again, loaded): (TargetReport, bool)) {
+    let whole = matches!(
+        first.status,
+        TargetStatus::Scanned | TargetStatus::Skipped { .. }
+    );
+    assert!(!(whole && loaded), "{name}: not answered from the cache");
+    let json = |t: &TargetReport| serde_json::to_value(t).unwrap();
+    assert_eq!(first.status, again.status, "{name}");
+    assert_eq!(first.text, again.text, "{name}");
+    // Evidence holds no matched content, so a difference can be printed.
+    assert_eq!(json(first), json(&again), "{name}");
 }
 
 fn secret(t: &TargetReport) -> f64 {
@@ -258,6 +303,15 @@ fn a_file_that_starts_as_text_scores_no_less_than_its_text() {
             "at the start of it",
             [&key(13)[..], &text(9 << 20), &with(zip.clone())].concat(),
         ),
+        (
+            "ahead of an archive of nothing but an image",
+            [
+                &long[..],
+                &key(15),
+                &zip.build(&[("a.png", synth::png_1x1())]),
+            ]
+            .concat(),
+        ),
         ("in UTF-16 text", {
             let mut b = vec![0xFE, 0xFF];
             b.extend([&long[..], &key(14)].concat().iter().flat_map(|&c| [0, c]));
@@ -271,7 +325,7 @@ fn a_file_that_starts_as_text_scores_no_less_than_its_text() {
             .targets
             .remove(0);
         assert!(secret(&alone) >= 95.0, "{what}: the fixture has no finding");
-        let blob = scanner(Config::default()).scan_blob("notes.txt", what.as_bytes(), b, None);
+        let blob = scan_blob("notes.txt", what, b);
         for t in [scan("notes.txt", b), blob] {
             assert!(
                 secret(&t) >= secret(&alone),
@@ -377,33 +431,74 @@ fn git_lines_select_text_evidence_and_keep_the_members() {
     assert!(t.evidence.iter().any(|e| e.member.is_none()));
 }
 
+/// Every container answers from the cache as it did when it was read,
+/// whatever its members are: [`scan`] and [`scan_blob`] compare the two.
 #[test]
-fn text_with_an_archive_behind_it_is_cached_whole() {
-    let d = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
-    let p = d.path().join("install.run");
-    let b = [&text(9000)[..], &key(33), &Zip::default().build(&plain())].concat();
-    fs::write(&p, b).unwrap();
-    let f = fs::File::options().write(true).open(&p).unwrap();
-    f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
-        .unwrap();
-    let run = || {
-        let mut g =
-            RiskGrep::with_cache_dir(Config::default(), None, Some(cache.path().into())).unwrap();
-        let t = g.scan_paths(std::slice::from_ref(&p)).targets.remove(0);
-        (t, g.bundle_loaded())
-    };
-    let (first, _) = run();
-    let (second, loaded) = run();
-    assert!(!loaded, "the second scan was not answered from the cache");
-    assert_eq!(first.status, TargetStatus::Scanned);
-    assert_eq!(first.status, second.status);
-    assert_eq!(first.scores, second.scores);
-    assert_eq!(first.text, second.text);
-    assert_eq!(
-        first.container.map(|c| c.members),
-        second.container.map(|c| c.members)
+fn a_container_is_reported_alike_from_the_cache() {
+    let image = ("a.png", synth::png_1x1());
+    let secret_text = ("a.ini", key(50));
+    let long = text(9000);
+    for (what, members) in [
+        ("image", vec![image.clone()]),
+        ("text", vec![secret_text.clone()]),
+        ("both", vec![image, secret_text]),
+    ] {
+        let zip = synth::zip(&members);
+        let tar = synth::tar(&members);
+        let files = [
+            ("a.zip", zip.clone()),
+            ("a.tar", tar.clone()),
+            ("a.tar.gz", synth::gzip(&tar)),
+            ("a.gz", synth::gzip(&members[0].1)),
+            ("a.db", synth::sqlite("t", "c", &members[0].1)),
+            ("a.bin", [&[1u8, 0, 2, 0][..], &zip].concat()),
+            ("a.run", [&long[..], &zip].concat()),
+        ];
+        for (name, b) in files {
+            scan(name, &b);
+            scan_blob(name, &format!("{what} {name}"), &b);
+        }
+    }
+}
+
+/// Text that takes all the time there is does not keep the archive behind it
+/// from being read.
+#[test]
+fn a_slow_text_scan_leaves_time_for_the_archive_behind_it() {
+    let mut rng = synth::Rng::new(51);
+    let mut raw = vec![0u8; 3 << 20];
+    rng.fill(&mut raw);
+    let hex: String = raw
+        .chunks(32)
+        .flat_map(|c| c.iter().map(|b| format!("{b:02x}")).chain(["\n".into()]))
+        .collect();
+    let b = [hex.as_bytes(), &synth::zip(&[("a.ini", key(52))])].concat();
+    let mut cfg = Config::default();
+    cfg.limits.time_budget = std::time::Duration::from_secs(1);
+    let start = std::time::Instant::now();
+    let t = scan_with(cfg, "sums.txt", &b);
+    eprintln!("{:?} {:?}", start.elapsed(), t.status);
+    assert!(secret(&t) >= 95.0, "{:?}", t.status);
+    assert!(t.evidence.iter().any(|e| e.member.is_some()));
+}
+
+/// Text longer than is read whole, with two archives behind it: the start of
+/// the text is read once, and what it holds is reported once.
+#[test]
+fn long_text_ahead_of_two_archives_is_read_once() {
+    let one = [
+        &key(53)[..],
+        &text(9 << 20),
+        &Zip::default().build(&plain()),
+    ]
+    .concat();
+    let t = scan(
+        "notes.txt",
+        &[&one[..], &Zip::default().build(&plain())].concat(),
     );
+    assert!(secret(&t) >= 95.0);
+    assert!(matches!(t.status, TargetStatus::Partial { .. }));
+    assert!(t.evidence.iter().all(|e| e.member.is_none()));
 }
 
 /// 30 bytes: a TIFF whose one directory is followed by itself.

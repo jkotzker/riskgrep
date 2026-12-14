@@ -647,6 +647,32 @@ fn an_npz_read_as_a_zip_is_summarised_as_a_zip() {
     assert!(s.contains("format: zip container"), "{s}");
 }
 
+/// Text that ends as an archive does is text to a reader, and is shown as
+/// such, whatever becomes of the archive.
+#[test]
+fn text_with_an_archive_behind_it_is_masked() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys: Vec<String> = (60..63)
+        .map(|n| synth::fake_secret("github_pat", n))
+        .collect();
+    let body = format!("{}\n{}", keys[0], "a line of text\n".repeat(700));
+    let zip = synth::zip(&[("a.ini", keys[1].clone().into_bytes())]);
+    let tail = format!("\nmore text {}\n", keys[2]);
+    let files = [
+        [body.as_bytes(), &zip].concat(),
+        [body.as_bytes(), &zip, tail.as_bytes()].concat(),
+    ];
+    for b in files {
+        let p = write(&dir, "notes.txt", &b);
+        let (text, masks) = masked(&p);
+        assert!(masks > 0);
+        assert!(contains(&text, b"a line of text"));
+        for k in &keys {
+            assert!(!contains(&text, k.as_bytes()));
+        }
+    }
+}
+
 #[test]
 fn the_masked_view_counts_its_lines() {
     let dir = tempfile::tempdir().unwrap();

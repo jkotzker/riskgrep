@@ -415,13 +415,13 @@ pub fn show_file(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let head = &bytes[..bytes.len().min(Limits::default().sniff)];
-    let class = crate::classify::settle(
-        crate::scanner::classify(&name, head, bytes.len() as u64),
-        bytes.as_slice(),
-        bytes.len() as u64,
-        &Limits::default(),
-    );
-    let text = matches!(class, FileClass::Text | FileClass::EncodedText(_));
+    let mut class = crate::scanner::classify(&name, head, bytes.len() as u64);
+    // Text is shown as text, whatever archive it ends with.
+    let text = class.is_any_text();
+    if !text {
+        let size = bytes.len() as u64;
+        class = crate::classify::settle(class, bytes.as_slice(), size, &Limits::default());
+    }
     // A format read from disk by structure keeps the size cap as its text
     // limit, should the file grow before that read.
     let text_max = if text { u64::MAX } else { cfg.max_bytes };

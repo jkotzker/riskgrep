@@ -298,7 +298,7 @@ impl Extractor for Zip {
     }
 
     fn version(&self) -> u32 {
-        4
+        5
     }
 
     fn extract(
