@@ -477,7 +477,8 @@ mod tests {
     }
 
     /// The first call after an install, a change of the rules, or a cleared
-    /// cache: the report waits for neither the tables nor the rules.
+    /// cache: the report does not wait for the tables. The rules are there once
+    /// the call is finished.
     #[test]
     fn a_report_does_not_wait_for_a_new_cache() {
         for n in [1, 4] {
@@ -488,7 +489,6 @@ mod tests {
             for t in &report.targets {
                 assert!(t.scores[&Category("secret".into())] >= 95.0);
             }
-            assert_eq!(saved_rules(&cache), 0);
             assert!(rest.creates_cache());
             let db = cache.join("evidence.sqlite");
             if n == 1 {
@@ -501,17 +501,6 @@ mod tests {
             assert_eq!(rows(&conn), (n as i64, n as i64));
             assert!(!for_call(&cache).creates_cache());
         }
-    }
-
-    /// Nor does a report on names, which needs the rules alone.
-    #[test]
-    fn names_do_not_wait_for_new_rules() {
-        let d = tempfile::tempdir().unwrap();
-        let mut rg = for_call(d.path());
-        rg.scan_names(&["a.env".to_string()]);
-        assert_eq!(saved_rules(d.path()), 0);
-        rg.close_cache();
-        assert_eq!(saved_rules(d.path()), 2);
     }
 
     fn for_call(cache: &Path) -> RiskGrep {
@@ -549,6 +538,31 @@ mod tests {
         Call {
             until: far,
             tell: Box::leak(Box::new(move |_| far)),
+        }
+    }
+
+    /// The disk gets more time to create the tables ([`caches_end`]), but a
+    /// process that holds the database does not.
+    #[test]
+    fn creating_a_held_cache_is_given_up_soon() {
+        for n in [1, 4] {
+            let d = tempfile::tempdir().unwrap();
+            let cache = d.path().join("cache");
+            let files = key_files(d.path(), n);
+            let mut rg = for_call(&cache);
+            rg.scan_names(&["rules.txt".to_string()]);
+            rg.close_cache();
+            let until = clock::now() + Duration::from_secs(5);
+            let dir = Some(cache.clone());
+            let rg = RiskGrep::for_call(Config::default(), None, dir, until).unwrap();
+            let other = rusqlite::Connection::open(cache.join("evidence.sqlite")).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let (report, rest) = scan_files(rg, &files, None, far_call());
+            assert_eq!(report.targets.len(), n as usize);
+            let start = Instant::now();
+            rest.finish();
+            assert!(start.elapsed() < Duration::from_millis(1900));
+            other.execute_batch("ROLLBACK").unwrap();
         }
     }
 

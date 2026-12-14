@@ -163,10 +163,7 @@ fn copy_tree(from: &Path, to: &Path) {
 fn warm_home() -> &'static Path {
     static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     HOME.get_or_init(|| {
-        let e = Env {
-            home: tempfile::tempdir().unwrap(),
-            work: tempfile::tempdir().unwrap(),
-        };
+        let e = Env::cold();
         e.user_config("[claude_code]\ntime_budget_ms = 600000\n");
         let f = e.write("warm.txt", b"warm\n");
         let out = e.run("Read", json!({ "file_path": f }));
@@ -177,11 +174,16 @@ fn warm_home() -> &'static Path {
 }
 
 impl Env {
-    fn new() -> Env {
-        let e = Env {
+    /// Without any cache, as after an install.
+    fn cold() -> Env {
+        Env {
             home: tempfile::tempdir().unwrap(),
             work: tempfile::tempdir().unwrap(),
-        };
+        }
+    }
+
+    fn new() -> Env {
+        let e = Env::cold();
         for sub in CACHE_SUBDIRS {
             let from = warm_home().join(sub);
             if from.is_dir() {
@@ -810,6 +812,60 @@ fn a_held_cache_costs_a_share_of_the_budget() {
         let fast =
             (0..10).any(|i| read(format!("{i}{}", hold.len())) < Duration::from_millis(1500));
         assert!(fast, "{hold}");
+    }
+}
+
+/// The first call compiles the rules and has more to scan than fits its budget.
+/// The rules are stored all the same, so the calls after it have time to scan.
+#[test]
+fn a_first_call_that_runs_out_of_time_leaves_the_rules() {
+    let e = Env::cold();
+    e.user_config("[claude_code]\ntime_budget_ms = 600000\n");
+    let f = e.write("clean.txt", b"nothing here\n");
+    let start = Instant::now();
+    e.run("Read", json!({ "file_path": f })).silent();
+    let compiling = start.elapsed().as_millis();
+
+    // Rows as in a list of checksums: far more than any budget here.
+    let mut x = 1u64;
+    let mut rows = String::new();
+    while rows.len() < 1 << 20 {
+        for _ in 0..4 {
+            x = x
+                .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                .wrapping_add(0x1405_7b7e);
+            rows += &format!("{x:016x}");
+        }
+        rows += "  d/file.bin\n";
+    }
+    for on_error in ["ask", "allow"] {
+        let e = Env::cold();
+        for i in 0..40 {
+            e.write(&format!("d/{i}.txt"), format!("{i}\n{rows}").as_bytes());
+        }
+        let budget = |ms| {
+            let set = format!("on_error = \"{on_error}\"\ntime_budget_ms = {ms}\n");
+            e.user_config(&format!("[claude_code]\n{set}"));
+        };
+        budget(3 * compiling);
+        let d = e.dir().join("d");
+        let out = e.run("Grep", json!({ "pattern": "x", "path": d }));
+        if on_error == "ask" {
+            assert_eq!(out.decision().1, "RiskGrep: scan exceeded time budget");
+        } else {
+            out.silent();
+        }
+
+        // Too short to compile the rules again. One of some calls must fit,
+        // for a busy machine.
+        budget(compiling / 2);
+        let denied = (0..10).any(|i| {
+            let f = e.write(&format!("{i}.env"), aws_file().as_bytes());
+            e.run("Read", json!({ "file_path": f }))
+                .stdout
+                .contains("\"deny\"")
+        });
+        assert!(denied, "{on_error}: the rules are not stored");
     }
 }
 

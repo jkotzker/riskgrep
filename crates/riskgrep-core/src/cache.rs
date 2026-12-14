@@ -184,8 +184,9 @@ impl Write {
 /// one file are held until the cache is dropped, because a second connection
 /// costs more than they do. Any more go to a thread with a connection of its
 /// own, so that a call that runs out of time keeps the rows it had.
-#[derive(Default)]
 struct Writer {
+    /// How long to wait for another process holding the database.
+    wait: Duration,
     held: RefCell<Vec<Write>>,
     thread: RefCell<Option<(Sender<Write>, JoinHandle<()>)>>,
 }
@@ -202,7 +203,7 @@ impl Writer {
                 held.push(row);
                 return Ok(());
             }
-            *thread = Some(Self::start(file.to_path_buf())?);
+            *thread = Some(Self::start(file.to_path_buf(), self.wait)?);
         }
         // The thread ends early only after a warning of its own.
         if let Some((tx, _)) = &*thread {
@@ -213,15 +214,15 @@ impl Writer {
         Ok(())
     }
 
-    fn start(file: PathBuf) -> std::io::Result<(Sender<Write>, JoinHandle<()>)> {
+    fn start(file: PathBuf, wait: Duration) -> std::io::Result<(Sender<Write>, JoinHandle<()>)> {
         let (tx, rx) = mpsc::channel::<Write>();
         let thread = std::thread::Builder::new()
             .name("riskgrep-cache".into())
             .spawn(move || {
                 let write_all = || {
                     let conn = Connection::open(&file)?;
-                    conn.busy_timeout(BUSY_WAIT)?;
-                    retry_busy(BUSY_WAIT, || Cache::init(&conn))?;
+                    conn.busy_timeout(wait)?;
+                    retry_busy(wait, || Cache::init(&conn))?;
                     rx.iter().try_for_each(|row| row.run(&conn).map(drop))
                 };
                 if let Err(e) = write_all() {
@@ -242,9 +243,9 @@ impl Writer {
         if held.is_empty() {
             return Ok(());
         }
-        conn.busy_timeout(BUSY_WAIT)?;
+        conn.busy_timeout(self.wait)?;
         if !ready {
-            retry_busy(BUSY_WAIT, || Cache::init(conn))?;
+            retry_busy(self.wait, || Cache::init(conn))?;
         }
         held.iter().try_for_each(|row| row.run(conn).map(drop))
     }
@@ -328,12 +329,19 @@ impl Cache {
     #[cfg(feature = "agent")]
     pub(crate) fn open_for_call(dir: &Path, left: Duration) -> Option<Cache> {
         let mut ready = false;
-        let mut cache = Self::open_waiting(dir, cache_wait(left), |conn| {
+        let wait = cache_wait(left);
+        let mut cache = Self::open_waiting(dir, wait, |conn| {
             ready = Self::version(conn)? == SCHEMA_VERSION;
             conn.pragma_update(None, "synchronous", "NORMAL")
         })?;
         cache.ready = ready;
-        cache.writer = Some(Writer::default());
+        cache.writer = Some(Writer {
+            // The call gives the disk more time to create the tables, which
+            // a process that holds the database would use up.
+            wait: if ready { BUSY_WAIT } else { wait },
+            held: RefCell::default(),
+            thread: RefCell::default(),
+        });
         Some(cache)
     }
 

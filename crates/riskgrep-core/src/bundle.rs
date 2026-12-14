@@ -235,8 +235,9 @@ pub(crate) struct Unsaved {
 impl Unsaved {
     /// Write it, which waits for the disk. Each file is synced before it gets
     /// its name: yara-x checks the structure of the rules it reads back, not
-    /// every byte, so a file torn by a crash could load as other rules. The
-    /// error is the warning to give.
+    /// every byte, so a file torn by a crash could load as other rules. Cut off
+    /// at any moment, it leaves whole files and perhaps a temporary one, which
+    /// [`prune_bundles`] removes. The error is the warning to give.
     pub(crate) fn save(self) -> std::result::Result<(), String> {
         if let Some(bytes) = &self.rules {
             let file = self.dir.join(format!("{}.yxb", self.key));
