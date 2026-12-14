@@ -985,78 +985,237 @@ fn a_document_without_text_is_unscanned() {
     assert_eq!(unscanned(&x), "pdf has no readable page");
 }
 
-/// A document with a page for each of `pages`: what it draws, with Helvetica as
-/// `/F1`, an image as `/I`, a form that draws the image on the unit square as
-/// `/F`, and a pattern that does as `/P`.
-fn pictures(pages: &[&str]) -> Vec<u8> {
+/// A document with a page for each of `pages`: what it draws, and the entries
+/// of its dictionary. It can draw with Helvetica as `/F1`, an image as `/I`, a
+/// stencil as `/S`, a pattern of the image as `/P`, and forms that draw the
+/// image on the unit square: `/F`, `/N` by way of `/F`, `/M` with a matrix that
+/// makes it as large as the page, `/B` with bounds that leave a hundredth of
+/// it, `/G`, which takes the image from the page, and `/T`, which draws it on a
+/// twentieth.
+fn pictures(pages: &[(&str, &str)]) -> Vec<u8> {
     let mut d = PdfDoc::default();
-    let image = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8";
-    let i = d.stream(&format!("{image} /ColorSpace /DeviceGray"), b"x");
-    let own = format!("/Resources << /XObject << /I {i} 0 R >> >>");
-    let f = d.stream(&format!("{FORM} {own}"), b"/I Do");
+    let image = "/Type /XObject /Subtype /Image /Width 1 /Height 1";
+    let i = d.stream(
+        &format!("{image} /BitsPerComponent 8 /ColorSpace /DeviceGray"),
+        b"x",
+    );
+    let s = d.stream(&format!("{image} /ImageMask true"), b"\0");
+    let own = |name: &str, n: usize| format!("/Resources << /XObject << /{name} {n} 0 R >> >>");
+    let of_image = own("I", i);
+    let f = d.stream(&format!("{FORM} {of_image}"), b"/I Do");
+    let n = d.stream(
+        &format!("{FORM} {}", own("F", f)),
+        b"q 1 0 0 1 0 0 cm /F Do Q",
+    );
+    let m = d.stream(
+        &format!("{FORM} /Matrix [612 0 0 792 0 0] {of_image}"),
+        b"/I Do",
+    );
+    let small = FORM.replace("612 792", ".1 .1");
+    let b = d.stream(&format!("{small} {of_image}"), b"/I Do");
+    let g = d.stream(FORM, b"/I Do");
+    let t = d.stream(&format!("{FORM} {of_image}"), b"q .05 0 0 1 0 0 cm /I Do Q");
     let tile = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1";
     let size = "/BBox [0 0 1 1] /XStep 1 /YStep 1";
-    let p = d.stream(&format!("{tile} {size} {own}"), b"/I Do");
-    let named = format!("/XObject << /I {i} 0 R /F {f} 0 R >> /Pattern << /P {p} 0 R >>");
+    let p = d.stream(&format!("{tile} {size} {of_image}"), b"/I Do");
+    let forms = format!("/F {f} 0 R /N {n} 0 R /M {m} 0 R /B {b} 0 R /G {g} 0 R /T {t} 0 R");
+    let named = format!("/XObject << /I {i} 0 R /S {s} 0 R {forms} >> /Pattern << /P {p} 0 R >>");
     let pages: Vec<String> = pages
         .iter()
-        .map(|c| page(&mut d, c.as_bytes(), &named, ""))
+        .map(|(c, entries)| page(&mut d, c.as_bytes(), &named, entries))
         .collect();
     d.finish(&pages, "")
 }
+
+const TEXT: (&str, &str) = ("BT /F1 12 Tf 72 700 Td (TOKEN) Tj ET", "");
+const SCAN: (&str, &str) = ("q 612 0 0 792 0 0 cm /I Do Q", "");
 
 /// Text in images is not read, so a page that shows nothing else is not passed
 /// over in a document that has text.
 #[test]
 fn pages_that_show_only_images_make_a_document_partial() {
-    const TEXT: &str = "BT /F1 12 Tf 72 700 Td (TOKEN) Tj ET";
-    const SCAN: &str = "q 612 0 0 792 0 0 cm /I Do Q";
+    let tiles: String = (0..40)
+        .flat_map(|x| (0..40).map(move |y| (x * 8, y * 8)))
+        .map(|(x, y)| format!("q 8 0 0 8 {x} {y} cm /I Do Q\n"))
+        .collect();
     for shown in [
         SCAN,
-        // In a form, in strips, turned, inline, and with lines and shapes.
-        "q 612 0 0 792 0 0 cm /F Do Q",
-        "q 612 0 0 200 0 0 cm /I Do Q q 612 0 0 200 0 200 cm /I Do Q",
-        "q 612 0 0 200 0 0 cm /F Do Q q 612 0 0 200 0 200 cm /F Do Q",
-        "q 0 792 -612 0 612 0 cm /I Do Q",
-        "q 612 0 0 792 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /G ID x EI Q",
-        "0 0 612 792 re W n 9 9 m 90 90 l S q 612 0 0 792 0 0 cm /I Do Q 5 5 20 20 re f",
+        ("q 612 0 0 792 0 0 cm /S Do Q", ""),
+        (
+            "q 612 0 0 792 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /G ID x EI Q",
+            "",
+        ),
+        // With lines and shapes, turned, and upside down.
+        (
+            "9 9 m 90 90 l S q 612 0 0 792 0 0 cm /I Do Q 5 5 20 20 re f",
+            "",
+        ),
+        ("q 0 792 -612 0 612 0 cm /I Do Q", ""),
+        ("q 612 0 0 -792 0 792 cm /I Do Q", ""),
+        // Just enough, whole and in pieces.
+        ("q 612 0 0 88 0 300 cm /I Do Q", ""),
+        (
+            "q 306 0 0 88 0 0 cm /I Do Q q 306 0 0 88 306 0 cm /I Do Q",
+            "",
+        ),
+        (&tiles, ""),
+        // In forms, also one that was drawn before, here or on another page.
+        ("q 612 0 0 792 0 0 cm /F Do Q", ""),
+        ("q 612 0 0 792 0 0 cm /N Do Q", ""),
+        ("/M Do", ""),
+        ("q 612 0 0 792 0 0 cm /G Do Q", ""),
+        (
+            "q 306 0 0 88 0 0 cm /F Do Q q 306 0 0 88 306 0 cm /F Do Q",
+            "",
+        ),
+        (
+            "q 306 0 0 88 0 0 cm /N Do Q q 306 0 0 88 306 0 cm /N Do Q",
+            "",
+        ),
+        (
+            "q 306 0 0 88 0 0 cm /G Do Q q 306 0 0 88 306 0 cm /G Do Q",
+            "",
+        ),
+        // Under a clip that leaves enough, and one that is over.
+        ("q 0 0 612 100 re W n 612 0 0 792 0 0 cm /I Do Q", ""),
+        (
+            "0 0 m 612 0 l 612 99 l 9 9 9 9 0 99 c h W* n q 612 0 0 792 0 0 cm /I Do Q",
+            "",
+        ),
+        ("0 0 m 9 9 612 99 v W n q 612 0 0 792 0 0 cm /I Do Q", ""),
+        ("0 0 m 9 9 612 99 y W n q 612 0 0 792 0 0 cm /I Do Q", ""),
+        ("q 0 0 9 9 re W n Q q 612 0 0 792 0 0 cm /I Do Q", ""),
+        (
+            "0 0 9 9 re f 0 0 612 792 re W n q 612 0 0 792 0 0 cm /I Do Q",
+            "",
+        ),
+        // Pages of another shape.
+        (SCAN.0, "/Rotate 90"),
+        (SCAN.0, "/UserUnit 10"),
+        (
+            "q 80 0 0 80 300 300 cm /I Do Q",
+            "/CropBox [300 300 400 400]",
+        ),
+        (SCAN.0, "/CropBox [300 300 300 300]"),
     ] {
-        let x = extract(&pictures(&[shown, TEXT, shown, "", shown]));
+        let x = extract(&pictures(&[shown, TEXT, shown, ("", ""), shown]));
         assert_eq!(
             texts(&x),
             [("page/2".to_string(), "TOKEN".to_string())],
-            "{shown}"
+            "{shown:?}"
         );
         let why = "3 pages show only images, page 1 the first; text in images is not read";
         assert_eq!(
             partial(&x),
             format!("members 2..4 not scanned ({why})"),
-            "{shown}"
+            "{shown:?}"
         );
     }
     let x = extract(&pictures(&[TEXT, SCAN]));
     let why = "page 2 shows only images; text in images is not read";
     assert_eq!(partial(&x), format!("member 2 not scanned ({why})"));
 
-    // Nothing that could hold text is passed over on these.
+    // Without any text, the document is what it was.
+    let no_text = extract(&pictures(&[SCAN, ("", ""), SCAN]));
+    assert_eq!(unscanned(&no_text), NO_TEXT);
+}
+
+#[test]
+fn pages_with_no_image_to_speak_of_do_not() {
     for other in [
-        "",
-        "9 9 m 90 90 l S 5 5 500 700 re f",
-        // A logo, also where it is drawn on many pages, and an ornament.
-        "q 90 0 0 40 72 700 cm /I Do Q",
-        "q 90 0 0 40 72 700 cm /F Do Q",
-        "q 612 0 0 300 0 400 cm /I Do Q",
-        // An image behind text, or with a text layer.
-        "q 612 0 0 792 0 0 cm /I Do Q BT /F1 12 Tf 3 Tr 72 700 Td (TOKEN) Tj ET",
+        ("", ""),
+        ("9 9 m 90 90 l S 5 5 500 700 re f", ""),
+        // A logo, an ornament, and not quite enough.
+        ("q 90 0 0 40 72 700 cm /I Do Q", ""),
+        ("q 90 0 0 40 72 700 cm /F Do Q", ""),
+        ("q 612 0 0 9 0 400 cm /I Do Q", ""),
+        ("q 612 0 0 72 0 400 cm /I Do Q", ""),
+        // More than can be seen: under a clip, in bounds, and off the page.
+        ("q 0 0 50 50 re W n 612 0 0 792 0 0 cm /I Do Q", ""),
+        ("q 0 0 50 50 re W n 612 0 0 792 0 0 cm /F Do /N Do Q", ""),
+        (
+            "q 0 0 99 792 re W n 300 0 99 792 re W n 612 0 0 792 0 0 cm /I Do Q",
+            "",
+        ),
+        (
+            "q 612 0 0 792 0 0 cm /B Do Q q 612 0 0 792 0 0 cm /B Do Q",
+            "",
+        ),
+        ("q 612 0 0 792 2000 2000 cm /I Do Q", ""),
+        ("q 612 0 0 792 2000 0 cm /F Do Q", ""),
+        ("q 612 0 0 792 0 0 cm /T Do /T Do Q", ""),
+        ("q 500 0 0 792 0 0 cm /I Do Q", "/CropBox [501 0 612 792]"),
+        // One over the other.
+        (&"q 200 0 0 200 9 9 cm /I Do Q ".repeat(7), ""),
+        (&"q 200 0 0 200 9 9 cm /F Do Q ".repeat(7), ""),
+        // Behind text, or under a text layer.
+        (
+            "q 612 0 0 792 0 0 cm /I Do Q BT /F1 12 Tf 3 Tr 72 700 Td (TOKEN) Tj ET",
+            "",
+        ),
         // Known limits.
-        "/Pattern cs /P scn 0 0 612 792 re f",
+        ("/Pattern cs /P scn 0 0 612 792 re f", ""),
     ] {
         let x = extract(&pictures(&[TEXT, other, other]));
-        assert_eq!(x.status(), TargetStatus::Scanned, "{other}");
+        assert_eq!(x.status(), TargetStatus::Scanned, "{other:?}");
     }
 
-    // Without any text, the document is what it was.
-    assert_eq!(unscanned(&extract(&pictures(&[SCAN, "", SCAN]))), NO_TEXT);
+    // What is wrong with the page says more.
+    let x = extract(&pictures(&[TEXT, (&format!("{} /Nothing Do", SCAN.0), "")]));
+    let why = "content it refers to is missing";
+    assert_eq!(partial(&x), format!("member 2 read only in part ({why})"));
+}
+
+/// In an archive the reason says which document it is about.
+#[test]
+fn an_archive_names_the_documents_that_show_images() {
+    let one = pictures(&[TEXT, SCAN]);
+    let whole = pictures(&[TEXT]);
+    let files = [("a.pdf", &whole), ("in/b.pdf", &one), ("c.pdf", &one)];
+    let files = files.map(|(n, b)| (n, b.clone()));
+    let nested = synth::zip(&[("n.zip", synth::zip(&files[1..2]))]);
+    let targets = scan_all(&[("a.zip", synth::zip(&files)), ("b.zip", nested)]);
+    let reason = |t: &TargetReport| match &t.status {
+        TargetStatus::Partial { not_read } => not_read.clone(),
+        other => panic!("{other:?}"),
+    };
+    let why = "page 2 shows only images; text in images is not read";
+    let (b, c) = (format!("in/b.pdf: {why}"), format!("c.pdf: {why}"));
+    let want = format!("member 6 not scanned ({b}); member 8 not scanned ({c})");
+    assert_eq!(reason(&targets[0]), want);
+    let want = format!("member 4 not scanned (n.zip!/{b})");
+    assert_eq!(reason(&targets[1]), want);
+
+    // It stays short however many there are.
+    let names: Vec<String> = (0..30).map(|i| format!("{i}.pdf")).collect();
+    let many: Vec<_> = names.iter().map(|n| (&n[..], one.clone())).collect();
+    let t = scan_all(&[("many.zip", synth::zip(&many))]).remove(0);
+    let said = reason(&t);
+    assert!(
+        said.contains("0.pdf: ") && said.ends_with("; 20 more reasons"),
+        "{said}"
+    );
+}
+
+/// The address of a link is read, but is not what the page says.
+#[test]
+fn a_page_that_shows_an_image_with_links_is_not_read() {
+    let to = "/Subtype /Link /Rect [0 0 9 9] /A << /S /URI /URI (https://example.org/a) >>";
+    let links = format!("/Annots [<< /Type /Annot {to} >>]");
+    let scan = (SCAN.0, &links[..]);
+    let x = extract(&pictures(&[scan, scan, scan]));
+    let address = "https://example.org/a".to_string();
+    let pages = ["page/1", "page/2", "page/3"];
+    assert_eq!(texts(&x), pages.map(|p| (p.to_string(), address.clone())));
+    let why = "3 pages show only images, page 1 the first; text in images is not read";
+    assert_eq!(partial(&x), format!("members 4..6 not scanned ({why})"));
+
+    let x = extract(&pictures(&[TEXT, ("", &links[..])]));
+    assert_eq!(x.status(), TargetStatus::Scanned);
+    // What is written in a note is.
+    let note = "/Annots [<< /Type /Annot /Subtype /Text /Contents (Paid) >>]";
+    let x = extract(&pictures(&[TEXT, (SCAN.0, note)]));
+    assert_eq!(x.status(), TargetStatus::Scanned);
 }
 
 #[test]
@@ -1373,7 +1532,7 @@ fn scan_files(dir: &Path, budget: u32, cached: bool, files: &[&str]) -> Output {
         for budget in [LONG, SHORT] {
             let config = homes.path().join(format!("{budget}/.config/riskgrep"));
             fs::create_dir_all(&config).unwrap();
-            let limits = format!("[limits]\ntime_budget_ms = {budget}\n");
+            let limits = format!("path_allowlist = false\n[limits]\ntime_budget_ms = {budget}\n");
             fs::write(config.join("config.toml"), limits).unwrap();
         }
         homes
@@ -1598,6 +1757,8 @@ fn scan_all(files: &[(&str, Vec<u8>)]) -> Vec<TargetReport> {
     }
     let cfg = Config {
         no_cache: true,
+        // The rules leave out files named `.pdf`, so text in one has no key.
+        path_allowlist: false,
         ..Config::default()
     };
     let mut g = RiskGrep::with_cache_dir(cfg, None, Some(cache.path().into())).unwrap();
@@ -1750,85 +1911,138 @@ fn like_text(pages: &[&[u8]], trailer: &str) -> Vec<u8> {
     d.finish(&pages, trailer)
 }
 
+fn encrypted() -> Vec<u8> {
+    let o = "28bf4e5e4e758a4164004e56fffa01082e2e00b6d0683e802f0ca9fe6453697a";
+    let filter = "/Filter /Standard /V 1 /R 2";
+    let trailer = format!("/Encrypt << {filter} /O <{o}> /U <{o}> /P -4 >>");
+    like_text(&[&pdf_lines("HIDDEN")], &trailer)
+}
+
 /// Text with a key of its own that has a header in it, and more or less of a
 /// document.
 fn texts_with_a_header() -> Vec<(&'static str, Vec<u8>)> {
     let own = key(30);
     let mentioned = format!("if head.startswith(b'%PDF-'):\n    {own}\n");
     let quoted = format!("PDF = '%PDF-1.4\\n1 0 obj << /Type /Catalog >> endobj'\n{own}\n");
-    let encrypted = {
-        let o = "28bf4e5e4e758a4164004e56fffa01082e2e00b6d0683e802f0ca9fe6453697a";
-        let filter = "/Filter /Standard /V 1 /R 2";
-        let trailer = format!("/Encrypt << {filter} /O <{o}> /U <{o}> /P -4 >>");
-        like_text(&[&pdf_lines("HIDDEN")], &trailer)
-    };
     let with = |pdf: &[u8]| [own.as_bytes(), b"\n", pdf].concat();
     vec![
         ("mentioned.py", mentioned.into_bytes()),
         ("quoted.py", quoted.into_bytes()),
         ("cut.sh", with(&like_text(&[b""], "")[..9500])),
         ("images.sh", with(&like_text(&[b"0 0 9 9 re f"], ""))),
-        ("encrypted.sh", with(&encrypted)),
+        ("encrypted.sh", with(&encrypted())),
     ]
 }
 
+/// Only the name says that a file with other data ahead of a header is a
+/// document. Under any other it is what it would be without one.
 #[test]
-fn text_with_a_pdf_header_keeps_its_result_whatever_the_document_gives() {
-    for (name, data) in texts_with_a_header() {
-        // The same without a header is text and nothing else.
+fn a_pdf_header_after_other_data_means_nothing_without_the_name() {
+    let readable = like_text(&[&pdf_lines(&key(32))], "");
+    let readable = [key(30).as_bytes(), b"\n", &readable].concat();
+    let binary = [&b"\0\x01"[..], &synth::pdf(&[&key(32)])].concat();
+    let mut files = texts_with_a_header();
+    files.push(("readable.sh", readable));
+    files.push(("binary.bin", binary));
+    for (name, data) in files {
         let at = data.windows(5).position(|w| w == b"%PDF-").unwrap();
         let mut plain = data.clone();
         plain[at + 3] = b'X';
         let with = scan_stored(&stored(name, &data));
         let without = scan_stored(&stored(name, &plain));
         for (with, without) in with.iter().zip(&without) {
-            assert_eq!(with.status, TargetStatus::Scanned, "{}", with.target);
-            assert_eq!(with_key(with).len(), 1, "{}", with.target);
-            let shown = |t: &TargetReport| format!("{:?} {:?}", t.scores, t.container);
+            let shown = |t: &TargetReport| {
+                format!(
+                    "{:?} {:?} {:?} {:?}",
+                    t.status, t.scores, t.evidence, t.container
+                )
+            };
             assert_eq!(shown(with), shown(without), "{}", with.target);
         }
     }
+}
 
-    // A document that can be read adds to what the text has.
-    let pdf = like_text(&[b"", &pdf_lines(&key(32))], "");
-    let script = [key(31).as_bytes(), b"\nexit\n", &pdf].concat();
-    let targets = scan_stored(&stored("a.sh", &script));
-    assert_eq!(with_key(&targets[0]), ["", "page/2"]);
-    for t in &targets[1..] {
-        assert_eq!(with_key(t), ["a.sh", "a.sh!/page/2"], "{}", t.target);
+/// The status is the document's, with the reason, and a finding in the text
+/// around it counts besides.
+#[test]
+fn a_document_behind_text_has_the_status_it_has_without_it() {
+    let mut d = PdfDoc::default();
+    d.stream("", &[b' '; 9000]);
+    let one = page(&mut d, &pdf_lines("Cover"), "", "");
+    let in_part = d.finish_with(&[one], "99 0 R", "", "");
+    let documents = [
+        ("whole", like_text(&[b"", &pdf_lines("Cover")], "")),
+        ("in part", in_part),
+        ("no text", like_text(&[b"0 0 9 9 re f"], "")),
+        ("encrypted", encrypted()),
+        ("cut", like_text(&[b""], "")[..9500].to_vec()),
+        ("nothing", [&b"%PDF-1.4 "[..], &[b'x'; 9000]].concat()),
+    ];
+    let store = |data: &[u8]| {
+        let mut files = stored("a.PDF", data);
+        files.push(("alone.zip".into(), synth::zip(&[("a.PDF", data.to_vec())])));
+        files
+    };
+    for (what, doc) in documents {
+        let ahead = [b"a line\n", key(31).as_bytes(), b"\n"].concat();
+        let plain = scan_stored(&store(&doc));
+        let behind = scan_stored(&store(&[&ahead[..], &doc].concat()));
+        for (t, plain) in behind.iter().zip(&plain) {
+            assert_eq!(t.status, plain.status, "{what} {}", t.target);
+            assert_eq!(with_key(t).len(), 1, "{what} {}", t.target);
+            assert!(t.scores.values().any(|s| *s >= 95.0), "{what} {}", t.target);
+        }
+        // Without one, and for data that is no text.
+        for ahead in [&b"a line\n"[..], b"\0\n"] {
+            let t = scan_stored(&store(&[ahead, &doc].concat()));
+            let status =
+                |t: &[TargetReport]| -> Vec<_> { t.iter().map(|t| t.status.clone()).collect() };
+            assert_eq!(status(&t), status(&plain), "{what}");
+        }
+    }
+    // Both the text and the document.
+    let doc = like_text(&[b"", &pdf_lines(&key(32))], "");
+    let t = scan_stored(&stored(
+        "a.pdf",
+        &[key(31).as_bytes(), b"\n", &doc].concat(),
+    ));
+    assert_eq!(with_key(&t[0]), ["", "page/2"]);
+    for t in &t[1..] {
+        assert_eq!(with_key(t), ["a.pdf", "a.pdf!/page/2"], "{}", t.target);
     }
 }
 
-/// Nothing says that such a file is a document until it has been read as one.
 #[test]
-fn text_with_a_pdf_header_is_scanned_when_the_reader_fails_and_not_cached() {
-    let (name, data) = texts_with_a_header().remove(1);
-    let mut files = stored(name, &data);
-    let zip = files[1].1.clone();
-    let deep = synth::zip(&[("c.zip", synth::zip(&[("b.zip", zip)]))]);
-    files.push(("deep.zip".into(), deep));
-    // A document whose own bytes say nothing.
-    let doc = [&b"a line\n"[..], &like_text(&[&pdf_lines(&key(33))], "")].concat();
-    files.extend(stored("doc.txt", &doc));
-    let names: Vec<&str> = files.iter().map(|(n, _)| &n[..]).collect();
-    let run = |script: &str| {
-        let dir = installed(Some(script));
-        for (file, data) in &files {
-            fs::write(dir.path().join(file), data).unwrap();
+fn a_reader_that_fails_is_reported_for_a_document_behind_text() {
+    let doc = like_text(&[b""], "");
+    let behind = [b"a line\n", key(33).as_bytes(), b"\n", &doc].concat();
+    let (doc, behind) = (stored("a.pdf", &doc), stored("a.pdf", &behind));
+    for script in [Some("kill -SEGV $$"), Some("sleep 60"), None] {
+        let run = |files: &[(String, Vec<u8>)]| {
+            let dir = installed(script);
+            for (file, data) in files {
+                fs::write(dir.path().join(file), data).unwrap();
+            }
+            let names: Vec<&str> = files.iter().map(|(n, _)| &n[..]).collect();
+            report(&scan_files(dir.path(), SHORT, true, &names))["targets"].clone()
+        };
+        let (plain, with) = (run(&doc), run(&behind));
+        for (t, plain) in with
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(plain.as_array().unwrap())
+        {
+            assert_ne!(t["status"], "scanned", "{script:?}: {t}");
+            for k in ["status", "reason"] {
+                assert_eq!(t[k], plain[k], "{script:?}: {t}");
+            }
+            assert!(
+                t["scores"]["secret"].as_f64().unwrap() >= 95.0,
+                "{script:?}: {t}"
+            );
         }
-        let r = report(&scan_files(dir.path(), SHORT, true, &names));
-        let scores = r["targets"].as_array().unwrap().iter().map(|t| {
-            assert_eq!(t["status"], "scanned", "{script}: {t}");
-            t["scores"]["secret"].as_f64().unwrap_or(0.0) >= 95.0
-        });
-        scores.collect::<Vec<_>>()
-    };
-    let failed = [[true; 5].as_slice(), &[false; 4]].concat();
-    for script in ["kill -SEGV $$", "exit 3", "sleep 60"] {
-        assert_eq!(run(script), failed, "{script}");
     }
-    // With a reader that works, what it finds counts.
-    assert_eq!(run(&format!("exec '{HELPER}' \"$@\"")), [true; 9]);
 }
 
 #[test]
@@ -1847,9 +2061,9 @@ fn a_document_behind_other_data_is_read_in_git_and_not_on_stdin() {
         (&TargetStatus::Scanned, vec![""])
     );
     for (i, doc) in behind(b"\0\n", &key(34)).iter().enumerate() {
+        // Standard input has no name.
         let t = g.scan_bytes("<stdin>", doc).targets.remove(0);
-        let reason = "pdf not scanned on standard input".into();
-        assert_eq!(t.status, TargetStatus::Unscanned { reason });
+        assert_eq!(t.status, TargetStatus::Scanned);
         let t = g.scan_blob("a.pdf", &[b'2', i as u8], doc, None);
         assert_eq!(
             (&t.status, with_key(&t)),

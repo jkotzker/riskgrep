@@ -30,6 +30,8 @@ pub mod client;
 #[cfg(feature = "pdf-reader")]
 mod content;
 #[cfg(feature = "pdf-reader")]
+mod cover;
+#[cfg(feature = "pdf-reader")]
 pub mod helper;
 #[cfg(feature = "pdf-reader")]
 mod text;

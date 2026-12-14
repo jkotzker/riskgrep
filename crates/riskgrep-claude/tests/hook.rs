@@ -2488,21 +2488,22 @@ fn a_pdf_behind_other_data_is_read_and_text_is_not_held_up_by_it() {
     assert_eq!(d, "deny", "{reason}");
     assert!(reason.contains("report.pdf!/page/2"), "{reason}");
 
-    // Text that looks like one is scanned as ever, whatever its reader does.
-    let source = "PDF = '%PDF-1.4\\n1 0 obj << /Type /Catalog >> endobj'\n";
-    for script in ["kill -SEGV $$", "sleep 60"] {
-        let (_d, hook) = hook_with_reader(script);
-        let e = Env::new();
-        e.user_config("[claude_code]\ntime_budget_ms = 8000\n");
-        let clean = e.write("clean.py", source.as_bytes());
-        let key = e.write("key.py", format!("{source}{}", aws_file()).as_bytes());
-        let out = e.run_with(&hook, "Read", json!({ "file_path": clean }));
-        assert_eq!(out.stdout, "", "{script}");
-        let (d, reason) = e
-            .run_with(&hook, "Read", json!({ "file_path": key }))
-            .decision();
-        assert_eq!(d, "deny", "{script}: {reason}");
-    }
+    // A file of another name starts no reader, and a secret in one that cannot
+    // be read still decides.
+    let (_d, hook) = hook_with_reader("sleep 60");
+    let e = Env::new();
+    e.user_config("path_allowlist = false\n[claude_code]\ntime_budget_ms = 8000\n");
+    let source = "PDF = '%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj'\n";
+    let clean = e.write("clean.py", source.as_bytes());
+    let start = std::time::Instant::now();
+    let out = e.run_with(&hook, "Read", json!({ "file_path": clean }));
+    assert_eq!(out.stdout, "");
+    assert!(start.elapsed().as_secs() < 4);
+    let key = e.write("key.pdf", format!("{source}{}", aws_file()).as_bytes());
+    let (d, reason) = e
+        .run_with(&hook, "Read", json!({ "file_path": key }))
+        .decision();
+    assert_eq!(d, "deny", "{reason}");
 }
 
 #[test]

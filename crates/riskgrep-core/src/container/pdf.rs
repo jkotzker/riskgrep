@@ -12,7 +12,7 @@
 //! are scanned, and the rest are reported as not read.
 
 use super::{Cause, ContainerError, Extractor, Flow, Hidden, MemberMeta, NotRead, Region, Walk};
-use crate::classify::{pdf_header, Source};
+use crate::classify::{pdf_header, Source, PDF_HEADER_IN};
 use crate::pdf::client::{self, End, Limits, Page};
 use crate::pdf::{flag, Refusal, VERSION};
 use std::io;
@@ -23,8 +23,6 @@ pub const FILE_MAX: u64 = 256 << 20;
 
 /// Heap the helper may use, the document included.
 pub const HEAP_MAX: u64 = 512 << 20;
-
-const NOT_READABLE: &str = "pdf structure not readable";
 
 /// The reason a document whose structure gives no page gets.
 const NO_PAGE: &str = "pdf has no readable page";
@@ -51,48 +49,13 @@ pub struct Pdf;
 
 pub static PDF: Pdf = Pdf;
 
-/// A PDF whose header is not at the start of the file.
-pub struct Inside;
-
-pub static INSIDE: Inside = Inside;
-
-impl Extractor for Inside {
-    fn id(&self) -> &'static str {
-        PDF.id()
-    }
-
-    fn version(&self) -> u32 {
-        PDF.version()
-    }
-
-    fn slow(&self) -> bool {
-        PDF.slow()
-    }
-
-    fn guess(&self) -> bool {
-        true
-    }
-
-    /// Read from the header on. The library finds the objects by itself when
-    /// the offsets in the document count what is ahead of it.
-    fn extract(
-        &self,
-        src: &dyn Source,
-        size: u64,
-        walk: &mut dyn Walk,
-    ) -> Result<(), ContainerError> {
-        let at = pdf_header(src, size).ok_or(ContainerError(NOT_READABLE.into()))?;
-        PDF.extract(&From { src, at }, size - at, walk)
-    }
-}
-
 /// `src` without its first `at` bytes.
-struct From<'a> {
+struct Rest<'a> {
     src: &'a dyn Source,
     at: u64,
 }
 
-impl Source for From<'_> {
+impl Source for Rest<'_> {
     fn range(&self, offset: u64, len: u64) -> io::Result<Vec<u8>> {
         self.src.range(self.at.saturating_add(offset), len)
     }
@@ -136,12 +99,16 @@ impl Extractor for Pdf {
             text: walk.bytes_left().saturating_add(1),
             deadline: now + walk.deadline().saturating_duration_since(now) / 2,
         };
-        let answer = client::read(src, size, limits);
+        // Read from its header on. The library finds the objects by itself when
+        // the offsets in the document count what is ahead of it.
+        let head = src.range(0, size.min(PDF_HEADER_IN as u64));
+        let at = head.ok().and_then(|h| pdf_header(&h)).unwrap_or(0) as u64;
+        let answer = client::read(&Rest { src, at }, size - at, limits);
         let why = match answer.end {
             End::Done if answer.besides.pages == 0 => Some(NO_PAGE),
             End::Done => None,
             End::Refused(Refusal::Encrypted) => Some("pdf is encrypted"),
-            End::Refused(Refusal::Structure) => Some(NOT_READABLE),
+            End::Refused(Refusal::Structure) => Some("pdf structure not readable"),
             End::Failed(fault) => Some(fault.reason()),
         };
         let has_text = |page: &Page| matches!(page, Page::Text(at, _) if !answer.text(at).trim_ascii().is_empty());
@@ -158,16 +125,19 @@ impl Extractor for Pdf {
         // Pages that show only images, and the first.
         let (mut images, mut first) = (0, 0);
         for (page, n) in answer.pages.iter().zip(1u64..) {
+            if let Page::Text(_, flag::IMAGES) = page {
+                images += 1;
+                if images == 1 {
+                    first = n;
+                }
+                // It may have links.
+                if !has_text(page) {
+                    continue;
+                }
+            }
             let name = format!("page/{n}");
             let flow = match page {
                 Page::Empty => continue,
-                Page::Text(_, flag::IMAGES) => {
-                    images += 1;
-                    if images == 1 {
-                        first = n;
-                    }
-                    continue;
-                }
                 Page::Failed => walk.not_read(
                     MemberMeta {
                         name,

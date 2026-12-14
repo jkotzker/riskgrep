@@ -229,8 +229,7 @@ pub fn appearances<'a>(annotation: &Dict<'a>) -> Vec<Stream<'a>> {
     }
 }
 
-/// What was typed into the annotation's field, the annotation's text, and the
-/// address it links to.
+/// What was typed into the annotation's field, and the annotation's text.
 pub fn values(annotation: &Dict<'_>) -> Vec<String> {
     let mut out = Vec::new();
     let mut field = Some(annotation.clone());
@@ -246,6 +245,13 @@ pub fn values(annotation: &Dict<'_>) -> Vec<String> {
     let mut rich = Vec::new();
     strings(annotation.get(b"RC"), &mut rich);
     out.extend(rich.iter().map(|r| without_markup(r)));
+    out.retain(|v| !v.trim().is_empty());
+    out
+}
+
+/// The address the annotation links to.
+pub fn link(annotation: &Dict<'_>) -> Vec<String> {
+    let mut out = Vec::new();
     if let Some(action) = annotation.get::<Dict<'_>>(b"A") {
         strings(action.get(b"URI"), &mut out);
     }

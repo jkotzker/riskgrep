@@ -10,7 +10,7 @@ use crate::cache::{Cache, ContainerRow, Entry, StatKey};
 use crate::classify::{self, Content, FileClass, Known, Limits, Source, Tail};
 use crate::clock;
 use crate::config::{self, Config};
-use crate::container::{self, Cause, ContainerKind, Extracted, Extractor, Late, Unread};
+use crate::container::{self, Cause, Extracted, Extractor, Late, Unread};
 use crate::engine::{Engine, Scan, ScanError};
 use crate::meta::RuleMeta;
 use crate::model::{
@@ -349,11 +349,6 @@ fn late(ext: &dyn Extractor) -> Late {
 }
 
 impl Behind {
-    /// It may be text and nothing else (see [`Extractor::guess`]).
-    fn guess(&self) -> bool {
-        self.after_content && self.ext.guess()
-    }
-
     fn read(&self, limits: &Limits, deadline: Instant) -> Extracted {
         let read = |source: &dyn Source, size| {
             container::extract_first(
@@ -550,9 +545,7 @@ impl Started {
                 self.members.iter_mut().for_each(Text::fail_view);
             }
             Work::Read(_) => {
-                if self.p.behind.as_ref().is_some_and(|b| b.guess()) {
-                    self.not_a_container();
-                } else if let Some(behind) = self.p.behind.take() {
+                if let Some(behind) = self.p.behind.take() {
                     self.p.container = Some(Box::new(Walked {
                         extracted: Extracted::failed(behind.ext.id(), PANICKED.into()),
                         spent: Duration::ZERO,
@@ -564,13 +557,6 @@ impl Started {
                 }
             }
         }
-    }
-
-    /// Nothing was read of what may be a container in the target's text. Its
-    /// result is that of the text, and not cached.
-    fn not_a_container(&mut self) {
-        self.p.behind = None;
-        self.p.hash = None;
     }
 
     /// What the target's own content has given until now.
@@ -1409,8 +1395,6 @@ impl RiskGrep {
         let size = bytes.len() as u64;
         let first = classify(name, head, size);
         let container = match classify::settle(first.clone(), bytes, size, &self.cfg.limits) {
-            // It may be text and nothing else.
-            FileClass::Container(ContainerKind::PdfInside) if first.is_any_text() => None,
             FileClass::Container(kind) => Some(kind),
             _ => None,
         };
@@ -1590,7 +1574,8 @@ impl RiskGrep {
         let size = bytes.len() as u64;
         let head = &bytes[..bytes.len().min(self.cfg.limits.sniff)];
         let first = classify(name, head, size);
-        let class = classify::settle(first.clone(), bytes, size, &self.cfg.limits);
+        let named = (name, head);
+        let class = classify::settle_named(named, first.clone(), bytes, size, &self.cfg.limits);
         if let Some(s) = not_scanned(&class) {
             return Raw::status(name.to_string(), s);
         }
@@ -1810,7 +1795,8 @@ impl RiskGrep {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let first = classify(&name, &head, size);
-        let class = classify::settle(first.clone(), &file, size, &self.cfg.limits);
+        let named = (&name[..], &head[..]);
+        let class = classify::settle_named(named, first.clone(), &file, size, &self.cfg.limits);
         if let Some(s) = not_scanned(&class) {
             return done(s);
         }
@@ -2220,16 +2206,12 @@ impl RiskGrep {
                     });
                     let extracted =
                         read.unwrap_or_else(|| Extracted::failed(behind.ext.id(), PANICKED.into()));
-                    if behind.guess() && extracted.error.is_some() {
-                        s.not_a_container();
-                    } else {
-                        s.p.container = Some(Box::new(Walked {
-                            extracted,
-                            spent: Duration::ZERO,
-                        }));
-                        s.p.behind = None;
-                        self.scan_members(engine, scanner, s, deadline, limit);
-                    }
+                    s.p.container = Some(Box::new(Walked {
+                        extracted,
+                        spent: Duration::ZERO,
+                    }));
+                    s.p.behind = None;
+                    self.scan_members(engine, scanner, s, deadline, limit);
                 }
                 while let Some(w) = (s.p.container.as_mut()).filter(|w| w.extracted.has(kind)) {
                     w.extracted.resume(limits, deadline, kind);
@@ -2262,7 +2244,7 @@ impl RiskGrep {
         if let Some(w) = &p.container {
             return self.settle_container(p, &w.extracted, own, members);
         }
-        if let Some(behind) = p.behind.as_ref().filter(|b| !b.guess()) {
+        if let Some(behind) = &p.behind {
             let unread = Extracted::failed(behind.ext.id(), "timeout".into());
             return self.settle_container(p, &unread, own, members);
         }
@@ -2275,8 +2257,7 @@ impl RiskGrep {
         // Content that is almost all low-entropy values is not cached either,
         // and since its evidence row is never written, the stat-row lookup in
         // `prepare_file` cannot find a hit for it.
-        // Nor is text in which a document is still to be looked for.
-        let hash = p.hash.filter(|_| !own.uncached && p.behind.is_none());
+        let hash = p.hash.filter(|_| !own.uncached);
         if let (Some(c), Some(h), None) = (self.cache.as_ref(), hash, &own.not_read) {
             c.put_entry(h, &p.ekey, &own.evidence, None, own.allowlisted);
             if let Some((k, examined)) = &p.stat {
@@ -2316,7 +2297,7 @@ impl RiskGrep {
         // Set when a member's content is almost all low-entropy values: the
         // container is then not cached, as a file of that content would not
         // be (the container's digest can be as guessable as the member's).
-        let mut uncached = own.uncached || x.is_unsure();
+        let mut uncached = own.uncached;
         for (m, scan) in x.members.iter().zip(scans) {
             let cause = match scan {
                 Ok(scan) => {
@@ -2358,24 +2339,33 @@ impl RiskGrep {
                 });
             }
         }
+        // The text of a document that was not read does not make it read.
+        let whole: Vec<_> = (unread.iter())
+            .filter(|u| !u.partly)
+            .map(|u| u.seq..=u.last)
+            .collect();
+        scanned.retain(|s| !whole.iter().any(|r| r.contains(s)));
+        let own_counts = own_scanned && x.format != container::pdf::PDF.id();
         if let (Some(why), true) = (&own.failed, scanned.is_empty()) {
             return Raw::status(p.target.clone(), unscanned(why));
         }
         let mut status = container::status(
-            own_scanned || !scanned.is_empty(),
+            own_counts || !scanned.is_empty(),
             &unread,
             x.uncovered,
             &x.directories,
             x.error.as_deref(),
         );
-        if let TargetStatus::Unscanned { reason } = status {
-            return Raw::status(p.target.clone(), TargetStatus::Unscanned { reason });
+        // What was found in the text of such a document counts all the same.
+        let not_read = matches!(status, TargetStatus::Unscanned { .. });
+        if not_read && ev_all.is_empty() {
+            return Raw::status(p.target.clone(), status);
         }
-        let text = p.text && own_scanned;
+        let text = p.text && own_scanned && !not_read;
         let text_lines_known = text && text_view::lines_known(own.not_read.as_deref());
         let failed = (own.failed.as_ref()).map(|why| format!("text not scanned ({why})"));
         let read_failed = own.read_failed || failed.is_some();
-        if let Some(not_read) = failed.or(own.not_read) {
+        if let Some(not_read) = failed.or(own.not_read).filter(|_| !not_read) {
             status = TargetStatus::Partial {
                 not_read: match status {
                     TargetStatus::Partial { not_read: more } => format!("{not_read}; {more}"),

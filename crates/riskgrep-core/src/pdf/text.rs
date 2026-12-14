@@ -16,17 +16,20 @@
 //! hayro skips what it cannot read and says nothing, so this module looks for
 //! that itself ([`super::flag`]).
 
+use super::cover::Cover;
 use super::helper::{Answer, Document, PageText};
 use super::{content, flag, Refusal, UNMAPPED_MAX_PERCENT};
 use hayro_interpret::font::{Glyph, GlyphRun, PositionedGlyph};
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::content::ops::TypedInstruction as Op;
 use hayro_interpret::hayro_syntax::content::TypedIter;
-use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
+use hayro_interpret::hayro_syntax::object::{
+    Array, Dict, Name, Number, Object, ObjectIdentifier, Rect as Bounds, Stream,
+};
 use hayro_interpret::hayro_syntax::page::{Page, Resources};
 use hayro_interpret::hayro_syntax::xref::XRef;
 use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf};
-use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect};
+use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use hayro_interpret::{
     interpret, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
     InterpreterCache, InterpreterSettings, InterpreterWarning, SoftMask,
@@ -50,7 +53,13 @@ const AGAIN_COST: usize = 16;
 /// The share of a page, in percent, that its images must cover for a page
 /// without text to count as one that shows images. Less is a logo or an
 /// ornament.
-const IMAGES_MIN_PERCENT: f64 = 50.0;
+const IMAGES_MIN_PERCENT: f64 = 10.0;
+
+/// The size the library takes for a page without one.
+const A4: Rect = Rect::new(0.0, 0.0, 595.0, 842.0);
+
+/// Where nothing is cut off, though numbers stay finite.
+const EVERYWHERE: Rect = Rect::new(-1e9, -1e9, 1e9, 1e9);
 
 /// Forms drawn inside each other that are read in place. Deeper ones are read
 /// by themselves.
@@ -101,8 +110,8 @@ struct Reader<'a> {
     cache: InterpreterCache<'a>,
     /// Streams known to draw no text and nothing else that could.
     blank: HashSet<ObjectIdentifier>,
-    /// The area that the images of a form cover, in the form's own units.
-    images: HashMap<ObjectIdentifier, f64>,
+    /// What the images of a form cover, in its own space.
+    images: HashMap<ObjectIdentifier, Cover>,
     /// Type 3 fonts whose glyphs were read. Text in a glyph is given to the
     /// first page with the font.
     fonts: HashSet<ObjectIdentifier>,
@@ -163,6 +172,8 @@ struct State<'a> {
     line: Affine,
     /// Where the next text goes, or `None` for where the last text ended.
     next: Option<Affine>,
+    /// The bounds of what can be seen, in the space of the stream being read.
+    clip: Rect,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -192,6 +203,7 @@ impl Default for State<'_> {
             leading: 0.0,
             line: Affine::IDENTITY,
             next: Some(Affine::IDENTITY),
+            clip: EVERYWHERE,
         }
     }
 }
@@ -229,7 +241,6 @@ const ANYTHING: Found = Found {
 };
 
 /// A stream being read.
-#[derive(Clone, Copy)]
 struct Active {
     /// With the font and the resources it is drawn with; none for a page.
     key: Option<Key>,
@@ -237,8 +248,10 @@ struct Active {
     found: Found,
     /// Whether nothing it draws was left out for being drawn by itself.
     whole: bool,
-    /// The area that its images cover, in the page's units.
-    images: f64,
+    /// What its images cover, in its own space, and the way there from the
+    /// page's.
+    images: Cover,
+    within: Affine,
 }
 
 /// The matrix a stream is drawn with, exactly: however small the page is
@@ -262,6 +275,8 @@ struct Reading<'a, 'r> {
     xref: &'a XRef,
     layer: Layer,
     flags: u8,
+    /// What of the page is shown.
+    page: Rect,
     /// What is being read, the innermost last.
     active: Vec<Active>,
     read: HashMap<ObjectIdentifier, Found>,
@@ -294,6 +309,7 @@ impl<'a> Reader<'a> {
             xref: page.xref(),
             layer: Layer::new(max),
             flags: 0,
+            page: A4,
             active: Vec::new(),
             read: HashMap::new(),
             keys: HashSet::new(),
@@ -315,20 +331,29 @@ impl<'a> Reader<'a> {
         });
         let (data, flags) = content::of_page(page);
         run.flags |= flags;
+        let shown = rect(page.intersected_crop_box());
+        run.page = match shown.width() > 0.0 && shown.height() > 0.0 {
+            true => shown,
+            false => A4,
+        };
         let whole = Active {
             key: None,
             place: [0; 6],
             found: Found::default(),
             whole: true,
-            images: 0.0,
+            images: Cover::new(run.page),
+            within: Affine::IDENTITY,
         };
         let (_, whole) = run.stream(whole, data, State::default(), &scope);
-        let mut values = Vec::new();
+        let (mut values, mut written) = (Vec::new(), false);
         for annotation in content::annotations(page) {
             for stream in content::appearances(&annotation) {
                 run.wait(stream, State::default(), &scope);
             }
-            values.extend(content::values(&annotation));
+            let own = content::values(&annotation);
+            written |= !own.is_empty();
+            values.extend(own);
+            values.extend(content::link(&annotation));
         }
         while let Some(w) = run.waiting.pop_front() {
             run.flush();
@@ -340,6 +365,8 @@ impl<'a> Reader<'a> {
             run.flags |= flag::MISSING;
         }
         let (mut layer, flags) = (run.layer, run.flags);
+        // Where a link leads is not what the page says.
+        let no_text = !written && layer.text.trim().is_empty();
         // What was typed into a field or written in a note is mostly drawn too.
         for value in values {
             if !layer.text.contains(value.trim()) {
@@ -356,13 +383,7 @@ impl<'a> Reader<'a> {
         if layer.unmapped * 100 > layer.glyphs * UNMAPPED_MAX_PERCENT {
             out.flags |= flag::UNMAPPED;
         }
-        let page = page.intersected_crop_box();
-        let area = (page.width() * page.height()).abs();
-        if out.flags == 0
-            && out.text.trim().is_empty()
-            && whole.images * 100.0 >= area * IMAGES_MIN_PERCENT
-            && whole.images > 0.0
-        {
+        if out.flags == 0 && no_text && whole.images.percent() >= IMAGES_MIN_PERCENT {
             out.flags = flag::IMAGES;
         }
         out
@@ -379,11 +400,8 @@ impl<'a> Reading<'a, '_> {
         if let Some(matrix) = dict.get::<[f64; 6]>(b"Matrix") {
             state.transform(Affine::new(matrix));
         }
-        // Taken from what is known of it, where it is not read again.
-        let scale = state.matrix.determinant().abs();
-        let images = self.reader.images.get(&id).map_or(0.0, |a| a * scale);
         if self.reader.blank.contains(&id) {
-            return self.image(images);
+            return self.images_of(id, &state);
         }
         let font = state.font.as_ref().map_or(0, |f| f.at);
         let full = (id, font, outer.names());
@@ -413,7 +431,7 @@ impl<'a> Reading<'a, '_> {
             // Where it was the last to show text, that would only come twice.
             // After other text, what follows may go on from its end.
             if known || self.placed.get(&(key, place)) == Some(&self.shown) {
-                return self.image(images);
+                return self.images_of(id, &state);
             }
         }
         let same = |a: &Active| a.key.is_some_and(|k| k.0 == id);
@@ -433,17 +451,25 @@ impl<'a> Reading<'a, '_> {
         }
         let own = self.resources(dict, self.active.len() + 1);
         let scope = own.as_ref().unwrap_or(outer);
+        let within = state.matrix.inverse();
+        let bounds = dict.get::<Bounds>(b"BBox").map_or(EVERYWHERE, rect);
+        // Some forms give bounds far larger than a page.
+        let page = within.transform_rect_bbox(self.page);
+        let near = page.inflate(page.width(), page.height());
         let active = Active {
             key: Some(full),
             place,
             found: Found::default(),
             whole: true,
-            images: 0.0,
+            images: Cover::new(bounds.intersect(near)),
+            within,
         };
+        let drawn = state.clone();
+        state.clip = bounds;
         let (blank, active) = self.stream(active, data, state, scope);
-        if active.images > 0.0 {
-            self.reader.images.insert(id, active.images / scale);
-            self.image(active.images);
+        if !active.images.is_empty() {
+            self.reader.images.insert(id, active.images);
+            self.images_of(id, &drawn);
         }
         // One that uses names of its caller may find others on another page.
         if blank && flags == 0 && !active.found.names {
@@ -460,10 +486,17 @@ impl<'a> Reading<'a, '_> {
         }
     }
 
-    /// The stream being read draws images that cover `area`.
-    fn image(&mut self, area: f64) {
+    /// The stream being read draws an image.
+    fn image(&mut self, state: &State<'a>) {
         if let Some(a) = self.active.last_mut() {
-            a.images += area;
+            a.images.image(a.within * state.matrix, state.clip);
+        }
+    }
+
+    /// It draws a form that was read before, here or on another page.
+    fn images_of(&mut self, form: ObjectIdentifier, state: &State<'a>) {
+        if let (Some(a), Some(form)) = (self.active.last_mut(), self.reader.images.get(&form)) {
+            a.images.form(a.within * state.matrix, state.clip, form);
         }
     }
 
@@ -524,12 +557,12 @@ impl<'a> Reading<'a, '_> {
     }
 
     /// Draw what `name` stands for in `named`, if that can draw text. Returns
-    /// whether it can, or is missing. An image covers `unit`.
+    /// whether it can, or is missing.
     fn named(
         &mut self,
         named: &Dict<'a>,
         name: &Name<'_>,
-        unit: f64,
+        state: &State<'a>,
         read: impl FnOnce(&mut Self, Stream<'a>),
     ) -> bool {
         match content::follow(named, name, self.xref) {
@@ -537,7 +570,7 @@ impl<'a> Reading<'a, '_> {
                 let kind = s.dict().get::<Name<'_>>(b"Subtype");
                 let image = kind.is_some_and(|k| k.as_ref() == b"Image");
                 if image {
-                    self.image(unit);
+                    self.image(state);
                 } else {
                     read(self, s);
                 }
@@ -561,6 +594,7 @@ impl<'a> Reading<'a, '_> {
         mut state: State<'a>,
         scope: &Rc<Scope<'a>>,
     ) -> (bool, Active) {
+        let within = active.within;
         self.active.push(active);
         let me = self.active.len();
         data.push(b'\n');
@@ -568,6 +602,8 @@ impl<'a> Reading<'a, '_> {
         let resources = &scope.resources;
         let mut names = HashSet::new();
         let mut saved: Vec<State<'a>> = Vec::new();
+        // The bounds of the path so far, and whether it is complete.
+        let (mut path, mut painted): (Option<Rect>, bool) = (None, true);
         let (mut more, mut ended, mut in_text) = (false, false, false);
         let mut ops = TypedIter::new(&data);
         while let Some(op) = ops.next() {
@@ -576,6 +612,25 @@ impl<'a> Reading<'a, '_> {
                 break;
             }
             ended = false;
+            let points: &[Point] = match &op {
+                Op::MoveTo(p) => &[at(&p.0, &p.1)],
+                Op::LineTo(p) => &[at(&p.0, &p.1)],
+                Op::CubicTo(p) => &[at(&p.0, &p.1), at(&p.2, &p.3), at(&p.4, &p.5)],
+                Op::CubicStartTo(p) => &[at(&p.0, &p.1), at(&p.2, &p.3)],
+                Op::CubicEndTo(p) => &[at(&p.0, &p.1), at(&p.2, &p.3)],
+                Op::RectPath(r) => {
+                    let (from, size) = (at(&r.0, &r.1), at(&r.2, &r.3).to_vec2());
+                    let (x, y) = (from + Vec2::new(size.x, 0.0), from + Vec2::new(0.0, size.y));
+                    &[from, x, y, from + size]
+                }
+                _ => &[],
+            };
+            for p in points {
+                let p = within * state.matrix * *p;
+                let before = path.filter(|_| !painted);
+                path = Some(before.map_or(Rect::from_points(p, p), |r| r.union_pt(p)));
+                painted = false;
+            }
             match op {
                 Op::SaveState(_) => {
                     if in_text {
@@ -698,12 +753,26 @@ impl<'a> Reading<'a, '_> {
                     if in_text {
                         self.settle(&mut state);
                     }
-                    let unit = state.matrix.determinant().abs();
-                    more |= self.named(&resources.x_objects, x.0, unit, |run, form| {
+                    more |= self.named(&resources.x_objects, x.0, &state, |run, form| {
                         run.draw(form, state.clone(), scope);
                     });
                 }
-                Op::InlineImage(_) => self.image(state.matrix.determinant().abs()),
+                Op::InlineImage(_) => self.image(&state),
+                Op::ClipNonZero(_) | Op::ClipEvenOdd(_) => {
+                    if let Some(path) = path.filter(|_| !painted) {
+                        state.clip = state.clip.intersect(path);
+                    }
+                }
+                Op::EndPath(_)
+                | Op::StrokePath(_)
+                | Op::CloseAndStrokePath(_)
+                | Op::FillPathNonZero(_)
+                | Op::FillPathNonZeroCompatibility(_)
+                | Op::FillPathEvenOdd(_)
+                | Op::FillAndStrokeNonZero(_)
+                | Op::FillAndStrokeEvenOdd(_)
+                | Op::CloseFillAndStrokeNonZero(_)
+                | Op::CloseFillAndStrokeEvenOdd(_) => painted = true,
                 Op::NonStrokeColorNamed(n) => {
                     if let Some(name) = n.1.filter(|n| names.insert((b'p', n.to_vec()))) {
                         more |= self.pattern(name, &state, scope);
@@ -722,13 +791,13 @@ impl<'a> Reading<'a, '_> {
             more = true;
             self.flags |= flag::STOPPED;
         }
-        let active = self.active.pop().unwrap_or(active);
+        let active = self.active.pop().expect("pushed above");
         (!active.found.text && !more, active)
     }
 
     fn pattern(&mut self, name: &Name<'_>, state: &State<'a>, scope: &Rc<Scope<'a>>) -> bool {
         self.found(scope.owner, |f| f.names = true);
-        self.named(&scope.resources.patterns, name, 0.0, |run, pattern| {
+        self.named(&scope.resources.patterns, name, state, |run, pattern| {
             run.wait(pattern, state.around(), scope);
         })
     }
@@ -853,9 +922,8 @@ impl<'a> Reading<'a, '_> {
                 }),
                 ..InterpreterSettings::default()
             };
-            let everywhere = Rect::new(-1e9, -1e9, 1e9, 1e9);
             let cache = &self.reader.cache;
-            Context::new(Affine::IDENTITY, everywhere, cache, self.xref, settings)
+            Context::new(Affine::IDENTITY, EVERYWHERE, cache, self.xref, settings)
         });
         let none = Dict::empty;
         let of = |dict: for<'b> fn(&'b Resources<'a>) -> &'b Dict<'a>| {
@@ -890,6 +958,14 @@ impl<'a> State<'a> {
             ..State::default()
         }
     }
+}
+
+fn rect(r: Bounds) -> Rect {
+    Rect::new(r.x0, r.y0, r.x1, r.y1).abs()
+}
+
+fn at(x: &Number, y: &Number) -> Point {
+    Point::new(x.as_f64(), y.as_f64())
 }
 
 /// Write operands.
