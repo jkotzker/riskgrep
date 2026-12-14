@@ -149,6 +149,11 @@ impl View {
     }
 }
 
+/// `text` as its view reads it, or `None` when it would be the same text.
+pub(crate) fn normalized(text: &[u8]) -> Option<Vec<u8>> {
+    View::of(text).map(|v| v.text)
+}
+
 /// What [`Scan::not_read`] says first when the view was not scanned.
 pub(crate) const NOT_SCANNED: &str =
     "text without its invisible and typographic characters not scanned";

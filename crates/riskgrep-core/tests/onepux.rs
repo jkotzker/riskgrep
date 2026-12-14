@@ -204,15 +204,18 @@ fn show_refuses_an_export_whose_passwords_it_cannot_mask() {
         1,
     );
     assert_ne!(mixed, login);
-    // A login export is located by its header alone.
-    for export in [
-        data("onepassword_json"),
-        data("onepassword_json_password_item"),
-        data("onepassword_json_concealed"),
-        data("onepassword_json_history"),
-        data("onepassword_json_typed_field"),
-        data("onepassword_json_totp"),
-        mixed.into_bytes(),
+    // A login export is located by its header alone; the other rule locates
+    // nothing.
+    let by_login = "rule onepassword_json_export does not locate every secret";
+    let by_values = "rule onepassword_export_values matched the content without a location";
+    for (export, why) in [
+        (data("onepassword_json"), by_login),
+        (data("onepassword_json_password_item"), by_values),
+        (data("onepassword_json_concealed"), by_values),
+        (data("onepassword_json_history"), by_values),
+        (data("onepassword_json_typed_field"), by_values),
+        (data("onepassword_json_totp"), by_values),
+        (mixed.into_bytes(), by_login),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("export.data");
@@ -227,12 +230,7 @@ fn show_refuses_an_export_whose_passwords_it_cannot_mask() {
         let Err(refusal) = shown else {
             panic!("a masked view was produced");
         };
-        let why = &refusal.reason;
-        assert!(
-            why.contains("onepassword_export_values matched the content without a location")
-                || why.contains("onepassword_json_export does not locate every secret"),
-            "{why}"
-        );
+        assert!(refusal.reason.starts_with(why), "{why}: {}", refusal.reason);
     }
 }
 

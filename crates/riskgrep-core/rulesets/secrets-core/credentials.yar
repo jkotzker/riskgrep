@@ -362,7 +362,9 @@ rule protonpass_json_export {
 // a "recovery codes" / "backup codes" heading in the first 512 bytes. The
 // `code_lines` post-processor counts the lines in one linear pass (shapes:
 // GitHub hex pairs, Google digit pairs, and ten-character alphanumeric codes
-// containing a digit, each optionally behind a list number or bullet). No YARA
+// containing a digit, each optionally behind a list number or bullet). A code
+// of another shape in the same list is not located, so both rules are
+// `unmaskable`. No YARA
 // pattern describes a code line: patterns without a literal to search for run
 // at every offset, which added about 28% to the instructions of a scan of
 // small text files (measured with `hyperfine -N --export-json` instruction
@@ -372,6 +374,7 @@ rule recovery_codes_named_file {
   meta:
     category = "secret"
     weight = 90
+    unmaskable = true
     family = "recovery_codes"
     family_cap = 90
     post = "code_lines"
@@ -384,6 +387,7 @@ rule recovery_codes_headed_file {
   meta:
     category = "secret"
     weight = 80
+    unmaskable = true
     family = "recovery_codes"
     family_cap = 90
     post = "code_lines"

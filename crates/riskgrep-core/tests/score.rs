@@ -115,7 +115,6 @@ fn score_target_uses_meta_weights_and_tiers() {
         fingerprints: vec![],
         line_complete: false,
         low_entropy: false,
-
         member: None,
     };
     let m = |w: f64, tiers: Option<&str>| RuleMeta {
@@ -128,6 +127,7 @@ fn score_target_uses_meta_weights_and_tiers() {
         line_complete: false,
         low_entropy: false,
         unmaskable: false,
+        show_group: None,
         path_allowlist: false,
     };
     let meta = HashMap::from([
@@ -162,7 +162,6 @@ fn member_ev(rule: &str, member: &str, located: bool) -> riskgrep_core::model::E
         fingerprints: vec![],
         line_complete: false,
         low_entropy: false,
-
         member: Some(member.into()),
     }
 }
@@ -181,6 +180,7 @@ fn container_scores_merge_member_evidence_by_rule() {
         line_complete: false,
         low_entropy: false,
         unmaskable: false,
+        show_group: None,
         path_allowlist: false,
     };
     let meta = HashMap::from([

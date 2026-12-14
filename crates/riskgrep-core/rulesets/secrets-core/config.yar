@@ -30,9 +30,10 @@
 // `Credentials` object are UUIDs), contains no ascending or descending run
 // (`0123456`, `abcdef`), and is not a file path.
 //
-// The JSON and YAML rules are `unmaskable`: each reads a bounded window
-// (2,000 bytes before a brace, 30 lines under a key), and values past it are
-// not located, so `riskgrep show` refuses a file they match.
+// The JSON and YAML rules each read a bounded window (2,000 bytes of an
+// object, 30 lines under a key), and values past it are not located. So they
+// are marked `show_group`: `riskgrep show` finds each group whole and refuses
+// a file in which a value of one would stay unmasked.
 //
 // Weight 80, the same as `generic_api_key`: the evidence is the same kind (a
 // credential-named key with a high-entropy literal), and 80 is the secret
@@ -104,7 +105,7 @@ rule json_credential_object_member {
   meta:
     category = "secret"
     weight = 80
-    unmaskable = true
+    show_group = "json_object"
     family = "credential_assignment"
     family_cap = 80
     post = "allow_regex,span,entropy,stopwords,allow_regex"
@@ -134,7 +135,7 @@ rule yaml_credential_mapping_member {
   meta:
     category = "secret"
     weight = 80
-    unmaskable = true
+    show_group = "yaml_mapping"
     family = "credential_assignment"
     family_cap = 80
     post = "allow_regex,span,entropy,stopwords,allow_regex"

@@ -173,6 +173,37 @@ impl Engine {
         }
     }
 
+    /// Whether rule `key`'s value post-processors keep anything of `range`,
+    /// read as one match, as the rule would were its pattern unbounded. With
+    /// `split` false the processors that find values in a match (`span`) are
+    /// left out, for a range that is one value already. What cannot be told
+    /// counts as kept.
+    pub(crate) fn keeps_value(
+        &self,
+        key: &str,
+        content: &[u8],
+        range: Range<usize>,
+        split: bool,
+    ) -> bool {
+        let Ok(chain) = self.chain(key) else {
+            return true;
+        };
+        let mut work = vec![range];
+        for post in chain.iter().filter(|p| split || !p.splits()) {
+            let mut next = Vec::new();
+            for r in work {
+                match post.apply(content, r) {
+                    PostResult::Keep(r) | PostResult::KeepWithShape(r, _) => next.push(r),
+                    PostResult::KeepAll(rs) => next.extend(rs),
+                    PostResult::Drop => {}
+                    PostResult::Incomplete(..) => return true,
+                }
+            }
+            work = next;
+        }
+        !work.is_empty()
+    }
+
     pub fn rules(&self) -> &yara_x::Rules {
         &self.bundle.rules
     }

@@ -18,7 +18,9 @@
 //! part of the content, a step panics, a rule matched the content without a location
 //! (path rules, which describe the file's name, are not content), or a rule
 //! marked `unmaskable` matched, one whose locations do not cover its secrets
-//! (a password export located by its header row). A text
+//! (a password export located by its header row). A rule marked `show_group`
+//! reads a credential group through a bounded window: the masked text is
+//! refused if any group in it, taken whole, still holds a value of the rule. A text
 //! file no rule matched in its content is refused too: there is nothing to
 //! mask, and the command is not a way to read ordinary files. A refusal
 //! carries a reason and never file content. Formats read by structure
@@ -27,6 +29,8 @@
 //! never names or values. A file of such a format that the scan could not
 //! read whole (an unsupported format, a damaged archive, one past the
 //! container limits) is refused, since its scores would say nothing.
+
+mod groups;
 
 use crate::classify::{FileClass, Known, Limits};
 use crate::config::{Config, ShowConfig};
@@ -624,6 +628,7 @@ fn masked(
             .filter(|s| !inside_marker(&marks, s))
             .collect();
         if outside.is_empty() {
+            check_groups(rg, &text)?;
             let masks = marks.len();
             let lines =
                 newlines(&text) as u64 + u64::from(!text.is_empty() && !text.ends_with(b"\n"));
@@ -644,6 +649,28 @@ fn masked(
     refuse(format!(
         "matches remained outside the markers after {ROUNDS} rounds of masking"
     ))
+}
+
+/// Refuse the masked `text` if a group some rule reads through a bounded
+/// window still holds a value of it, whether or not that rule matched.
+fn check_groups(rg: &RiskGrep, text: &[u8]) -> Result<(), Refusal> {
+    let normalized = crate::text_view::normalized(text);
+    for (key, layout) in rg.show_groups() {
+        for text in [Some(text), normalized.as_deref()].into_iter().flatten() {
+            let left = (groups::candidates(layout, text).into_iter()).any(|c| match c {
+                groups::Candidate::Match(r) => rg.keeps_value(&key, text, r, true),
+                groups::Candidate::Value(r) => rg.keeps_value(&key, text, r, false),
+                groups::Candidate::Unread => true,
+            });
+            if left {
+                let rule = key.split_once(':').map_or(key.as_str(), |(_, r)| r);
+                return refuse(format!(
+                    "rule {rule} does not read the whole of a group in this file"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether `s` lies wholly inside one of `marks` (sorted, disjoint).

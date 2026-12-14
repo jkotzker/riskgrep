@@ -273,6 +273,7 @@ fn meta(weight: f64) -> RuleMeta {
         low_entropy: false,
         path_allowlist: false,
         unmaskable: false,
+        show_group: None,
     }
 }
 
