@@ -990,8 +990,8 @@ fn a_document_without_text_is_unscanned() {
 /// stencil as `/S`, a pattern of the image as `/P`, and forms that draw the
 /// image on the unit square: `/F`, `/N` by way of `/F`, `/M` with a matrix that
 /// makes it as large as the page, `/B` with bounds that leave a hundredth of
-/// it, `/G`, which takes the image from the page, and `/T`, which draws it on a
-/// twentieth.
+/// it, `/G`, which takes the image from the page, `/T`, which draws it on a
+/// twentieth, and `/C`, which shows a hundredth of it.
 fn pictures(pages: &[(&str, &str)]) -> Vec<u8> {
     let mut d = PdfDoc::default();
     let image = "/Type /XObject /Subtype /Image /Width 1 /Height 1";
@@ -1015,10 +1015,12 @@ fn pictures(pages: &[(&str, &str)]) -> Vec<u8> {
     let b = d.stream(&format!("{small} {of_image}"), b"/I Do");
     let g = d.stream(FORM, b"/I Do");
     let t = d.stream(&format!("{FORM} {of_image}"), b"q .05 0 0 1 0 0 cm /I Do Q");
+    let c = d.stream(&format!("{FORM} {of_image}"), b"0 0 .1 .1 re W n /I Do");
     let tile = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1";
     let size = "/BBox [0 0 1 1] /XStep 1 /YStep 1";
     let p = d.stream(&format!("{tile} {size} {of_image}"), b"/I Do");
-    let forms = format!("/F {f} 0 R /N {n} 0 R /M {m} 0 R /B {b} 0 R /G {g} 0 R /T {t} 0 R");
+    let forms =
+        format!("/F {f} 0 R /N {n} 0 R /M {m} 0 R /B {b} 0 R /G {g} 0 R /T {t} 0 R /C {c} 0 R");
     let named = format!("/XObject << /I {i} 0 R /S {s} 0 R {forms} >> /Pattern << /P {p} 0 R >>");
     let pages: Vec<String> = pages
         .iter()
@@ -1132,6 +1134,8 @@ fn pages_that_show_only_images_make_a_document_partial() {
 
 #[test]
 fn pages_with_no_image_to_speak_of_do_not() {
+    let most = "1000000 0 0 1000000 0 0 cm ".repeat(60);
+    let most = format!("q {most} /I Do Q");
     for other in [
         ("", ""),
         ("9 9 m 90 90 l S 5 5 500 700 re f", ""),
@@ -1161,6 +1165,9 @@ fn pages_with_no_image_to_speak_of_do_not() {
         ("q 612 0 0 792 2000 2000 cm /I Do Q", ""),
         ("q 612 0 0 792 2000 0 cm /F Do Q", ""),
         ("q 612 0 0 792 0 0 cm /T Do /T Do Q", ""),
+        ("q 612 0 0 792 0 0 cm /C Do Q", ""),
+        // Larger than any number.
+        (&most, ""),
         ("q 500 0 0 792 0 0 cm /I Do Q", "/CropBox [501 0 612 792]"),
         // One over the other.
         (&"q 200 0 0 200 9 9 cm /I Do Q ".repeat(7), ""),
@@ -1216,9 +1223,14 @@ fn an_archive_names_the_documents_that_show_images() {
 
 /// What a form covers does not depend on where it was drawn first.
 #[test]
-fn a_form_counts_for_what_it_shows_where_it_is_drawn() {
+fn images_of_a_form_count_for_what_they_show_where_it_is_drawn() {
     let full = "q 612 0 0 792 0 0 cm /F Do Q";
+    // Smaller than any number.
+    let least = format!("0.{}1", "0".repeat(400));
+    let least = format!("q 612 0 0 792 0 0 cm {least} 0 0 {least} 0 0 cm /F Do Q");
     for first in [
+        "q 612 0 0 792 0 0 cm 0 0 0 0 0 0 cm /F Do Q",
+        &least,
         "q 612 0 0 792 5000 5000 cm /F Do Q",
         "q 0 0 9 9 re W n 61200 0 0 79200 0 0 cm /F Do Q",
         "q 0.001 0 0 0.001 0 0 cm /F Do Q",
@@ -2124,6 +2136,32 @@ fn an_archive_behind_a_document_is_read() {
             assert_eq!(with_key(named), found, "{}", named.target);
             assert_eq!(named.status, other.status, "{}", named.target);
         }
+    }
+}
+
+/// `riskgrep show` names the format by the same rule as the scan. It refuses
+/// the archive for the document in front of it, which is not read.
+#[test]
+fn show_names_the_format_of_a_document_behind_other_data() {
+    let doc = [b"\0\n", &synth::pdf(&["Cover"])[..]].concat();
+    let zip = [&doc[..], &synth::zip(&[("in.txt", b"plain\n".to_vec())])].concat();
+    let dir = tempfile::tempdir().unwrap();
+    for (name, data, says) in [
+        ("a.pdf", &doc, "format: pdf container\n"),
+        ("B.PDF", &doc, "format: pdf container\n"),
+        ("c.pdf", &zip, "not shown: zip container: part of"),
+        ("d.bin", &doc, "not shown: binary file of unknown format"),
+    ] {
+        fs::write(dir.path().join(name), data).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_riskgrep"))
+            .args(["show", name])
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .output()
+            .unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        let said = String::from_utf8(said).unwrap();
+        assert!(said.contains(says), "{name}: {said}");
     }
 }
 

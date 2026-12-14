@@ -441,7 +441,9 @@ fn show_read(
     let text = class.is_any_text();
     if !text {
         let size = bytes.len() as u64;
-        class = crate::classify::settle(class, bytes.as_slice(), size, &Limits::default());
+        let named = (&*name, head);
+        let limits = Limits::default();
+        class = crate::classify::settle_named(named, class, bytes.as_slice(), size, &limits);
     }
     // A format read from disk by structure keeps the size cap as its text
     // limit, should the file grow before that read.

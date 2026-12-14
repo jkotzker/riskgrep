@@ -165,6 +165,11 @@ struct Font<'a> {
 #[derive(Clone)]
 struct State<'a> {
     matrix: Affine,
+    /// The same since the stream being read began, also where [`transform`]
+    /// leaves `matrix` as it is.
+    ///
+    /// [`transform`]: State::transform
+    own: Affine,
     font: Option<Rc<Font<'a>>>,
     spacing: Spacing,
     leading: f64,
@@ -198,6 +203,7 @@ impl Default for State<'_> {
     fn default() -> Self {
         State {
             matrix: Affine::IDENTITY,
+            own: Affine::IDENTITY,
             font: None,
             spacing: PLAIN,
             leading: 0.0,
@@ -212,6 +218,7 @@ impl State<'_> {
     /// Apply `by` before the matrix, unless everything would end up in one
     /// place: text drawn like that is read as if it were not.
     fn transform(&mut self, by: Affine) {
+        self.own *= by;
         let new = self.matrix * by;
         if new.is_finite() && new.determinant().abs() > 1e-18 {
             self.matrix = new;
@@ -248,17 +255,16 @@ struct Active {
     found: Found,
     /// Whether nothing it draws was left out for being drawn by itself.
     whole: bool,
-    /// Its images, if it is a form, and the way to its space from the page's.
+    /// Its images, if it is a form.
     images: Images,
-    within: Affine,
 }
 
 impl Active {
     /// It draws `images`, which count for the page at once if it is the page.
     fn draw(&mut self, images: &[Rect], state: &State<'_>, page: &mut Cover) {
-        let matrix = self.within * state.matrix;
-        for image in images {
-            let seen = matrix.transform_rect_bbox(*image).intersect(state.clip);
+        let drawn = images.iter().map(|i| state.own.transform_rect_bbox(*i));
+        for image in drawn.filter(Rect::is_finite) {
+            let seen = image.intersect(state.clip);
             match self.key {
                 None => page.add(seen),
                 Some(_) => self.images.add(seen),
@@ -353,7 +359,6 @@ impl<'a> Reader<'a> {
             found: Found::default(),
             whole: true,
             images: Images::default(),
-            within: Affine::IDENTITY,
         };
         run.stream(whole, data, State::default(), &scope);
         let (mut values, mut written) = (Vec::new(), false);
@@ -462,16 +467,15 @@ impl<'a> Reading<'a, '_> {
         }
         let own = self.resources(dict, self.active.len() + 1);
         let scope = own.as_ref().unwrap_or(outer);
-        let within = state.matrix.inverse();
         let active = Active {
             key: Some(full),
             place,
             found: Found::default(),
             whole: true,
             images: Images::default(),
-            within,
         };
         let drawn = state.clone();
+        state.own = Affine::IDENTITY;
         state.clip = dict.get::<Bounds>(b"BBox").map_or(EVERYWHERE, rect);
         let (blank, active) = self.stream(active, data, state, scope);
         self.reader.images.insert(id, active.images);
@@ -600,7 +604,6 @@ impl<'a> Reading<'a, '_> {
         mut state: State<'a>,
         scope: &Rc<Scope<'a>>,
     ) -> (bool, Active) {
-        let within = active.within;
         self.active.push(active);
         let me = self.active.len();
         data.push(b'\n');
@@ -632,7 +635,7 @@ impl<'a> Reading<'a, '_> {
                 _ => &[],
             };
             for p in points {
-                let p = within * state.matrix * *p;
+                let p = state.own * *p;
                 let before = path.filter(|_| !painted);
                 path = Some(before.map_or(Rect::from_points(p, p), |r| r.union_pt(p)));
                 painted = false;
