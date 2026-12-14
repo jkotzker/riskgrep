@@ -309,6 +309,81 @@ path = "export.data"
 expect = 95
 
 [[case]]
+# A Password item: its value in a `password` member.
+rule = "onepassword_export_values"
+synth = "file:onepassword_json_password_item"
+path = "export.data"
+expect = 95
+
+[[case]]
+# A concealed section field.
+rule = "onepassword_export_values"
+synth = "file:onepassword_json_concealed"
+path = "export.data"
+expect = 95
+
+[[case]]
+# A password history alone.
+rule = "onepassword_export_values"
+synth = "file:onepassword_json_history"
+path = "export.data"
+expect = 95
+
+[[case]]
+# A password-typed login field with no designation.
+rule = "onepassword_export_values"
+synth = "file:onepassword_json_typed_field"
+path = "export.data"
+expect = 95
+
+[[case]]
+# A one-time-password seed with no `otpauth` URI.
+rule = "onepassword_export_values"
+synth = "file:onepassword_json_totp"
+path = "export.data"
+expect = 95
+
+[[case]]
+# Secure notes: no password, so not an export of credentials.
+rule = "onepassword_export_values"
+synth = "file:onepassword_json_no_password"
+path = "export.data"
+expect = "none"
+
+[[case]]
+rule = "onepassword_json_export"
+synth = "file:onepassword_json_no_password"
+path = "export.data"
+expect = "none"
+
+[[case]]
+# A login export in the documented layout is the other rule's.
+rule = "onepassword_export_values"
+synth = "file:onepassword_json"
+path = "account.1pux!/export.data"
+expect = "none"
+
+[[case]]
+# Vaults ahead of the account attributes: not the documented layout, so only the `.1pux` name and member identify it.
+rule = "onepassword_export_values"
+synth = "file:onepassword_json_reordered"
+path = "export.data"
+expect = "none"
+
+[[case]]
+rule = "onepassword_export_values"
+synth = "file:onepassword_json_reordered"
+path = "account.1pux!/export.data"
+expect = 95
+
+[[case]]
+# The member name alone identifies nothing.
+rule = "onepassword_export_values"
+synth = "file:onepassword_json_reordered"
+path = "other.zip!/export.data"
+expect = "none"
+
+[[case]]
 rule = "lastpass_csv_export"
 synth = "file:lastpass_csv"
 path = "lastpass_vault_export.csv"

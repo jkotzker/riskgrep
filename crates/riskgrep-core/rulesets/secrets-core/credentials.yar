@@ -115,10 +115,13 @@ rule bitwarden_json_export {
     $hdr in (0..200) and $items and $login and $pw
 }
 
-// source: 1Password export.data, the JSON member of a 1PUX export, once
-// unzipped:  https://support.1password.com/1pux-format/
-// (accounts, then vaults, then items whose loginFields carry a field with
-// the designation "password")
+// source: 1Password export.data, the JSON member of a 1PUX export (a zip with
+// export.attributes, export.data, and a files folder):
+//   https://support.1password.com/1pux-format/
+// (accounts, then vaults, then items). This rule is the documented layout
+// with a login field that has the designation "password", whatever the file
+// is called; its value is not checked, so a login saved without a password
+// counts too. The next rule covers the other places a password can be.
 rule onepassword_json_export {
   meta:
     category = "secret"
@@ -130,6 +133,49 @@ rule onepassword_json_export {
     $pw = /"designation"[ \t\r\n]*:[ \t\r\n]*"password"/
   condition:
     $hdr in (0..64) and $vaults and $login and $pw
+}
+
+// The same export with a password, or a one-time-password seed, anywhere else:
+// - a concealed value in a section field, or an entry of passwordHistory,
+//   both on that page;
+// - a login field of type "P" (the page's password type) with a value, in an
+//   export where no login field is designated as the password (one that is
+//   makes it the first rule's); value and type are matched within one field,
+//   so a brace, or more than 300 bytes, between them hides it;
+// - the value of a one-time-password section field, under the key `totp`: the
+//   page names the field type but not its key, so this is an assumption;
+// - a non-empty `password` member (the page does not say where an item of the
+//   Password kind keeps its value).
+// Also the `export.data` member of a `.1pux` archive with its JSON keys in any
+// order, login field included: the archive name and the member name together
+// identify it, neither alone.
+// No pattern of this rule is named `$hdr`, `$re`, or `$hit`, so it reports no
+// location, on purpose: `riskgrep show` masks what a rule locates, and
+// refuses a file with a match it cannot locate, which is better than a view
+// that prints the passwords.
+rule onepassword_export_values {
+  meta:
+    category = "secret"
+    weight = 95
+  strings:
+    $layout = /\{[ \t\r\n]*"accounts"[ \t\r\n]*:[ \t\r\n]*\[[ \t\r\n]*\{[ \t\r\n]*"attrs"/
+    $vaults = /"vaults"[ \t\r\n]*:/
+    $login = /"loginFields"[ \t\r\n]*:/
+    $pw = /"designation"[ \t\r\n]*:[ \t\r\n]*"password"/
+    $member = /"password"[ \t\r\n]*:[ \t\r\n]*"[^"]/
+    $concealed = /"concealed"[ \t\r\n]*:[ \t\r\n]*"[^"]/
+    $history = /"passwordHistory"[ \t\r\n]*:[ \t\r\n]*\[[ \t\r\n]*\{/
+    $totp = /"totp"[ \t\r\n]*:[ \t\r\n]*"[^"]/
+    $typed_after_value = /"value"[ \t\r\n]*:[ \t\r\n]*"([^"\\]|\\.)+"[^{}]{0,300}"fieldType"[ \t\r\n]*:[ \t\r\n]*"P"/
+    $typed_before_value = /"fieldType"[ \t\r\n]*:[ \t\r\n]*"P"[^{}]{0,300}"value"[ \t\r\n]*:[ \t\r\n]*"[^"]/
+  condition:
+    $vaults and (
+      ($layout in (0..64) and ($member or $concealed or $history or $totp or
+        (not $pw and ($typed_after_value or $typed_before_value)))) or
+      (path iendswith ".1pux!/export.data" and not $layout in (0..64) and
+        (($login and $pw) or $member or $concealed or $history or $totp or
+          $typed_after_value or $typed_before_value))
+    )
 }
 
 // ---- more plaintext password-manager exports -----------------------------------

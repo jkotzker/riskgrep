@@ -94,7 +94,7 @@ riskgrep git install-hook          # writes the pre-commit hook (honours core.ho
 riskgrep git pre-commit            # what the hook runs; also usable by hand
 ```
 
-The hook scores the lines added by the staged changes (`--full-files` or `git.full_files = true` scores whole files; renamed and copied files, binary files such as key stores and tensor files, and partly read files are always scored whole) and exits 1 when a category reaches its `git.block_at` threshold: 80 for `secret`, 75 for `biometric`, and 70 for `financial` (once enabled) by default. It also exits 1 by default for a staged file it could not scan or read only in part, such as a text file over 8 MiB (`git.on_error`, `git.on_partial`). It prints the path, rule identifiers, score, and line numbers, never the matched text.
+The hook scores the lines added by the staged changes (`--full-files` or `git.full_files = true` scores whole files; renamed and copied files, binary files such as key stores and tensor files, and partly read files are always scored whole; a finding that has no line, such as one from a file's name or from `onepassword_export_values` on a 1Password export, counts whichever lines the change added) and exits 1 when a category reaches its `git.block_at` threshold: 80 for `secret`, 75 for `biometric`, and 70 for `financial` (once enabled) by default. It also exits 1 by default for a staged file it could not scan or read only in part, such as a text file over 8 MiB (`git.on_error`, `git.on_partial`). It prints the path, rule identifiers, score, and line numbers, never the matched text.
 
 ## Claude Code hook
 
@@ -127,7 +127,7 @@ walk_files = 20000
 
 `limits.walk_files` is the most files one directory walk visits (default 10,000); a directory with more is reported unscanned, and the Claude Code hook applies the same limit to the files a `Grep` would search, to directory walks, and to the names a `Glob` or a directory-listing MCP tool would reveal.
 
-Zip archives (and jar, docx, xlsx, and wheel files, self-extracting archives, and zip applications), tar archives, and gzip files (`.tar.gz`, `.tgz`, and `.gz`) are opened and their members scanned like files; findings name the member as `archive.zip!/path/in/archive`, `archive.tar.gz!/path/in/archive`, or `app.log.gz!/app.log`. The members of one archive, nested archives included, share these limits, shown with their defaults:
+Zip archives (and jar, docx, xlsx, wheel, and 1Password `.1pux` files, self-extracting archives, and zip applications), tar archives, and gzip files (`.tar.gz`, `.tgz`, and `.gz`) are opened and their members scanned like files; findings name the member as `archive.zip!/path/in/archive`, `archive.tar.gz!/path/in/archive`, or `app.log.gz!/app.log`. The members of one archive, nested archives included, share these limits, shown with their defaults:
 
 ```toml
 [limits]

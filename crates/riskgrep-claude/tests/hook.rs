@@ -342,6 +342,20 @@ fn read_env_secret_denied() {
 }
 
 #[test]
+fn read_1password_export_denied() {
+    let e = Env::new();
+    let export = synth::zip(&[(
+        "export.data",
+        synth::credential_file("onepassword_json_concealed", 1),
+    )]);
+    let f = e.write("account.1pux", &export);
+    let (d, reason) = e.run("Read", json!({ "file_path": f })).decision();
+    assert_eq!(d, "deny");
+    assert!(reason.contains("scored secret 95.0"), "{reason}");
+    assert!(reason.contains("export.data"), "{reason}");
+}
+
+#[test]
 fn read_generic_secret_asks() {
     // The generic rule scores 80: the default secret `ask` threshold.
     let e = Env::new();

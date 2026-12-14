@@ -109,6 +109,55 @@ fn keyed_text(key: &str) -> String {
 }
 
 #[test]
+fn blocks_a_1password_export() {
+    let r = Repo::new();
+    let export = synth::zip(&[(
+        "export.data",
+        synth::credential_file("onepassword_json_concealed", 1),
+    )]);
+    r.write("account.1pux", export);
+    r.stage("account.1pux");
+    r.pre_commit()
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "riskgrep: account.1pux: secret 95.0 (onepassword_export_values in export.data)",
+        ));
+}
+
+/// The rule for passwords outside a login field reports no line, so an edit
+/// anywhere in a tracked export reports it again, baselined or not.
+#[test]
+fn an_edited_1password_export_is_reported_again() {
+    let r = Repo::new();
+    let compact =
+        String::from_utf8(synth::credential_file("onepassword_json_concealed", 1)).unwrap();
+    // One key per line, so that an edit adds one line.
+    let export = compact.replace(",\"", ",\n\"");
+    r.write("export.data", &export);
+    r.stage("export.data");
+    r.git(&["commit", "-q", "--no-verify", "-m", "old"]);
+    let edit = |from: &str, to: &str| {
+        let edited = export.replacen(from, to, 1);
+        assert_ne!(edited, export);
+        r.write("export.data", edited);
+        r.stage("export.data");
+    };
+    let reported =
+        predicate::str::contains("riskgrep: export.data: secret 95.0 (onepassword_export_values");
+
+    edit("\"favIndex\":0", "\"favIndex\":1");
+    r.pre_commit().assert().code(1).stderr(reported.clone());
+
+    r.riskgrep(&["baseline", "export.data"]).assert().code(0);
+    r.stage(".riskgrep-baseline.json");
+    r.pre_commit().assert().code(0).stderr("");
+
+    edit("\"favIndex\":0", "\"favIndex\":2");
+    r.pre_commit().assert().code(1).stderr(reported);
+}
+
+#[test]
 fn blocks_new_secret() {
     let r = Repo::new();
     let k = key(1);
