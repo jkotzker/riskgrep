@@ -121,7 +121,9 @@ pub struct RuleMeta {
     /// Meta `unmaskable = true`: the rule's locations do not cover the
     /// secrets it stands for (a header row, a layout, or one of several
     /// values), so [`crate::show`] refuses a file the rule matches.
-    #[serde(default)]
+    // Stored only when set: the hook parses every rule's metadata on each
+    // cached call.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unmaskable: bool,
 }
 
