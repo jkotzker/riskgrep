@@ -170,6 +170,8 @@ struct ContainerInfo {
     opened: u64,
     /// Members not read whole (empty for a cached container).
     unread: Vec<Unread>,
+    /// See [`ContainerReport::text_lines_known`].
+    text_lines_known: bool,
 }
 
 impl ContainerInfo {
@@ -193,6 +195,7 @@ impl ContainerInfo {
             opened_formats: self.counts.opened_formats,
             path_allowlisted: self.counts.path_allowlisted,
             listed,
+            text_lines_known: self.text_lines_known,
         }
     }
 }
@@ -239,6 +242,7 @@ impl Raw {
                 .saturating_sub(counts.scanned + counts.skipped),
             counts,
             unread: Vec::new(),
+            text_lines_known: text,
         });
         let container = match container {
             Some(info) if !first.is_scanned_itself() && info.all_skipped() => {
@@ -1437,8 +1441,9 @@ impl RiskGrep {
     /// (line numbers of its tail are unknown) or is not text (a key store or
     /// tensor file, whose offsets are not lines of a diff): then all evidence
     /// is kept. A blob that is `partial` only because its view was not scanned
-    /// ([`text_view`]), or because time ran out before all matches were
-    /// checked, was read whole, and keeps the filter.
+    /// ([`text_view`]), because time ran out before all matches were checked,
+    /// or because an archive behind its text was not read whole, keeps the
+    /// filter: the text was read whole. Evidence in the archive is kept.
     pub fn scan_blob(
         &mut self,
         name: &str,
@@ -1448,7 +1453,8 @@ impl RiskGrep {
     ) -> TargetReport {
         let mut raw = self.contain(name, |g| g.prepare_blob(name, blob_id, bytes));
         if let Some(only) = only_lines {
-            if raw.text && text_view::lines_known(&raw.status) {
+            let known = raw.container.as_ref().is_some_and(|c| c.text_lines_known);
+            if raw.text && text_view::target_lines_known(&raw.status, known) {
                 keep_lines(&mut raw.evidence, only);
             }
         }
@@ -2030,7 +2036,8 @@ impl RiskGrep {
     /// The views have a time budget of their own, as long as the one for what
     /// is stored. An archive has at least a quarter of the latter, on top of
     /// it if need be, so that a slow scan of the text ahead of it does not
-    /// leave it unread. Neither has any time after `until`.
+    /// leave it unread. Neither has any time after `until`. Work is stopped up
+    /// to a second late: the rule engine counts time in whole seconds.
     fn work<'e>(
         &self,
         engine: &'e Engine,
@@ -2226,6 +2233,8 @@ impl RiskGrep {
         if let TargetStatus::Unscanned { reason } = status {
             return Raw::status(p.target.clone(), TargetStatus::Unscanned { reason });
         }
+        let text = p.text && own_scanned;
+        let text_lines_known = text && text_view::lines_known(own.not_read.as_deref());
         let failed = (own.failed.as_ref()).map(|why| format!("text not scanned ({why})"));
         let read_failed = own.read_failed || failed.is_some();
         if let Some(not_read) = failed.or(own.not_read) {
@@ -2272,11 +2281,11 @@ impl RiskGrep {
             not_read,
             opened: x.opened,
             unread,
+            text_lines_known,
         };
         if status == TargetStatus::Scanned && !own_scanned && info.all_skipped() {
             return Raw::all_skipped(p.target.clone(), info);
         }
-        let text = p.text && own.failed.is_none();
         let mut raw = Raw::scanned(p.target.clone(), p.rel.clone(), status, ev_all, text);
         raw.read_failed = read_failed;
         raw.container = Some(Box::new(info));

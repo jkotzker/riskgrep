@@ -299,6 +299,7 @@ mod tests {
                 opened_formats: BTreeMap::new(),
                 path_allowlisted: 0,
                 listed: vec![],
+                text_lines_known: false,
             });
             t
         };
