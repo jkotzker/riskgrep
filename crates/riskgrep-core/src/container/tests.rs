@@ -119,9 +119,9 @@ fn lookup(kind: ContainerKind) -> Option<&'static dyn Extractor> {
     (kind == ContainerKind::Zip).then_some(&Test as &'static dyn Extractor)
 }
 
-fn run_with(entries: &[Entry], limits: &Limits, deadline: Instant) -> Extracted {
+fn first(entries: &[Entry], limits: &Limits, deadline: Instant) -> Extracted {
     let bytes = build(entries);
-    let mut x = extract_with(
+    extract_with(
         &Test,
         lookup,
         "",
@@ -129,7 +129,11 @@ fn run_with(entries: &[Entry], limits: &Limits, deadline: Instant) -> Extracted 
         false,
         limits,
         deadline,
-    );
+    )
+}
+
+fn run_with(entries: &[Entry], limits: &Limits, deadline: Instant) -> Extracted {
+    let mut x = first(entries, limits, deadline);
     x.resume(limits, deadline);
     x
 }
@@ -158,6 +162,22 @@ fn unscanned(x: &Extracted) -> String {
         TargetStatus::Unscanned { reason } => reason,
         other => panic!("expected unscanned, got {other:?}"),
     }
+}
+
+/// The scans of the members can end past the deadline without one of them
+/// being cut: the archive is then no less whole for its images.
+#[test]
+fn binary_members_are_told_after_the_time_is_spent() {
+    let limits = Limits::default();
+    let entries = [
+        Entry::Data("a.txt", text("hello\n")),
+        Entry::Data("logo.png", crate::synth::png_1x1()),
+    ];
+    let mut x = first(&entries, &limits, Instant::now() + Duration::from_secs(60));
+    assert!(x.is_pending());
+    x.resume(&limits, Instant::now());
+    assert_eq!(x.status(), TargetStatus::Scanned);
+    assert_eq!(x.skipped_kinds.get("png"), Some(&1));
 }
 
 #[test]

@@ -1369,16 +1369,13 @@ impl Walker<'_> {
 
     /// Count a binary member that was put off under its format. The header
     /// alone does not make it a format whose content is known not to matter:
-    /// see `formats`.
+    /// see `formats`. The checks take a time bounded by the member's size, so
+    /// they are made past the deadline too.
     fn tell_format(&mut self, binary: Binary) {
         if binary.hidden {
             return;
         }
         let Binary { seq, path, .. } = binary;
-        if Instant::now() >= self.deadline {
-            let cause = Cause::CutBinary("limits.time_budget_ms".into());
-            return self.skip_unknown(seq, path, cause);
-        }
         match crate::formats::recognise(&binary.bytes) {
             Some(kind) => {
                 self.out.skipped += 1;

@@ -688,13 +688,12 @@ pub fn settle<S: Source + ?Sized>(
 const ZIP_END: usize = 22;
 const ZIP_HEADER: u64 = 46;
 
-/// The end record when a file ends as a zip archive does. The
-/// record must be where tools look for one (within the longest comment of the
-/// end), and its directory must be there. Offsets count from the start of the
-/// file or of the archive, so the directory is looked for right before the end
-/// records, where encoders write it, and at the offset stated. The signature
-/// alone is four bytes that any binary can hold, and programs that read zip
-/// files do.
+/// The end record when a file ends as a zip archive does. The record must be
+/// where tools look for one (within the longest comment of the end), and its
+/// directory must be there. Offsets count from the start of the file or of the
+/// archive, so the directory is looked for right before the end records, where
+/// encoders write it, and at the offset stated. The signature alone is four
+/// bytes that any binary can hold, and programs that read zip files do.
 pub(crate) fn zip_end<S: Source + ?Sized>(src: &S, size: u64) -> Option<ZipEnd> {
     let n = size.min(ZIP_END as u64 + u64::from(u16::MAX));
     if n < ZIP_END as u64 + ZIP_HEADER {

@@ -369,9 +369,10 @@ impl Extractor for Zip {
                 "zip end record states no entries, but a directory is there".into(),
             ));
         }
-        let comment = match led {
-            Some(at) => comment_after(src, file, at),
-            None => zip.comment().to_vec(),
+        // `found` hides the comment of the record it was made for.
+        let comment = match end {
+            Some(e) if led.is_some() || zip.comment().is_empty() => comment_after(src, file, e.at),
+            _ => zip.comment().to_vec(),
         };
         // The archive, its comment included.
         let size = led.map_or(file, |at| at + END_LEN + comment.len() as u64);
