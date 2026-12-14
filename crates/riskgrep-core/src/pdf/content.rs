@@ -195,6 +195,16 @@ pub fn annotations<'a>(page: &Page<'a>) -> Vec<Dict<'a>> {
     all.filter_iter().collect()
 }
 
+/// What `dict` has by the name `key`. The library takes an object for missing
+/// that it came through on the way to `dict`, as through resources that a page
+/// and a form share, so a reference is followed afresh.
+pub fn follow<'a>(dict: &Dict<'a>, key: &[u8], xref: &'a XRef) -> Option<Object<'a>> {
+    match dict.get_ref(key) {
+        Some(id) => xref.get(id.into()),
+        None => dict.get(key),
+    }
+}
+
 /// The streams that draw the annotation as it is now: the one for its state, or
 /// all of them when it does not say which that is.
 pub fn appearances<'a>(annotation: &Dict<'a>) -> Vec<Stream<'a>> {

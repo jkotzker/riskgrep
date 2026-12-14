@@ -425,12 +425,15 @@ fn values_of_fields_and_notes_are_read_when_they_are_not_drawn() {
 // Text that depends on what draws it.
 
 /// A document whose only page draws `content` with Helvetica as `/F1` and a
-/// [`mapped_font`] as `/F2`, in which `<00010002>` reads `HI`. `add` gives its
+/// [`mapped_font`] as `/F2`, in which `<00010002>` and `(ABCD)` read `HI`. `add` gives its
 /// other resources.
 fn with_fonts(content: &str, add: impl FnOnce(&mut PdfDoc, usize) -> String) -> Vec<u8> {
     let mut d = PdfDoc::default();
     let f1 = d.helvetica();
-    let f2 = mapped_font(&mut d, "<0001> <0048>\n<0002> <0049>");
+    let f2 = mapped_font(
+        &mut d,
+        "<0001> <0048>\n<0002> <0049>\n<4142> <0048>\n<4344> <0049>",
+    );
     let rest = add(&mut d, f2);
     let c = d.deflated("", content.as_bytes());
     let p =
@@ -492,6 +495,155 @@ fn a_form_is_read_again_for_each_font_and_resources_it_is_drawn_with() {
         format!("/XObject << /A {a} 0 R /B {b} 0 R >>")
     });
     assert_eq!(page_text(&bytes), "HI\nLO");
+}
+
+/// The text of a document whose only page draws `content` with the forms
+/// `forms`, the first as `/A`, the second as `/B`, and so on. Each names all
+/// of them, and has the entries and the content given; `FONTS` in the entries
+/// stands for the fonts of [`with_fonts`], which the page has too.
+fn with_forms(content: &str, forms: &[(&str, &str)]) -> String {
+    let bytes = with_fonts(content, |d, f2| {
+        let first = d.add("null") + 1;
+        let all: String = (0..forms.len())
+            .map(|i| format!("/{} {} 0 R ", char::from(b'A' + i as u8), first + i))
+            .collect();
+        for (entries, content) in forms {
+            let entries = entries.replace("FONTS", &format!("/Font << /F2 {f2} 0 R >>"));
+            let own = format!("{FORM} /Resources << /XObject << {all} >> {entries} >>");
+            d.stream(&own, content.as_bytes());
+        }
+        format!("/XObject << {all} >>")
+    });
+    let x = extract(&bytes);
+    assert_eq!(x.status(), TargetStatus::Scanned, "{content} {forms:?}");
+    texts(&x).remove(0).1
+}
+
+/// Reads `ABCD` in Helvetica and `HI` in `/F2`.
+const HI: &str = "BT 72 600 Td (ABCD) Tj ET";
+
+#[test]
+fn a_form_passed_over_still_counts_for_the_forms_around_it() {
+    // `/A` has the text, and is passed over inside the others because it was
+    // just read at that place in that font. They have text all the same.
+    let (one, two, three) = (("", "/A Do"), ("", "/B Do"), ("", "/C Do"));
+    for (content, forms) in [
+        ("/A Do /B Do /F2 9 Tf /B Do", vec![("", HI), one]),
+        ("/A Do /C Do /F2 9 Tf /C Do", vec![("", HI), one, two]),
+        (
+            "/B Do /D Do /F2 9 Tf /D Do",
+            vec![("", HI), one, two, three],
+        ),
+    ] {
+        let t = with_forms(&format!("/F1 9 Tf {content}"), &forms);
+        assert!(t.contains("HI"), "{content}: {t:?}");
+    }
+    // The same for a place, where only the text tells.
+    let half = ("FONTS", "BT /F2 10 Tf 0 0 Td <00020001> Tj ET");
+    let page = "/A Do /B Do BT /F2 10 Tf 72 700 Td <00010002> Tj ET 1 0 0 1 84 700 cm /B Do";
+    assert!(with_forms(page, &[half, one]).contains("HIIH"));
+}
+
+#[test]
+fn forms_that_draw_each_other_are_read_in_every_font_and_place() {
+    let set = "/F1 9 Tf";
+    let text = format!("{HI} /B Do");
+    for (what, content, forms) in [
+        (
+            "seen in the cycle first",
+            "/A Do /F2 9 Tf /B Do",
+            vec![("", text.as_str()), ("", "/A Do")],
+        ),
+        (
+            "a longer one",
+            "/A Do /F2 9 Tf /C Do",
+            vec![("", text.as_str()), ("", "/C Do"), ("", "/A Do")],
+        ),
+        (
+            "text at its end",
+            "/B Do /F2 9 Tf /A Do",
+            vec![
+                ("", "/B Do"),
+                ("", "/C Do"),
+                ("", "/A Do BT 72 600 Td (ABCD) Tj ET"),
+            ],
+        ),
+        (
+            "by itself, in another font",
+            "/A Do",
+            vec![("FONTS", "BT 72 600 Td (ABCD) Tj ET /F2 9 Tf /A Do")],
+        ),
+        (
+            "by way of another, in another font",
+            "/A Do",
+            vec![("", text.as_str()), ("FONTS", "/F2 9 Tf /A Do")],
+        ),
+    ] {
+        let t = with_forms(&format!("{set} {content}"), &forms);
+        assert!(t.contains("HI"), "{what}: {t:?}");
+    }
+    // What a cycle leaves out because it has no end is read where the form is
+    // drawn without it: `/B` draws `/A` right after the text of `/A`, at the
+    // place and with the font and names it had inside of `/A`.
+    let page = "/F2 10 Tf 1 0 0 1 72 600 cm /A Do 1 0 0 1 0 -50 cm /B Do";
+    let bytes = with_fonts(page, |d, _| {
+        let a = d.add("null") + 1;
+        d.stream(FORM, b"BT <00010002> Tj ET 1 0 0 1 0 -50 cm /B Do");
+        d.stream(FORM, b"1 0 0 1 12 50 cm /A Do");
+        format!("/XObject << /A {a} 0 R /B {} 0 R >>", a + 1)
+    });
+    assert_eq!(page_text(&bytes), "HIHI");
+    // Forms that draw each other without end are read to an end.
+    let twice = "BT /F2 9 Tf (ABCD) Tj ET 1 0 0 1 9 9 cm /A Do /B Do 1 0 0 1 0 9 cm /A Do /B Do";
+    assert!(with_forms("/A Do /B Do", &[("FONTS", twice), ("FONTS", twice)]).contains("HI"));
+}
+
+#[test]
+fn objects_that_lead_back_to_themselves_are_found() {
+    // The page's resources are also those of `/B`, inside of `/A`, which has
+    // another font by the name.
+    let mut d = PdfDoc::default();
+    let f1 = d.helvetica();
+    let f2 = mapped_font(&mut d, "<0001> <0048>\n<0002> <0049>");
+    let shared = d.add("null") + 3;
+    let b = d.stream(
+        &format!("{FORM} /Resources {shared} 0 R"),
+        b"BT /F 9 Tf 72 600 Td <00010002> Tj ET",
+    );
+    let a = d.stream(
+        &format!("{FORM} /Resources << /Font << /F {f1} 0 R >> /XObject << /B {b} 0 R >> >>"),
+        b"/B Do",
+    );
+    let own = format!("<< /Font << /F {f2} 0 R >> /XObject << /A {a} 0 R >> >>");
+    assert_eq!(d.add(own), shared);
+    let c = d.stream("", b"/A Do");
+    let p = format!("/Resources {shared} 0 R /Contents {c} 0 R");
+    assert_eq!(page_text(&d.finish(&[p], "")), "HI");
+
+    // The pattern of a form draws the form, in another font.
+    let bytes = with_fonts("/F1 9 Tf /A Do", |d, f2| {
+        let pattern = d.add("null") + 2;
+        let form = d.stream(
+            &format!("{FORM} /Resources << /Pattern << /P {pattern} 0 R >> >>"),
+            format!("{HI} /Pattern cs /P scn").as_bytes(),
+        );
+        let entries = format!("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9 /Resources << /Font << /F2 {f2} 0 R >> /XObject << /A {form} 0 R >> >>");
+        assert_eq!(d.stream(&entries, b"/F2 9 Tf /A Do"), pattern);
+        format!("/XObject << /A {form} 0 R >>")
+    });
+    assert!(texts(&extract(&bytes))[0].1.contains("HI"));
+}
+
+#[test]
+fn a_form_for_each_character_is_read_at_any_scale() {
+    for scale in ["1", "0.001", "0.00004", "0.0000001"] {
+        let mut content = format!("{scale} 0 0 {scale} 0 0 cm\n");
+        for i in 0..6 {
+            content.push_str(&format!("q 1 0 0 1 {} 700 cm /A Do Q\n", 72 + 6 * i));
+        }
+        let form = ("FONTS", "BT /F2 10 Tf <0001> Tj ET");
+        assert_eq!(with_forms(&content, &[form]), "HHHHHH", "{scale}");
+    }
 }
 
 #[test]
@@ -577,6 +729,12 @@ fn text_that_goes_on_in_a_form_stays_in_one_piece() {
         format!("/XObject << {forms} >>")
     });
     assert_eq!(page_text(&bytes), word);
+
+    // A label drawn again where it was, with another value after it.
+    let content = "/F2 10 Tf 1 0 0 1 72 700 cm /A Do q 1 0 0 1 12 0 cm /B Do Q /A Do /A Do 1 0 0 1 12 0 cm /C Do";
+    let show = ["0001", "0002", "00020001"].map(|codes| format!("BT <0001{codes}> Tj ET"));
+    let forms = show.each_ref().map(|s| ("", s.as_str()));
+    assert_eq!(with_forms(content, &forms), "HHHI\nHHHIH");
 
     // A form, a saved state, or a matrix in the middle of a line of text does
     // not lose the place where it goes on, nor the gap before it.
@@ -721,6 +879,19 @@ fn content_that_is_damaged_or_missing_is_never_passed_over() {
     }
     let missing = "content it refers to is missing)";
     assert_eq!(partial_with(|_| "998 0 R".into()), missing);
+    let resources = |kind: fn(&mut PdfDoc) -> usize| {
+        let mut d = PdfDoc::default();
+        let of = kind(&mut d);
+        let form = d.stream(&format!("{FORM} /Resources {of} 0 R"), b"0 0 9 9 re f");
+        let xobject = format!("/XObject << /X {form} 0 R >>");
+        let content = [&pdf_lines("BODY"), &b" /X Do"[..]].concat();
+        let p = page(&mut d, &content, &xobject, "");
+        extract(&d.finish(&[p], "")).status()
+    };
+    let why = format!("member 1 read only in part ({missing}");
+    assert_eq!(resources(|_| 999), TargetStatus::Partial { not_read: why });
+    // Of the wrong kind, but there.
+    assert_eq!(resources(|d| d.stream("", b"")), TargetStatus::Scanned);
     let why = partial_with(|d| {
         format!(
             "{} 0 R",
@@ -948,7 +1119,8 @@ fn a_form_that_draws_itself_is_not_missing() {
     d.set(form, body);
     let xobject = format!("/XObject << /X {form} 0 R >>");
     let p = page(&mut d, b"/X Do", &xobject, "");
-    assert_eq!(page_text(&d.finish(&[p], "")), "MARK");
+    // Once as the page draws it, and once in the font it sets itself.
+    assert_eq!(page_text(&d.finish(&[p], "")), "MARK\nMARK");
 }
 
 #[test]

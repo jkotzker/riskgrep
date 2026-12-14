@@ -10,7 +10,7 @@
 //! after that, each by itself. Images are never decoded.
 //!
 //! A form drawn many times is read again only as far as that can add anything:
-//! not if it has no text, nor at the same place in the same font, and
+//! not if it has no text, nor right after itself at the same place, and
 //! [`AGAIN_MAX`] bytes at most on a page, after which the page says so.
 //!
 //! hayro skips what it cannot read and says nothing, so this module looks for
@@ -214,11 +214,27 @@ struct Found {
     names: bool,
 }
 
+/// What a stream is taken to have while that is not known.
+const ANYTHING: Found = Found {
+    text: true,
+    font: true,
+    names: true,
+};
+
 /// A stream being read.
+#[derive(Clone, Copy)]
 struct Active {
-    id: Option<ObjectIdentifier>,
+    /// With the font and the resources it is drawn with; none for a page.
+    key: Option<Key>,
+    place: Place,
     found: Found,
+    /// Whether nothing it draws was left out for being drawn by itself.
+    whole: bool,
 }
+
+/// The matrix a stream is drawn with, exactly: however small the page is
+/// scaled, two places are two.
+type Place = [u64; 6];
 
 /// A stream with what its text depends on: the places of the font and of the
 /// resources it takes from whatever draws it, or 0.
@@ -241,8 +257,10 @@ struct Reading<'a, 'r> {
     active: Vec<Active>,
     read: HashMap<ObjectIdentifier, Found>,
     keys: HashSet<Key>,
-    /// The same with the matrix they were drawn with, in thousandths.
-    placed: HashSet<(Key, [i64; 6])>,
+    /// The same with the place they were drawn at, and what `shown` was then.
+    placed: HashMap<(Key, Place), usize>,
+    /// Pieces of text shown so far.
+    shown: usize,
     /// Bytes read again so far.
     again: usize,
     waiting: VecDeque<Waiting<'a>>,
@@ -270,7 +288,8 @@ impl<'a> Reader<'a> {
             active: Vec::new(),
             read: HashMap::new(),
             keys: HashSet::new(),
-            placed: HashSet::new(),
+            placed: HashMap::new(),
+            shown: 0,
             again: 0,
             waiting: VecDeque::new(),
             waited: HashSet::new(),
@@ -287,7 +306,13 @@ impl<'a> Reader<'a> {
         });
         let (data, flags) = content::of_page(page);
         run.flags |= flags;
-        run.stream(None, data, State::default(), &scope);
+        let whole = Active {
+            key: None,
+            place: [0; 6],
+            found: Found::default(),
+            whole: true,
+        };
+        run.stream(whole, data, State::default(), &scope);
         let mut values = Vec::new();
         for annotation in content::annotations(page) {
             for stream in content::appearances(&annotation) {
@@ -326,11 +351,12 @@ impl<'a> Reader<'a> {
 }
 
 impl<'a> Reading<'a, '_> {
-    /// Read a stream that a page draws, unless that can add nothing.
+    /// Read a stream that a page draws, unless that can add nothing. The
+    /// streams around it learn what it has and takes all the same, so that
+    /// they are read again where that matters.
     fn draw(&mut self, stream: Stream<'a>, mut state: State<'a>, outer: &Rc<Scope<'a>>) {
         let id = stream.obj_id();
-        let drawn_by_itself = self.active.iter().any(|a| a.id == Some(id));
-        if drawn_by_itself || self.reader.blank.contains(&id) {
+        if self.reader.blank.contains(&id) {
             return;
         }
         let dict = stream.dict();
@@ -338,62 +364,98 @@ impl<'a> Reading<'a, '_> {
             state.transform(Affine::new(matrix));
         }
         let font = state.font.as_ref().map_or(0, |f| f.at);
-        let names = outer.names();
+        let full = (id, font, outer.names());
         let key = |found: Found| {
-            let font = if found.font { font } else { 0 };
-            (id, font, if found.names { names } else { 0 })
+            let font = if found.font { full.1 } else { 0 };
+            (id, font, if found.names { full.2 } else { 0 })
         };
-        let at = state
-            .matrix
-            .as_coeffs()
-            .map(|c| (c * 1000.0).round() as i64);
+        // Zero has two forms.
+        let place = state.matrix.as_coeffs().map(|c| (c + 0.0).to_bits());
         let before = self.read.get(&id).copied();
+        if let Some(found) = before {
+            self.pass_on(found, &state);
+        }
+        if let Some(i) = self.active.iter().position(|a| a.key == Some(full)) {
+            // It draws itself, by way of those after it. What it has is being
+            // read, but not at this place.
+            let here = self.active[i].place == place;
+            for between in &mut self.active[i + 1..] {
+                between.found = ANYTHING;
+                between.whole &= here;
+            }
+            return;
+        }
         if let Some(found) = before {
             let key = key(found);
             let known = self.keys.contains(&key) && !found.text;
-            if known || self.placed.contains(&(key, at)) {
-                return;
-            }
-            if self.again >= AGAIN_MAX {
-                self.flags |= flag::CAPPED;
+            // Where it was the last to show text, that would only come twice.
+            // After other text, what follows may go on from its end.
+            if known || self.placed.get(&(key, place)) == Some(&self.shown) {
                 return;
             }
         }
+        let same = |a: &Active| a.key.is_some_and(|k| k.0 == id);
+        let again = before.is_some() || self.active.iter().any(same);
+        if again && self.again >= AGAIN_MAX {
+            self.flags |= flag::CAPPED;
+            return;
+        }
         if self.active.len() >= DEPTH_MAX {
-            // What it has and takes is not known yet.
-            self.found(0, |f| {
-                *f = Found {
-                    text: true,
-                    font: true,
-                    names: true,
-                }
-            });
+            self.pass_on(ANYTHING, &state);
             return self.wait(stream, state, outer);
         }
         let (data, flags) = content::decode(&stream);
         self.flags |= flags;
-        if before.is_some() {
+        if again {
             self.again += data.len() + AGAIN_COST;
         }
-        let own = dict.get::<Dict<'a>>(b"Resources").map(|own| {
-            Rc::new(Scope {
-                resources: Resources::new(own),
-                owner: self.active.len() + 1,
-            })
-        });
+        let own = self.resources(dict, self.active.len() + 1);
         let scope = own.as_ref().unwrap_or(outer);
-        let (blank, found) = self.stream(Some(id), data, state, scope);
+        let active = Active {
+            key: Some(full),
+            place,
+            found: Found::default(),
+            whole: true,
+        };
+        let (blank, active) = self.stream(active, data, state, scope);
         // One that uses names of its caller may find others on another page.
-        if blank && flags == 0 && !found.names {
+        if blank && flags == 0 && !active.found.names {
             self.reader.blank.insert(id);
         }
-        let mut all = before.unwrap_or_default();
-        all.text |= found.text;
-        all.font |= found.font;
-        all.names |= found.names;
-        self.read.insert(id, all);
-        self.keys.insert(key(all));
-        self.placed.insert((key(all), at));
+        let all = self.read.entry(id).or_default();
+        all.text |= active.found.text;
+        all.font |= active.found.font;
+        all.names |= active.found.names;
+        let key = key(*all);
+        if active.whole {
+            self.keys.insert(key);
+            self.placed.insert((key, place), self.shown);
+        }
+    }
+
+    /// Tell the streams being read that one they draw has text, or takes its
+    /// font from them. That it takes names they know from drawing it.
+    fn pass_on(&mut self, found: Found, state: &State<'a>) {
+        if found.text {
+            self.found(0, |f| f.text = true);
+        }
+        if found.font {
+            let owner = state.font.as_ref().map_or(0, |f| f.owner);
+            self.found(owner, |f| f.font = true);
+        }
+    }
+
+    /// The resources that `dict` has of its own.
+    fn resources(&mut self, dict: &Dict<'a>, owner: usize) -> Option<Rc<Scope<'a>>> {
+        let own = dict.get::<Object<'a>>(b"Resources");
+        if own.is_none() && dict.get_ref(b"Resources").is_some() {
+            self.flags |= flag::ABSENT;
+        }
+        let own = own?.into_dict()?;
+        Some(Rc::new(Scope {
+            resources: Resources::new(own),
+            owner,
+        }))
     }
 
     /// Read `stream` later, by itself.
@@ -435,13 +497,7 @@ impl<'a> Reading<'a, '_> {
         name: &Name<'_>,
         read: impl FnOnce(&mut Self, Stream<'a>),
     ) -> bool {
-        // First, since the library takes an object that leads to itself for a
-        // missing one.
-        let id = named.get_ref(name).map(ObjectIdentifier::from);
-        if id.is_some() && self.active.iter().any(|a| a.id == id) {
-            return true;
-        }
-        match named.get::<Object<'a>>(name) {
+        match content::follow(named, name, self.xref) {
             Some(Object::Stream(s)) => {
                 let kind = s.dict().get::<Name<'_>>(b"Subtype");
                 let image = kind.is_some_and(|k| k.as_ref() == b"Image");
@@ -453,9 +509,7 @@ impl<'a> Reading<'a, '_> {
             // A shading.
             Some(Object::Dict(_)) => false,
             _ => {
-                if id.is_none_or(|id| !self.read.contains_key(&id)) {
-                    self.flags |= flag::ABSENT;
-                }
+                self.flags |= flag::ABSENT;
                 true
             }
         }
@@ -465,15 +519,12 @@ impl<'a> Reading<'a, '_> {
     /// text and draws nothing else that might, and what was found out about it.
     fn stream(
         &mut self,
-        id: Option<ObjectIdentifier>,
+        active: Active,
         mut data: Vec<u8>,
         mut state: State<'a>,
         scope: &Rc<Scope<'a>>,
-    ) -> (bool, Found) {
-        self.active.push(Active {
-            id,
-            found: Found::default(),
-        });
+    ) -> (bool, Active) {
+        self.active.push(active);
         let me = self.active.len();
         data.push(b'\n');
         data.extend_from_slice(END);
@@ -597,7 +648,10 @@ impl<'a> Reading<'a, '_> {
                         }));
                     }
                     let mask = dict.get::<Dict<'a>>(b"SMask");
-                    if let Some(group) = mask.and_then(|m| m.get::<Stream<'a>>(b"G")) {
+                    if let Some(group) = mask
+                        .and_then(|m| content::follow(&m, b"G", self.xref))
+                        .and_then(Object::into_stream)
+                    {
                         more = true;
                         self.wait(group, state.around(), scope);
                     }
@@ -629,8 +683,8 @@ impl<'a> Reading<'a, '_> {
             more = true;
             self.flags |= flag::STOPPED;
         }
-        let found = self.active.pop().map(|a| a.found).unwrap_or_default();
-        (!found.text && !more, found)
+        let active = self.active.pop().unwrap_or(active);
+        (!active.found.text && !more, active)
     }
 
     fn pattern(&mut self, name: &Name<'_>, state: &State<'a>, scope: &Rc<Scope<'a>>) -> bool {
@@ -651,14 +705,9 @@ impl<'a> Reading<'a, '_> {
         {
             return;
         }
-        let own = font.get::<Dict<'a>>(b"Resources").map(|own| {
-            Rc::new(Scope {
-                resources: Resources::new(own),
-                owner: 0,
-            })
-        });
+        let own = self.resources(font, 0);
         for name in glyphs.keys() {
-            if let Some(glyph) = glyphs.get::<Stream<'a>>(&name) {
+            if let Some(Object::Stream(glyph)) = content::follow(&glyphs, &name, self.xref) {
                 self.wait(glyph, State::default(), own.as_ref().unwrap_or(scope));
             }
         }
@@ -666,6 +715,7 @@ impl<'a> Reading<'a, '_> {
 
     /// Add an operator that shows the text `write` writes.
     fn show(&mut self, state: &mut State<'a>, write: impl FnOnce(&mut Vec<u8>)) {
+        self.shown += 1;
         self.found(0, |f| f.text = true);
         let owner = state.font.as_ref().map_or(0, |f| f.owner);
         self.found(owner, |f| f.font = true);
