@@ -2105,7 +2105,7 @@ fn an_archive_of_only_unknown_binaries_follows_on_skipped() {
     e.user_config("[claude_code]\non_skipped = \"ask\"\n");
     let (d, reason) = read_decision(&e, &f, None, None);
     assert_eq!(d, "ask", "{reason}");
-    assert!(reason.contains("unknown format"), "{reason}");
+    assert!(reason.contains("another binary file"), "{reason}");
 }
 
 /// A file name with control characters is written escaped in the decision

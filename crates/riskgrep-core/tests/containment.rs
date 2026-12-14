@@ -19,13 +19,19 @@ enum At {
     Read,
     Scan,
     View,
+    Archive,
     Score,
+    /// From the second time on.
+    ScoreAgain,
     Mask,
 }
 
 /// Names that panic, and where. Every test uses names of its own, since the
 /// tests of this binary share the hooks.
 static ARMED: Mutex<Vec<(At, &'static str)>> = Mutex::new(Vec::new());
+
+/// The targets scored so far.
+static SCORED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn arm(at: At, name: &'static str) {
     let _ = AFTER_READ.set(|p: &Path| trip(At::Read, &p.to_string_lossy()));
@@ -34,10 +40,20 @@ fn arm(at: At, name: &'static str) {
             Stage::Load => At::Load,
             Stage::Scan => At::Scan,
             Stage::View => At::View,
+            Stage::Archive => At::Archive,
             Stage::Score => At::Score,
             Stage::Mask => At::Mask,
         };
         trip(at, name);
+        if at == At::Score {
+            let mut scored = SCORED.lock().unwrap();
+            if scored.iter().any(|s| s == name) {
+                drop(scored);
+                trip(At::ScoreAgain, name);
+            } else {
+                scored.push(name.to_string());
+            }
+        }
     });
     ARMED.lock().unwrap().push((at, name));
 }
@@ -147,13 +163,22 @@ fn a_panic_while_reading_one_archive_leaves_the_others_scanned() {
     middle_file_panics(At::Read, "m-read.zip", 130, &z);
 }
 
-/// The archive is `unscanned` as a whole, though its first member was
-/// already scanned: how much of it was read is not known after a panic.
+/// The target is `partial` because something in it panicked, with `n` keys
+/// from the rest of it.
+fn in_part(t: &TargetReport, n: u32) {
+    let why = t.unseen_part().unwrap_or_else(|| panic!("{:?}", t.status));
+    assert!(why.contains("scan failed unexpectedly"), "{why}");
+    assert_eq!((secret(t), keys(t)), (Some(95.0), n), "{}", t.target);
+}
+
+/// What the other members of the archive gave is kept, and the member that
+/// panicked counts as not read.
 #[test]
-fn a_panic_in_one_archive_member_leaves_other_targets_scanned() {
+fn a_panic_in_one_archive_member_costs_that_member() {
     let z = synth::zip(&[
         ("ok.rs", aws_line(142).into_bytes()),
-        ("member-panics.rs", b"fn main() {}\n".to_vec()),
+        ("member-panics.rs", aws_line(143).into_bytes()),
+        ("z.rs", aws_line(144).into_bytes()),
     ]);
     let d = tempfile::tempdir().unwrap();
     let files = ["a.rs", "m.zip", "z.rs"].map(|n| d.path().join(n));
@@ -164,10 +189,163 @@ fn a_panic_in_one_archive_member_leaves_other_targets_scanned() {
     let mut g = scanner();
     let r = g.scan_paths(&files);
     found(&r.targets[0]);
-    failed(&r.targets[1]);
+    in_part(&r.targets[1], 2);
+    let c = r.targets[1].container.as_ref().unwrap();
+    assert_eq!((c.scanned, c.not_read), (2, 1));
     found(&r.targets[2]);
     disarm("member-panics.rs");
-    found(&g.scan_paths(&files[1..2]).targets[0]);
+    let again = g.scan_paths(&files[1..2]);
+    found(&again.targets[0]);
+    assert_eq!(keys(&again.targets[0]), 3);
+}
+
+/// Text with a key, long enough that its first bytes show nothing of the
+/// archive of `members` behind it.
+fn ahead_of(seed: u64, members: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let pad = "// notes\n".repeat(2000);
+    [
+        pad.as_bytes(),
+        aws_line(seed).as_bytes(),
+        &synth::zip(members),
+    ]
+    .concat()
+}
+
+/// An archive behind a text is read last. A panic there, in one of its
+/// members, or in a member's view costs that much and nothing of the text,
+/// in one scan, in a call of several files, and for a git blob.
+#[test]
+fn a_panic_in_a_late_archive_keeps_the_rest() {
+    let cases = [
+        (At::Archive, "late-read.rs", "late-read.rs", 1),
+        (At::Scan, "late-scan.rs", "late-scan-panics.rs", 3),
+        (At::View, "late-view.rs", "late-view-panics.rs", 4),
+        (At::Archive, "late-inner.rs", "late-inner-panics.rs", 4),
+    ];
+    for (i, (at, name, armed, n)) in cases.into_iter().enumerate() {
+        let seed = 300 + 20 * i as u64;
+        let member = match armed {
+            "late-inner-panics.rs" => ahead_of(seed + 1, &[("x.rs", aws_line(seed + 2).into())]),
+            _ => both_keys(seed + 1).into_bytes(),
+        };
+        // The text has one key, each of the others one more, and the member
+        // that panics two: one it keeps, and one of its view or archive.
+        let members = [
+            ("ok.rs", aws_line(seed + 3).into_bytes()),
+            (if armed == name { "m.rs" } else { armed }, member),
+            ("z.rs", aws_line(seed + 4).into_bytes()),
+        ];
+        let data = ahead_of(seed, &members);
+        let d = tempfile::tempdir().unwrap();
+        let files = ["a.rs", name, "z.rs"].map(|n| d.path().join(n));
+        fs::write(&files[0], aws_line(seed + 5)).unwrap();
+        fs::write(&files[1], &data).unwrap();
+        // Read after the one that panics, with the same scanner.
+        let last = ahead_of(seed + 6, &[("k.rs", both_keys(seed + 7).into_bytes())]);
+        fs::write(&files[2], last).unwrap();
+        arm(at, armed);
+        let mut g = scanner();
+        let check = |targets: &[TargetReport]| {
+            found(&targets[0]);
+            in_part(&targets[1], n);
+            assert!(targets[1].text, "{name}");
+            found(&targets[2]);
+            assert_eq!(keys(&targets[2]), 3);
+        };
+        check(&g.scan_paths(&files).targets);
+        #[cfg(feature = "agent")]
+        {
+            use riskgrep_core::agent::scan::{scan, Job};
+            let cfg = Config {
+                no_cache: true,
+                ..Config::default()
+            };
+            let job = Job::Files(files.to_vec());
+            check(&scan(cfg, None, d.path(), job).unwrap().targets);
+        }
+        in_part(&g.scan_blob(name, name.as_bytes(), &data, None), n);
+        // Nothing of it was cached.
+        disarm(armed);
+        let again = g.scan_paths(&files[1..2]);
+        found(&again.targets[0]);
+        assert_eq!(keys(&again.targets[0]), 5, "{name}");
+        found(&g.scan_blob(name, name.as_bytes(), &data, None));
+    }
+}
+
+/// The other way round, a panic in the scan of the text keeps what the
+/// archive behind it gives. The file then counts as the archive alone.
+#[test]
+fn a_panic_in_a_text_keeps_the_archive_behind_it() {
+    let late = [("k.rs", aws_line(421).into_bytes())];
+    let data = ahead_of(420, &late);
+    let d = tempfile::tempdir().unwrap();
+    let files = ["text-panics.rs", "z.rs"].map(|n| d.path().join(n));
+    fs::write(&files[0], &data).unwrap();
+    fs::write(&files[1], aws_line(422)).unwrap();
+    arm(At::Scan, "text-panics.rs");
+    let mut g = scanner();
+    let r = g.scan_paths(&files);
+    in_part(&r.targets[0], 1);
+    assert!(!r.targets[0].text);
+    assert!(r.targets[0].evidence.iter().all(|e| e.member.is_some()));
+    found(&r.targets[1]);
+    in_part(&g.scan_blob("text-panics.rs", b"late-9", &data, None), 1);
+    disarm("text-panics.rs");
+    let again = g.scan_paths(&files[..1]);
+    found(&again.targets[0]);
+    assert_eq!(keys(&again.targets[0]), 2);
+}
+
+/// A panic while the late result of a call is scored leaves the one before.
+#[cfg(feature = "agent")]
+#[test]
+fn a_panic_in_scoring_a_late_archive_keeps_the_first_result() {
+    use riskgrep_core::agent::scan::{scan, Job};
+    let d = tempfile::tempdir().unwrap();
+    let files = ["late-score.rs", "z.rs"].map(|n| d.path().join(n));
+    let late = [("k.rs", aws_line(411).into_bytes())];
+    fs::write(&files[0], ahead_of(410, &late)).unwrap();
+    fs::write(&files[1], ahead_of(412, &late)).unwrap();
+    arm(At::ScoreAgain, "late-score.rs");
+    let cfg = Config {
+        no_cache: true,
+        ..Config::default()
+    };
+    let r = scan(cfg, None, d.path(), Job::Files(files.to_vec())).unwrap();
+    in_part(&r.targets[0], 1);
+    found(&r.targets[1]);
+    assert_eq!(keys(&r.targets[1]), 2);
+}
+
+/// Without any text of its own, the file has nothing left to report when its
+/// archive panics.
+#[test]
+fn a_panic_in_the_archive_of_a_program_leaves_it_unscanned() {
+    let z = synth::zip(&[("k.rs", aws_line(400).into_bytes())]);
+    let data = [&b"\0\x01\x02\x03"[..], &z].concat();
+    let d = tempfile::tempdir().unwrap();
+    let files = ["late-program.bin", "z.rs"].map(|n| d.path().join(n));
+    fs::write(&files[0], data).unwrap();
+    fs::write(&files[1], aws_line(401)).unwrap();
+    arm(At::Archive, "late-program.bin");
+    let r = scanner().scan_paths(&files);
+    let TargetStatus::Unscanned { reason } = &r.targets[0].status else {
+        panic!("{:?}", r.targets[0].status);
+    };
+    assert!(reason.contains("scan failed unexpectedly"), "{reason}");
+    found(&r.targets[1]);
+    #[cfg(feature = "agent")]
+    {
+        use riskgrep_core::agent::scan::{scan, Job};
+        let cfg = Config {
+            no_cache: true,
+            ..Config::default()
+        };
+        let call = scan(cfg, None, d.path(), Job::Files(files.to_vec())).unwrap();
+        assert_eq!(call.targets[0].status, r.targets[0].status);
+        found(&call.targets[1]);
+    }
 }
 
 /// A key as stored, and one that only the normalized view of the text gives.

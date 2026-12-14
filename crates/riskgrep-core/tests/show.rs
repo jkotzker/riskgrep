@@ -647,6 +647,88 @@ fn an_npz_read_as_a_zip_is_summarised_as_a_zip() {
     assert!(s.contains("format: zip container"), "{s}");
 }
 
+/// Text that ends as an archive does is text to a reader, and is shown as
+/// such, whatever becomes of the archive.
+/// The view ends where an archive behind the text starts: a compressed
+/// member's bytes can be inflated by whoever reads them, and a stored one can
+/// hold what only its own name or encoding gives away.
+#[test]
+fn the_view_ends_where_an_archive_behind_the_text_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys: Vec<String> = (60..63)
+        .map(|n| synth::fake_secret("github_pat", n))
+        .collect();
+    let utf16 = |s: &str| -> Vec<u8> {
+        let units = s.encode_utf16().flat_map(u16::to_le_bytes);
+        [0xFF, 0xFE].into_iter().chain(units).collect()
+    };
+    let body = format!("{}\n{}", keys[0], "a line of text\n".repeat(700));
+    let members = [
+        ("a.ini", keys[1].clone().into_bytes()),
+        ("b.txt", utf16(&keys[1])),
+    ];
+    let zip = synth::zip(&members);
+    let mut damaged = zip.clone();
+    damaged[..4].copy_from_slice(b"XXXX");
+    let empty_first = [&zip[zip.len() - 22..], &zip].concat();
+    let tail = format!("\nmore text {}\n", keys[2]);
+    let cut = |text: &str, n: usize| format!("{text}<{n} bytes of an archive left out>\n");
+    let shown = body.replace(&keys[0], FIXED_MARKER);
+    for behind in [
+        zip.clone(),
+        [&zip[..], tail.as_bytes()].concat(),
+        [&zip[..], &zip].concat(),
+        [&zip[..], &vec![b'x'; 70_000]].concat(),
+        damaged,
+        empty_first,
+    ] {
+        let p = write(&dir, "notes.txt", &[body.as_bytes(), &behind].concat());
+        let (text, masks) = masked(&p);
+        assert_eq!(masks, 1);
+        assert!(text == cut(&shown, behind.len()).into_bytes());
+    }
+    // The line is on its own, and is shown with the last of the text's lines.
+    let p = write(
+        &dir,
+        "notes.txt",
+        &[body.trim_end().as_bytes(), &zip].concat(),
+    );
+    assert!(masked(&p).0 == cut(&shown, zip.len()).into_bytes());
+    let lines = |a, b| {
+        let opts = ShowOptions {
+            lines: Some((a, b)),
+            ..ShowOptions::default()
+        };
+        match show(&p, &opts) {
+            Ok(Shown::Masked { text, lines, .. }) => (String::from_utf8(text).unwrap(), lines),
+            _ => panic!("not masked"),
+        }
+    };
+    assert_eq!(lines(700, 700), ("a line of text\n".to_string(), 701));
+    let (last, _) = lines(701, 900);
+    assert!(last == cut("a line of text\n", zip.len()));
+    // UTF-16 text ends at the same place.
+    let wide = [utf16(&body), zip.clone()].concat();
+    let p = write(&dir, "wide.txt", &wide);
+    assert!(masked(&p).0 == cut(&shown, zip.len()).into_bytes());
+}
+
+/// With nothing to mask ahead of the archive, the file is no different from
+/// text that no rule matches.
+#[test]
+fn text_is_refused_when_only_the_archive_behind_it_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = synth::fake_secret("github_pat", 64);
+    let zip = synth::zip(&[("a.ini", key.into_bytes())]);
+    let b = ["a line of text\n".repeat(700).as_bytes(), &zip].concat();
+    let p = write(&dir, "notes.txt", &b);
+    let refusal = show(&p, &ShowOptions::default()).unwrap_err();
+    assert_eq!(
+        refusal,
+        "no rule matched the text ahead of the archive in the file, so there is nothing to mask"
+    );
+}
+
 #[test]
 fn the_masked_view_counts_its_lines() {
     let dir = tempfile::tempdir().unwrap();

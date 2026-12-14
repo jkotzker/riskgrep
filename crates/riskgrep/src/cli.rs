@@ -122,14 +122,15 @@ pub struct ScanArgs {
     pub on_error: Option<OnError>,
     /// What a target with content that was not read (status partial: text
     /// sampled at its ends, a key store or tensor header past its limit,
-    /// standard input past 64 MiB, an archive with a member not read whole,
-    /// or an `.npz` member that cannot be read) does to the exit status,
+    /// standard input past 64 MiB, an archive with a member not read whole or
+    /// of unknown binary format, or an `.npz` member that cannot be read) does
+    /// to the exit status,
     /// unless a score already met --fail-at: `block` exits 2; `error` follows
     /// --on-error
     #[arg(long, value_enum, default_value = "error")]
     pub on_partial: OnPartial,
     /// What a skipped target (status skipped: an image, a binary of unknown
-    /// format, an archive holding nothing else, a symlink met in a directory
+    /// format, an archive of nothing but binary files, a symlink met in a directory
     /// walk, or a file that is not regular) does to the exit status, unless a
     /// score already met --fail-at: `block` exits 2. A symlink named on the
     /// command line is followed

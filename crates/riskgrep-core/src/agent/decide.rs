@@ -84,16 +84,17 @@ fn is_notebook(target: &str) -> bool {
 /// The merged line ranges (1-based, inclusive) of `t`'s evidence in
 /// `cats`, or `None` when they cannot bound what a partial read would show:
 /// the target was not read whole, is not text, is a notebook, or some of
-/// that evidence comes from a rule not marked line-complete (whose matches
-/// may span lines or go unlocated), has no location, an unknown line (0),
-/// or structural facts.
+/// that evidence is an archive member's, comes from a rule not marked
+/// line-complete (whose matches may span lines or go unlocated), has no
+/// location, an unknown line (0), or structural facts.
 fn flagged_lines(t: &TargetReport, cats: &[&Category]) -> Option<Vec<(u32, u32)>> {
     if !lines_known(&t.status) || !t.text || is_notebook(&t.target) {
         return None;
     }
     let mut ranges = Vec::new();
     for e in t.evidence.iter().filter(|e| cats.contains(&&e.category)) {
-        if !e.line_complete || e.locations.is_empty() || !e.shape.is_empty() {
+        let located = e.member.is_none() && !e.locations.is_empty();
+        if !e.line_complete || !located || !e.shape.is_empty() {
             return None;
         }
         for l in &e.locations {
@@ -119,14 +120,13 @@ fn flagged_lines(t: &TargetReport, cats: &[&Category]) -> Option<Vec<(u32, u32)>
 
 /// ` in backup.zip!/config/.env, and 2 more members`: the container member
 /// with the highest score in `cat` among those with evidence in it, and how
-/// many others have some; `None` for evidence about the file itself.
+/// many others have some; `None` when the file itself has some too.
 fn top_member(t: &TargetReport, cat: &Category) -> Option<String> {
     let mut members: Vec<&str> = Vec::new();
     for e in t.evidence.iter().filter(|e| &e.category == cat) {
-        if let Some(m) = e.member.as_deref() {
-            if !members.contains(&m) {
-                members.push(m);
-            }
+        let m = e.member.as_deref()?;
+        if !members.contains(&m) {
+            members.push(m);
         }
     }
     let score = |m: &str| {
@@ -195,18 +195,18 @@ fn end_sentence(reason: &mut String) {
 }
 
 /// Whether `riskgrep show` can be expected to mask `t`: text read as text
-/// (whole or in part; the command reads it whole), not a container, no
-/// evidence with structural facts, and at least one match located in the
-/// content (a file flagged by its name alone has nothing to mask). This
+/// (whole or in part; the command reads it whole), no evidence with
+/// structural facts, and at least one match located in the content (a file
+/// flagged by its name alone has nothing to mask), none in a member of an
+/// archive behind the text, whose stored bytes the command prints. This
 /// only selects candidates: the caller's `show` confirms the view.
 fn maskable(t: &TargetReport) -> bool {
     t.text
-        && t.container.is_none()
         && matches!(
             t.status,
             TargetStatus::Scanned | TargetStatus::Partial { .. }
         )
-        && t.evidence.iter().all(|e| e.shape.is_empty())
+        && (t.evidence.iter()).all(|e| e.shape.is_empty() && e.member.is_none())
         && t.evidence.iter().any(|e| !e.locations.is_empty())
 }
 
@@ -283,7 +283,8 @@ pub fn decide(
 }
 
 /// Whether `report` gives a decision whatever the content not read yet
-/// holds, so [`decide`] with `on_partial` left out.
+/// holds, so [`decide`] with `on_partial` left out, and `on_error` too: a file
+/// of which nothing is read may still be read.
 pub fn findings_decide(
     report: &Report,
     unresolved: bool,
@@ -292,6 +293,7 @@ pub fn findings_decide(
 ) -> bool {
     let cfg = ClaudeCodeConfig {
         on_partial: OnPartial::Allow,
+        on_error: Action::Allow,
         ..cfg.clone()
     };
     decide(report, unresolved, &cfg, lines) != Decision::NoOpinion
@@ -574,6 +576,24 @@ mod tests {
             Decision::Ask(_) => "ask",
             Decision::Deny(_) => "deny",
         }
+    }
+
+    /// A file of which nothing is read yet may still be read, so what
+    /// `on_error` makes of it is no decision to leave time for.
+    #[test]
+    fn a_file_not_read_yet_decides_nothing() {
+        let cfg = Config::default().claude_code;
+        let mut t = secret_at(&[]);
+        t.evidence.clear();
+        t.scores.clear();
+        t.status = TargetStatus::Unscanned {
+            reason: "timeout".into(),
+        };
+        let one = report(vec![t.clone()]);
+        assert_ne!(decide(&one, false, &cfg, None), Decision::NoOpinion);
+        assert!(!findings_decide(&one, false, &cfg, None));
+        let both = report(vec![t, secret_at(&[(1, 1)])]);
+        assert!(findings_decide(&both, false, &cfg, None));
     }
 
     /// Time that ran out for the view of a text, or for some of its matches,
@@ -1032,6 +1052,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_finding_in_text_is_not_placed_in_the_archive_behind_it() {
+        let cfg = Config::default().claude_code;
+        let mut t = zip_target(&[("config/.env", 95.0)], TargetStatus::Scanned);
+        t.text = true;
+        t.evidence.push(ev("own", "secret", &[(3, 3)]));
+        let Decision::Deny(reason) = decide(&report(vec![t]), false, &cfg, read(9, Some(2))) else {
+            panic!("expected deny");
+        };
+        assert!(!reason.contains("config/.env"), "{reason}");
+        assert!(reason.contains(NP1), "{reason}");
+    }
+
     /// A partial zip target with these (not read, read in part) counts.
     fn counted(not_read: u64, read_in_part: u64) -> TargetReport {
         let mut t = zip_target(
@@ -1268,6 +1301,26 @@ mod tests {
             got.contains("run `/opt/rg/bin/riskgrep show FILE` on a listed file."),
             "{got}"
         );
+    }
+
+    #[test]
+    fn the_masked_view_covers_text_but_not_the_archive_behind_it() {
+        let cfg = Config::default().claude_code;
+        let offered = |members: &[(&str, f64)]| {
+            let mut t = zip_target(members, TargetStatus::Scanned);
+            t.text = true;
+            t.evidence.push(ev("own", "secret", &[(3, 3)]));
+            reason(decide_offering(
+                &report(vec![t]),
+                false,
+                &cfg,
+                None,
+                &|_| Some(BIN.into()),
+            ))
+            .contains("masked")
+        };
+        assert!(offered(&[]));
+        assert!(!offered(&[("a.ini", 95.0)]));
     }
 
     #[test]

@@ -161,7 +161,7 @@ impl Extractor for Tar {
     }
 
     fn version(&self) -> u32 {
-        1
+        3
     }
 
     fn extract(

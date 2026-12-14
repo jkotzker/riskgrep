@@ -217,6 +217,27 @@ pub fn gzip(data: &[u8]) -> Vec<u8> {
     w.finish().expect("gzip finish")
 }
 
+/// A Java class file: a public class `name` with no fields or methods, laid
+/// out as chapter 4 of the JVM specification says.
+pub fn class_file(name: &str) -> Vec<u8> {
+    let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 65];
+    // Four constants: two names, and a class for each.
+    out.extend(5u16.to_be_bytes());
+    for (index, n) in [(1u16, name), (3, "java/lang/Object")] {
+        out.push(1);
+        out.extend((n.len() as u16).to_be_bytes());
+        out.extend(n.as_bytes());
+        out.push(7);
+        out.extend(index.to_be_bytes());
+    }
+    // Public and super, this class, its superclass; no interfaces, fields,
+    // methods, or attributes.
+    for v in [0x21u16, 2, 4, 0, 0, 0, 0] {
+        out.extend(v.to_be_bytes());
+    }
+    out
+}
+
 /// A valid PNG image of one transparent pixel: the signature, then the
 /// `IHDR`, `IDAT`, and `IEND` chunks, each with its checksum.
 pub fn png_1x1() -> Vec<u8> {
