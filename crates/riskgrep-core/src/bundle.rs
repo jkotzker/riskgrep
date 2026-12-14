@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -223,10 +223,31 @@ pub fn load_meta_sidecar(cache_dir: &Path, key: &str) -> Option<HashMap<String, 
     Some(meta.into_iter().collect())
 }
 
-fn write_sidecar(dir: &Path, key: &str, meta: &HashMap<String, RuleMeta>) -> Result<()> {
-    let sorted: BTreeMap<&String, &RuleMeta> = meta.iter().collect();
-    let json = serde_json::to_vec(&sorted).map_err(|e| err(format!("rule metadata: {e}")))?;
-    write_atomic(dir, &sidecar_path(dir, key), &json)
+/// What a load has for the rules cache and did not write yet.
+pub(crate) struct Unsaved {
+    dir: PathBuf,
+    key: String,
+    /// The serialized rules, unless they were read from the cache.
+    rules: Option<Vec<u8>>,
+    meta: HashMap<String, RuleMeta>,
+}
+
+impl Unsaved {
+    /// Write it, which waits for the disk. Each file is synced before it gets
+    /// its name: yara-x checks the structure of the rules it reads back, not
+    /// every byte, so a file torn by a crash could load as other rules. The
+    /// error is the warning to give.
+    pub(crate) fn save(self) -> std::result::Result<(), String> {
+        if let Some(bytes) = &self.rules {
+            let file = self.dir.join(format!("{}.yxb", self.key));
+            write_atomic(&self.dir, &file, bytes).map_err(|e| format!("cache not written: {e}"))?;
+        }
+        let sorted: BTreeMap<&String, &RuleMeta> = self.meta.iter().collect();
+        serde_json::to_vec(&sorted)
+            .map_err(|e| err(format!("rule metadata: {e}")))
+            .and_then(|json| write_atomic(&self.dir, &sidecar_path(&self.dir, &self.key), &json))
+            .map_err(|e| format!("rule metadata not written: {e}"))
+    }
 }
 
 fn add_warning(b: &mut Bundle, msg: String) {
@@ -277,6 +298,20 @@ pub fn load_or_compile_keyed(
     key: &str,
     sidecar: Sidecar,
 ) -> Result<Bundle> {
+    let (mut b, unsaved) = load_or_compile_unsaved(rulesets, cache_dir, key, sidecar)?;
+    if let Some(Err(w)) = unsaved.map(Unsaved::save) {
+        add_warning(&mut b, w);
+    }
+    Ok(b)
+}
+
+/// [`load_or_compile_keyed`] that leaves writing to the cache to the caller.
+pub(crate) fn load_or_compile_unsaved(
+    rulesets: &[&Ruleset],
+    cache_dir: &Path,
+    key: &str,
+    sidecar: Sidecar,
+) -> Result<(Bundle, Option<Unsaved>)> {
     let hash = key.to_string();
     let stopwords = merge_stopwords(rulesets)?;
     let dir = cache_dir.join("bundles");
@@ -285,7 +320,7 @@ pub fn load_or_compile_keyed(
     let mut cache_warning = None;
     match read_cached(cache_dir, &dir, &file, rulesets) {
         Ok(Some((rules, meta))) => {
-            let mut b = Bundle {
+            let b = Bundle {
                 rules,
                 meta,
                 hash,
@@ -298,12 +333,13 @@ pub fn load_or_compile_keyed(
                 Sidecar::IfMissing => !private_file(&sidecar_path(&dir, &b.hash)),
                 Sidecar::Rewrite => true,
             };
-            if rewrite {
-                if let Err(e) = write_sidecar(&dir, &b.hash, &b.meta) {
-                    add_warning(&mut b, format!("rule metadata not written: {e}"));
-                }
-            }
-            return Ok(b);
+            let unsaved = rewrite.then(|| Unsaved {
+                dir,
+                key: b.hash.clone(),
+                rules: None,
+                meta: b.meta.clone(),
+            });
+            return Ok((b, unsaved));
         }
         Ok(None) => {}
         Err(w) => cache_warning = Some(w),
@@ -315,12 +351,13 @@ pub fn load_or_compile_keyed(
         .rules
         .serialize()
         .map_err(|e| err(format!("serialize: {e}")))?;
-    if let Err(e) = write_atomic(&dir, &file, &bytes) {
-        add_warning(&mut b, format!("cache not written: {e}"));
-    } else if let Err(e) = write_sidecar(&dir, &b.hash, &b.meta) {
-        add_warning(&mut b, format!("rule metadata not written: {e}"));
-    }
-    Ok(b)
+    let unsaved = Unsaved {
+        dir,
+        key: b.hash.clone(),
+        rules: Some(bytes),
+        meta: b.meta.clone(),
+    };
+    Ok((b, Some(unsaved)))
 }
 
 /// Compile without reading or writing any cache; for callers with no usable

@@ -5,7 +5,7 @@
 //! The bundle is compiled or loaded only when some target misses the cache;
 //! scoring cached evidence reads the rule-metadata sidecar instead.
 
-use crate::bundle::{self, Sidecar};
+use crate::bundle::{self, Sidecar, Unsaved};
 use crate::cache::{Cache, ContainerRow, Entry, StatKey};
 use crate::classify::{self, Content, FileClass, Known, Limits, Source, Tail};
 use crate::clock;
@@ -136,6 +136,10 @@ pub struct RiskGrep {
     roots: RefCell<HashMap<PathBuf, Option<PathBuf>>>,
     /// [`Config::path_allowlist_applies`].
     allowlist: bool,
+    /// Loaded rules are not written to their cache before
+    /// [`RiskGrep::close_cache`] ([`RiskGrep::for_call`]).
+    save_last: bool,
+    unsaved: Option<Unsaved>,
 }
 
 /// A target before suppression and scoring.
@@ -1005,6 +1009,12 @@ pub fn resolve_rulesets(cfg: &Config, base: Option<&Path>) -> Result<Vec<Ruleset
     Ok(selected)
 }
 
+fn warn_rules_cache(w: &str) {
+    eprintln!("riskgrep: rules cache: {w}");
+}
+
+const NO_CACHE_DIR: &str = "riskgrep: cache disabled: no absolute cache directory";
+
 impl RiskGrep {
     /// Opens the evidence cache and resolves the enabled rulesets; the rules
     /// bundle is loaded on the first cache miss. `repo_root` anchors the
@@ -1013,7 +1023,7 @@ impl RiskGrep {
     pub fn new(cfg: Config, repo_root: Option<&Path>) -> Result<RiskGrep, RiskGrepError> {
         let dir = crate::paths::cache_dir();
         if dir.is_none() {
-            eprintln!("riskgrep: cache disabled: no absolute cache directory");
+            eprintln!("{NO_CACHE_DIR}");
         }
         Self::with_cache_dir(cfg, repo_root, dir)
     }
@@ -1024,6 +1034,43 @@ impl RiskGrep {
         cfg: Config,
         repo_root: Option<&Path>,
         cache_dir: Option<PathBuf>,
+    ) -> Result<RiskGrep, RiskGrepError> {
+        Self::open(cfg, repo_root, cache_dir, Cache::open)
+    }
+
+    /// [`RiskGrep::with_cache_dir`] for a call that must end by `until`,
+    /// in which no scan waits for a write to the caches: the evidence waits
+    /// ([`Cache::open_for_call`]), and so do rules it had to compile, until
+    /// [`RiskGrep::close_cache`].
+    #[cfg(feature = "agent")]
+    pub(crate) fn for_call(
+        cfg: Config,
+        repo_root: Option<&Path>,
+        cache_dir: Option<PathBuf>,
+        until: Instant,
+    ) -> Result<RiskGrep, RiskGrepError> {
+        if cache_dir.is_none() {
+            eprintln!("{NO_CACHE_DIR}");
+        }
+        let mut rg = Self::open(cfg, repo_root, cache_dir, |d| {
+            Cache::open_for_call(d, until.saturating_duration_since(clock::now()))
+        })?;
+        rg.save_last = true;
+        Ok(rg)
+    }
+
+    /// True when [`RiskGrep::close_cache`] has to create a cache, which later
+    /// calls save more by than by the rows of this one.
+    #[cfg(feature = "agent")]
+    pub(crate) fn creates_cache(&self) -> bool {
+        self.unsaved.is_some() || self.cache.as_ref().is_some_and(Cache::is_new)
+    }
+
+    fn open(
+        cfg: Config,
+        repo_root: Option<&Path>,
+        cache_dir: Option<PathBuf>,
+        open_cache: impl FnOnce(&Path) -> Option<Cache>,
     ) -> Result<RiskGrep, RiskGrepError> {
         let cwd = std::env::current_dir().and_then(fs::canonicalize).ok();
         let root = repo_root.map(|r| fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf()));
@@ -1043,7 +1090,7 @@ impl RiskGrep {
             _ => None,
         };
         let cache = match &cache_dir {
-            Some(d) if !cfg.no_cache => Cache::open(d),
+            Some(d) if !cfg.no_cache => open_cache(d),
             _ => None,
         };
         let allowlist = cfg.path_allowlist_applies();
@@ -1064,6 +1111,8 @@ impl RiskGrep {
             search: SearchEnv::from_env(),
             roots: RefCell::new(HashMap::new()),
             allowlist,
+            save_last: false,
+            unsaved: None,
         })
     }
 
@@ -1105,7 +1154,14 @@ impl RiskGrep {
     /// instance still work, uncached (the compiled-rules cache is unaffected).
     /// For callers that end the process without running destructors.
     pub fn close_cache(&mut self) {
+        self.save_rules();
         self.cache = None;
+    }
+
+    fn save_rules(&mut self) {
+        if let Some(Err(w)) = self.unsaved.take().map(Unsaved::save) {
+            warn_rules_cache(&w);
+        }
     }
 
     /// True once the compiled rules bundle has been loaded.
@@ -2306,11 +2362,14 @@ impl RiskGrep {
             Sidecar::IfMissing
         };
         let loaded = match &self.cache_dir {
-            Some(d) => bundle::load_or_compile_keyed(&refs, d, &self.key, sidecar),
-            None => bundle::compile_uncached(&refs),
+            Some(d) => bundle::load_or_compile_unsaved(&refs, d, &self.key, sidecar),
+            None => bundle::compile_uncached(&refs).map(|b| (b, None)),
         };
         let b = match loaded {
-            Ok(b) => b,
+            Ok((b, unsaved)) => {
+                self.unsaved = unsaved;
+                b
+            }
             Err(e) => {
                 eprintln!("riskgrep: rules: {e}");
                 self.engine = EngineState::Failed;
@@ -2319,8 +2378,11 @@ impl RiskGrep {
         };
         if self.cache_dir.is_some() {
             if let Some(w) = &b.cache_warning {
-                eprintln!("riskgrep: rules cache: {w}");
+                warn_rules_cache(w);
             }
+        }
+        if !self.save_last {
+            self.save_rules();
         }
         if matches!(self.meta, MetaState::NotLoaded) {
             self.meta = self.scoring_meta(b.meta.clone());

@@ -24,5 +24,6 @@ riskgrep-core = { path = "../riskgrep-core", version = "1.4.0", features = ["age
 serde_json = "1"
 
 [dev-dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde_json = "1"
 tempfile = "3.27.0"

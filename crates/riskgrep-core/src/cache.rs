@@ -10,12 +10,14 @@
 use crate::model::Evidence;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{Metadata, OpenOptions, Permissions};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Version 2 drops pre-release rows that could hold tensor names. Version 3
@@ -108,10 +110,157 @@ pub struct Cache {
     file: PathBuf,
     /// Set by the first read or write error; every later call is a no-op.
     failed: Cell<bool>,
+    /// Where writes go instead of `conn` ([`Cache::open_for_call`]).
+    writer: Option<Writer>,
+    /// The tables are there. If not, every read is a miss, and the writer
+    /// creates them before its first row.
+    ready: bool,
 }
 
-/// How long a first open waits for another process holding the database.
-const BUSY_WAIT: std::time::Duration = std::time::Duration::from_millis(2000);
+/// How long to wait for another process holding the database.
+const BUSY_WAIT: Duration = Duration::from_millis(2000);
+
+/// How long a call with `left` of its time may wait for the cache, which only
+/// saves time: a tenth of it, and no longer than any other scan.
+#[cfg(feature = "agent")]
+pub(crate) fn cache_wait(left: Duration) -> Duration {
+    (left / 10).min(BUSY_WAIT)
+}
+
+/// A row to write.
+enum Write {
+    Stat {
+        key: StatKey,
+        mtime: i64,
+        ctime: i64,
+        hash: [u8; 32],
+        written: i64,
+    },
+    Evidence {
+        hash: [u8; 32],
+        bundle: String,
+        json: String,
+        written: i64,
+    },
+}
+
+impl Write {
+    fn run(&self, conn: &Connection) -> rusqlite::Result<usize> {
+        match self {
+            Write::Stat {
+                key,
+                mtime,
+                ctime,
+                hash,
+                written,
+            } => conn.execute(
+                "INSERT OR REPLACE INTO stat(realpath, dev, ino, size, mtime_ns, ctime_ns, hash, written_at_ns)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    key.realpath.as_os_str().as_bytes(),
+                    key.dev as i64,
+                    key.ino as i64,
+                    key.size as i64,
+                    mtime,
+                    ctime,
+                    &hash[..],
+                    written
+                ],
+            ),
+            Write::Evidence {
+                hash,
+                bundle,
+                json,
+                written,
+            } => conn.execute(
+                "INSERT OR REPLACE INTO evidence(hash, bundle, json, written_at_ns) VALUES (?1,?2,?3,?4)",
+                params![&hash[..], bundle, json, written],
+            ),
+        }
+    }
+}
+
+/// The rows of a call, written where its scan does not wait for them. Those of
+/// one file are held until the cache is dropped, because a second connection
+/// costs more than they do. Any more go to a thread with a connection of its
+/// own, so that a call that runs out of time keeps the rows it had.
+#[derive(Default)]
+struct Writer {
+    held: RefCell<Vec<Write>>,
+    thread: RefCell<Option<(Sender<Write>, JoinHandle<()>)>>,
+}
+
+/// An `evidence` row and a `stat` row.
+const ROWS_HELD: usize = 2;
+
+impl Writer {
+    fn send(&self, row: Write, file: &Path) -> std::io::Result<()> {
+        let mut held = self.held.borrow_mut();
+        let mut thread = self.thread.borrow_mut();
+        if thread.is_none() {
+            if held.len() < ROWS_HELD {
+                held.push(row);
+                return Ok(());
+            }
+            *thread = Some(Self::start(file.to_path_buf())?);
+        }
+        // The thread ends early only after a warning of its own.
+        if let Some((tx, _)) = &*thread {
+            for row in held.drain(..).chain([row]) {
+                let _ = tx.send(row);
+            }
+        }
+        Ok(())
+    }
+
+    fn start(file: PathBuf) -> std::io::Result<(Sender<Write>, JoinHandle<()>)> {
+        let (tx, rx) = mpsc::channel::<Write>();
+        let thread = std::thread::Builder::new()
+            .name("riskgrep-cache".into())
+            .spawn(move || {
+                let write_all = || {
+                    let conn = Connection::open(&file)?;
+                    conn.busy_timeout(BUSY_WAIT)?;
+                    retry_busy(BUSY_WAIT, || Cache::init(&conn))?;
+                    rx.iter().try_for_each(|row| row.run(&conn).map(drop))
+                };
+                if let Err(e) = write_all() {
+                    warn("write", e);
+                }
+            })?;
+        Ok((tx, thread))
+    }
+
+    /// Write the rows held through `conn`, and wait for the thread. `ready` is
+    /// [`Cache::ready`].
+    fn finish(self, conn: &Connection, ready: bool) -> rusqlite::Result<()> {
+        if let Some((tx, thread)) = self.thread.into_inner() {
+            drop(tx);
+            let _ = thread.join();
+        }
+        let held = self.held.into_inner();
+        if held.is_empty() {
+            return Ok(());
+        }
+        conn.busy_timeout(BUSY_WAIT)?;
+        if !ready {
+            retry_busy(BUSY_WAIT, || Cache::init(conn))?;
+        }
+        held.iter().try_for_each(|row| row.run(conn).map(drop))
+    }
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        if let Some(Err(e)) = self.writer.take().map(|w| w.finish(&self.conn, self.ready)) {
+            self.warn("write", e);
+        }
+    }
+}
+
+fn warn(what: &str, reason: impl std::fmt::Display) {
+    eprintln!("riskgrep: cache {what}: {reason}; cache bypassed for the rest of this run");
+}
 
 fn is_busy(e: &rusqlite::Error) -> bool {
     matches!(
@@ -122,6 +271,23 @@ fn is_busy(e: &rusqlite::Error) -> bool {
                 rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
             )
     )
+}
+
+/// Run `f` again while it finds the database busy, for up to `wait`. The busy
+/// handler does not cover every step of the WAL switch.
+fn retry_busy<T>(
+    wait: Duration,
+    mut f: impl FnMut() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let started = std::time::Instant::now();
+    loop {
+        match f() {
+            Err(e) if is_busy(&e) && started.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done => return done,
+        }
+    }
 }
 
 fn hex(b: &[u8; 32]) -> String {
@@ -150,7 +316,39 @@ impl Cache {
     /// Open or create `dir/evidence.sqlite`. `None` (with one stderr line) on
     /// any failure: the caller proceeds uncached.
     pub fn open(dir: &Path) -> Option<Cache> {
-        match Self::try_open(dir) {
+        Self::open_waiting(dir, BUSY_WAIT, Self::init)
+    }
+
+    /// [`Cache::open`] for a call that has `left` to answer and must not lose
+    /// its answer to the cache. Another process can hold the database, and a
+    /// write waits for the disk while others fill it, so opening it waits for
+    /// a short time ([`cache_wait`]), and no write holds up the scan
+    /// ([`Writer`]), the one that creates the tables included. Dropping the
+    /// cache waits until all are done.
+    #[cfg(feature = "agent")]
+    pub(crate) fn open_for_call(dir: &Path, left: Duration) -> Option<Cache> {
+        let mut ready = false;
+        let mut cache = Self::open_waiting(dir, cache_wait(left), |conn| {
+            ready = Self::version(conn)? == SCHEMA_VERSION;
+            conn.pragma_update(None, "synchronous", "NORMAL")
+        })?;
+        cache.ready = ready;
+        cache.writer = Some(Writer::default());
+        Some(cache)
+    }
+
+    /// True when the writer has the tables to create.
+    #[cfg(feature = "agent")]
+    pub(crate) fn is_new(&self) -> bool {
+        !self.ready
+    }
+
+    fn open_waiting(
+        dir: &Path,
+        wait: Duration,
+        setup: impl FnMut(&Connection) -> rusqlite::Result<()>,
+    ) -> Option<Cache> {
+        match Self::try_open(dir, wait, setup) {
             Ok(c) => Some(c),
             Err(reason) => {
                 eprintln!("riskgrep: cache bypassed: {reason}");
@@ -159,7 +357,11 @@ impl Cache {
         }
     }
 
-    fn try_open(dir: &Path) -> Result<Cache, String> {
+    fn try_open(
+        dir: &Path,
+        wait: Duration,
+        mut setup: impl FnMut(&Connection) -> rusqlite::Result<()>,
+    ) -> Result<Cache, String> {
         // SAFETY: geteuid has no preconditions and cannot fail.
         let euid = unsafe { libc::geteuid() };
         // One stat on the common path (the directory exists); create it only
@@ -199,31 +401,32 @@ impl Cache {
                 .map_err(|e| format!("database file mode: {e}"))?;
         }
         let conn = Connection::open(&file).map_err(|e| format!("open: {e}"))?;
-        // Wait for other first-time openers. The busy handler does not cover
-        // every step of the WAL switch, so a busy error also retries the setup.
-        conn.busy_timeout(BUSY_WAIT)
-            .map_err(|e| format!("open: {e}"))?;
-        let started = std::time::Instant::now();
-        loop {
-            match Self::init(&conn) {
-                Ok(()) => break,
-                Err(e) if is_busy(&e) && started.elapsed() < BUSY_WAIT => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(e) => return Err(format!("schema: {e}")),
-            }
-        }
+        // Wait for other first-time openers.
+        conn.busy_timeout(wait).map_err(|e| format!("open: {e}"))?;
+        retry_busy(wait, || setup(&conn)).map_err(|e| format!("schema: {e}"))?;
         Ok(Cache {
             conn,
             file,
             failed: Cell::new(false),
+            writer: None,
+            ready: true,
         })
     }
 
     /// Report the first error (one stderr line) and stop using the cache.
     fn warn(&self, what: &str, reason: impl std::fmt::Display) {
         if !self.failed.replace(true) {
-            eprintln!("riskgrep: cache {what}: {reason}; cache bypassed for the rest of this run");
+            warn(what, reason);
+        }
+    }
+
+    fn write(&self, row: Write) {
+        let done = match &self.writer {
+            Some(w) => w.send(row, &self.file).map_err(|e| e.to_string()),
+            None => row.run(&self.conn).map(drop).map_err(|e| e.to_string()),
+        };
+        if let Err(e) = done {
+            self.warn("write", e);
         }
     }
 
@@ -232,16 +435,19 @@ impl Cache {
         self.failed.get()
     }
 
+    fn version(conn: &Connection) -> rusqlite::Result<i64> {
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+    }
+
+    /// Creates what is missing, which waits for the disk.
     fn init(conn: &Connection) -> rusqlite::Result<()> {
         // Reads the header first, so a non-database file fails here.
         conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version != SCHEMA_VERSION {
+        if Self::version(conn)? != SCHEMA_VERSION {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let r = (|| {
-                let again: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-                if again != SCHEMA_VERSION {
+                if Self::version(conn)? != SCHEMA_VERSION {
                     conn.execute_batch(
                         "DROP TABLE IF EXISTS stat; DROP TABLE IF EXISTS evidence;
                          CREATE TABLE stat(
@@ -271,7 +477,7 @@ impl Cache {
     /// The content hash recorded for `key`, if the file is unchanged and the
     /// entry is not racy (written within 2 s of the file's mtime).
     pub fn content_hash_for(&self, key: &StatKey, _now: SystemTime) -> Option<[u8; 32]> {
-        if self.failed.get() {
+        if self.failed.get() || !self.ready {
             return None;
         }
         let (mtime, ctime) = (
@@ -319,22 +525,13 @@ impl Cache {
         ) else {
             return;
         };
-        if let Err(e) = self.conn.execute(
-            "INSERT OR REPLACE INTO stat(realpath, dev, ino, size, mtime_ns, ctime_ns, hash, written_at_ns)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![
-                key.realpath.as_os_str().as_bytes(),
-                key.dev as i64,
-                key.ino as i64,
-                key.size as i64,
-                mtime,
-                ctime,
-                &hash[..],
-                written
-            ],
-        ) {
-            self.warn("write", e);
-        }
+        self.write(Write::Stat {
+            key: key.clone(),
+            mtime,
+            ctime,
+            hash,
+            written,
+        });
     }
 
     /// Cached evidence for (`hash`, `bundle`); `None` on a miss or an
@@ -346,7 +543,7 @@ impl Cache {
     /// The cached result for (`hash`, `bundle`); `None` on a miss or an
     /// unreadable row.
     pub fn entry(&self, hash: [u8; 32], bundle: &str) -> Option<Entry> {
-        if self.failed.get() {
+        if self.failed.get() || !self.ready {
             return None;
         }
         let json: String = match self
@@ -462,12 +659,12 @@ impl Cache {
                 return;
             }
         };
-        if let Err(e) = self.conn.execute(
-            "INSERT OR REPLACE INTO evidence(hash, bundle, json, written_at_ns) VALUES (?1,?2,?3,?4)",
-            params![&hash[..], bundle, json, written],
-        ) {
-            self.warn("write", e);
-        }
+        self.write(Write::Evidence {
+            hash,
+            bundle: bundle.to_string(),
+            json,
+            written,
+        });
     }
 
     /// Open an existing database for pruning; `None` when there is no
