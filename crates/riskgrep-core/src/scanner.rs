@@ -125,6 +125,8 @@ pub struct RiskGrep {
     roots: RefCell<HashMap<PathBuf, Option<PathBuf>>>,
     /// [`Config::path_allowlist_applies`].
     allowlist: bool,
+    /// See [`RiskGrep::stop_reading_at`].
+    until: Option<Instant>,
 }
 
 /// A target before suppression and scoring.
@@ -714,7 +716,15 @@ impl RiskGrep {
             search: SearchEnv::from_env(),
             roots: RefCell::new(HashMap::new()),
             allowlist,
+            until: None,
         })
+    }
+
+    /// Read no archive, database, or document past `until`, whatever is left of
+    /// its own time budget: the caller needs an answer for all of its files by
+    /// then.
+    pub fn stop_reading_at(&mut self, until: Instant) {
+        self.until = Some(until);
     }
 
     /// The path the rules see (the `path` global) for the canonical path
@@ -1232,7 +1242,8 @@ impl RiskGrep {
                     return hit(entry);
                 }
             }
-            let deadline = start + self.cfg.limits.time_budget;
+            let own = start + self.cfg.limits.time_budget;
+            let deadline = self.until.map_or(own, |until| until.min(own));
             let mut x = match &whole {
                 Some(b) => container::extract_named(
                     ext,

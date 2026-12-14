@@ -56,6 +56,7 @@ fn main() {
         print_config(block);
         return;
     }
+    riskgrep_core::pdf::use_helper("riskgrep-claude-pdf-reader");
     hook(start);
 }
 

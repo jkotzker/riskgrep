@@ -19,8 +19,15 @@ path = "src/lib.rs"
 name = "riskgrep-claude"
 path = "src/main.rs"
 
+# Started by `riskgrep-claude` for each PDF it scans. Named after its package,
+# since cargo does not install two packages' programs of one name.
+[[bin]]
+name = "riskgrep-claude-pdf-reader"
+path = "src/bin/riskgrep-claude-pdf-reader.rs"
+test = false
+
 [dependencies]
-riskgrep-core = { path = "../riskgrep-core", version = "1.4.0", features = ["agent"] }
+riskgrep-core = { path = "../riskgrep-core", version = "1.4.0", features = ["agent", "pdf-reader"] }
 serde_json = "1"
 
 [dev-dependencies]

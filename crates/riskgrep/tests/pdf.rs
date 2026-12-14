@@ -1,0 +1,1115 @@
+//! PDF documents, read by the helper program this package installs: the text
+//! of each page is a region named `page/N`, and whatever happens to the helper
+//! concerns only the document it was reading. Documents are built at run time;
+//! secrets are generated and never printed.
+
+use riskgrep_core::classify::Limits;
+use riskgrep_core::container::pdf::PDF;
+use riskgrep_core::container::{self, Extracted};
+use riskgrep_core::model::TargetStatus;
+use riskgrep_core::pdf::helper::{self, Answer, Document, PageText};
+use riskgrep_core::pdf::use_helper_at;
+use riskgrep_core::synth::{self, pdf_lines, PdfDoc};
+use serde_json::Value;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Once, OnceLock};
+use std::time::{Duration, Instant};
+
+const HELPER: &str = env!("CARGO_BIN_EXE_riskgrep-pdf-reader");
+
+/// Run both programs once, where they were built. macOS checks a program the
+/// first time it runs. On a busy machine that can outlast a reader's time, and
+/// it kills the program if the path it was started by is gone before the check
+/// ends, as a link in another test's directory may be.
+fn warm_up() {
+    static DONE: Once = Once::new();
+    DONE.call_once(|| {
+        for program in [env!("CARGO_BIN_EXE_riskgrep"), HELPER] {
+            Command::new(program).arg("--version").output().unwrap();
+        }
+    });
+}
+
+/// The helper limits its heap in the allocator, so a program that stands in
+/// for one needs it too (see `faulty_helper`).
+#[global_allocator]
+static HEAP: helper::Heap = helper::Heap;
+
+fn extract_within(bytes: &[u8], limits: &Limits, budget: Duration) -> Extracted {
+    warm_up();
+    use_helper_at(Path::new(HELPER));
+    let deadline = Instant::now() + budget;
+    container::extract(&PDF, &bytes, bytes.len() as u64, limits, deadline)
+}
+
+fn extract(bytes: &[u8]) -> Extracted {
+    extract_within(bytes, &Limits::default(), Duration::from_secs(60))
+}
+
+/// Each page's name and text.
+fn texts(x: &Extracted) -> Vec<(String, String)> {
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    x.members
+        .iter()
+        .map(|m| (m.path.clone(), text(&m.content.bytes)))
+        .collect()
+}
+
+/// The text of a document's only page, read whole.
+fn page_text(bytes: &[u8]) -> String {
+    let x = extract(bytes);
+    assert_eq!(x.status(), TargetStatus::Scanned);
+    let mut t = texts(&x);
+    assert_eq!(t.len(), 1);
+    t.remove(0).1
+}
+
+fn unscanned(x: &Extracted) -> String {
+    match x.status() {
+        TargetStatus::Unscanned { reason } => reason,
+        other => panic!("expected unscanned, got {other:?}"),
+    }
+}
+
+fn partial(x: &Extracted) -> String {
+    match x.status() {
+        TargetStatus::Partial { not_read } => not_read,
+        other => panic!("expected partial, got {other:?}"),
+    }
+}
+
+/// A page drawn by `content` with Helvetica as `/F1` and `resources` besides,
+/// and `entries` in its dictionary.
+fn page(d: &mut PdfDoc, content: &[u8], resources: &str, entries: &str) -> String {
+    let font = d.helvetica();
+    let c = d.deflated("", content);
+    format!("/Resources << /Font << /F1 {font} 0 R >> {resources} >> /Contents {c} 0 R {entries}")
+}
+
+fn drawn(content: &[u8]) -> Vec<u8> {
+    let mut d = PdfDoc::default();
+    let p = page(&mut d, content, "", "");
+    d.finish(&[p], "")
+}
+
+const FORM: &str = "/Type /XObject /Subtype /Form /BBox [0 0 612 792]";
+
+// Text.
+
+#[test]
+fn each_page_with_text_is_a_region_named_by_its_number() {
+    let x = extract(&synth::pdf(&[
+        "Quarterly statement\nReference (TOKENONE) issued",
+        "",
+        "Third page TOKENTHREE",
+    ]));
+    assert_eq!(x.status(), TargetStatus::Scanned);
+    assert_eq!(
+        texts(&x),
+        [
+            (
+                "page/1".into(),
+                "Quarterly statement\nReference (TOKENONE) issued".into()
+            ),
+            ("page/3".into(), "Third page TOKENTHREE".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn text_split_across_operators_is_joined_and_gaps_become_spaces() {
+    let t = page_text(&drawn(
+        b"BT /F1 12 Tf 72 720 Td\n\
+          [(SPLI) -5 (TTOK) 3 (EN7731)] TJ\n\
+          0 -20 Td (ABUT) Tj 32.004 0 Td (TOKEN9902) Tj\n\
+          0 -20 Td [(key) -333 (VALUE4410)] TJ\n\
+          0 -20 Td [(1) (1) (1) (1)] TJ\n\
+          ET\n",
+    ));
+    let lines: Vec<&str> = t.lines().collect();
+    let want = ["SPLITTOKEN7731", "ABUTTOKEN9902", "key VALUE4410", "1111"];
+    assert_eq!(lines, want);
+}
+
+#[test]
+fn columns_drawn_row_by_row_keep_their_words_apart() {
+    let mut s = b"BT /F1 11 Tf\n".to_vec();
+    for y in [700, 680] {
+        s.extend_from_slice(format!("1 0 0 1 72 {y} Tm (LEFT{y}) Tj\n").as_bytes());
+        s.extend_from_slice(format!("1 0 0 1 330 {y} Tm (RIGHT{y}) Tj\n").as_bytes());
+    }
+    s.extend_from_slice(b"ET\n");
+    assert_eq!(page_text(&drawn(&s)), "LEFT700 RIGHT700\nLEFT680 RIGHT680");
+}
+
+#[test]
+fn text_is_read_however_it_is_drawn() {
+    for (how, content) in [
+        ("invisibly", "BT 3 Tr /F1 12 Tf 72 700 Td (MARK) Tj ET"),
+        ("as a clip", "BT 7 Tr /F1 12 Tf 72 700 Td (MARK) Tj ET"),
+        ("in white", "1 1 1 rg BT /F1 12 Tf 72 700 Td (MARK) Tj ET"),
+        ("tiny", "BT /F1 0.1 Tf 72 700 Td (MARK) Tj ET"),
+        ("off the page", "BT /F1 12 Tf 9000 -9000 Td (MARK) Tj ET"),
+        (
+            "outside a clip",
+            "0 0 9 9 re W n BT /F1 12 Tf 72 700 Td (MARK) Tj ET",
+        ),
+        (
+            "turned",
+            "0 1 -1 0 300 100 cm BT /F1 12 Tf 0 0 Td (MARK) Tj ET",
+        ),
+        (
+            "letter by letter",
+            "BT /F1 10 Tf 72 700 Td (M) Tj 8.33 0 Td (A) Tj 6.67 0 Td (R) Tj 7.22 0 Td (K) Tj ET",
+        ),
+    ] {
+        assert_eq!(page_text(&drawn(content.as_bytes())), "MARK", "{how}");
+    }
+}
+
+#[test]
+fn text_both_filled_and_stroked_is_read_once() {
+    for mode in [2, 6] {
+        let content = format!("BT {mode} Tr /F1 12 Tf 72 700 Td (FAUX) Tj (BOLD7) Tj ET");
+        let t = page_text(&drawn(content.as_bytes()));
+        assert_eq!(t, "FAUXBOLD7", "mode {mode}");
+    }
+    // Stroked text that only lies where filled text did is other text.
+    let t = page_text(&drawn(
+        b"BT /F1 12 Tf 72 700 Td (DECOY) Tj 1 Tr 0 0 Td (OTHER) Tj ET",
+    ));
+    assert_eq!(t, "DECOY\nOTHER");
+}
+
+#[test]
+fn text_in_forms_and_annotations_is_read() {
+    let mut d = PdfDoc::default();
+    let font = d.helvetica();
+    let fonts = format!("/Resources << /Font << /F1 {font} 0 R >> >>");
+    let form = d.stream(
+        &format!("{FORM} {fonts}"),
+        b"BT /F1 12 Tf 72 600 Td (FORM8181) Tj ET",
+    );
+    let look = d.stream(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 200 20] {fonts}"),
+        b"BT /F1 10 Tf 2 5 Td (FIELD6060) Tj ET",
+    );
+    let field = d.add(format!(
+        "<< /Type /Annot /Subtype /Widget /Rect [72 500 272 520] /FT /Tx /T (account) /AP << /N {look} 0 R >> >>"
+    ));
+    let p = page(
+        &mut d,
+        b"BT /F1 12 Tf 72 700 Td (BODY) Tj ET /X1 Do",
+        &format!("/XObject << /X1 {form} 0 R >>"),
+        &format!("/Annots [{field} 0 R]"),
+    );
+    assert_eq!(page_text(&d.finish(&[p], "")), "BODY\nFORM8181\nFIELD6060");
+}
+
+/// A document whose only page draws `codes` in a font that names the
+/// characters `unicode` gives (`<code> <character>` pairs) and no others.
+fn mapped(codes: &[u8], unicode: &str) -> Vec<u8> {
+    let mut d = PdfDoc::default();
+    let n = unicode.lines().count();
+    let map = d.stream(
+        "",
+        format!(
+            "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+             /CMapName /X def /CMapType 2 def\n\
+             1 begincodespacerange <0000> <ffff> endcodespacerange\n\
+             {n} beginbfchar\n{unicode}\nendbfchar\nendcmap end end"
+        )
+        .as_bytes(),
+    );
+    let descriptor = d.add("<< /Type /FontDescriptor /FontName /X /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 >>");
+    let cid = d.add(format!(
+        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {descriptor} 0 R /DW 600 >>"
+    ));
+    let font = d.add(format!(
+        "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts [{cid} 0 R] /ToUnicode {map} 0 R >>"
+    ));
+    let hex: String = codes.iter().map(|c| format!("00{c:02x}")).collect();
+    let c = d.stream(
+        "",
+        format!("BT /F2 12 Tf 72 700 Td <{hex}> Tj ET").as_bytes(),
+    );
+    let p = format!("/Resources << /Font << /F2 {font} 0 R >> >> /Contents {c} 0 R");
+    d.finish(&[p], "")
+}
+
+#[test]
+fn a_page_mostly_in_characters_the_font_does_not_name_is_read_in_part() {
+    // One glyph in ten may go unnamed.
+    let named = "<0001> <0041>\n<0002> <00AD>";
+    let x = extract(&mapped(&[1, 1, 1, 1, 1, 1, 1, 1, 2, 3], named));
+    assert_eq!(x.status(), TargetStatus::Scanned);
+    assert_eq!(texts(&x)[0].1, "AAAAAAAA\u{ad}\u{fffd}");
+    // Two in ten may not: one unnamed, one given a private code. Where the
+    // font names nothing, an ASCII code is taken for its character.
+    let named = "<0001> <0041>\n<0002> <E001>";
+    let x = extract(&mapped(&[1, 1, 1, 1, 1, 1, 1, 1, 2, b'z'], named));
+    let why = "text in a font that does not say which characters it holds";
+    assert!(partial(&x).contains(why), "{}", partial(&x));
+    assert_eq!(texts(&x)[0].1, "AAAAAAAA\u{fffd}z");
+}
+
+#[test]
+fn a_page_with_text_in_a_broken_font_is_read_in_part() {
+    let mut d = PdfDoc::default();
+    let broken = d.add("<< /Type /Font /Subtype /Type0 /BaseFont /X >>");
+    let c = d.stream(
+        "",
+        b"BT /F2 12 Tf 72 700 Td (MARK) Tj 0 -20 Td <8182> Tj ET",
+    );
+    let p = format!("/Resources << /Font << /F2 {broken} 0 R >> >> /Contents {c} 0 R");
+    let x = extract(&d.finish(&[p], ""));
+    let why = "member 1 read only in part (text in a font that could not be loaded)";
+    assert_eq!(partial(&x), why);
+    assert_eq!(texts(&x)[0].1, "MARK");
+}
+
+#[test]
+fn text_is_read_in_patterns_masks_glyphs_and_hidden_layers() {
+    let body = "BT /F1 12 Tf 72 700 Td (BODY) Tj ET";
+    type Case = fn(&mut PdfDoc, &str) -> (String, &'static str);
+    let cases: [(&str, Case); 4] = [
+        ("tiling pattern", |d, fonts| {
+            let entries = format!("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 600 100] /XStep 600 /YStep 100 {fonts}");
+            let p = d.stream(&entries, b"BT /F1 12 Tf 72 50 Td (MARK) Tj ET");
+            (
+                format!("/Pattern << /P1 {p} 0 R >>"),
+                "/Pattern cs /P1 scn 0 0 612 792 re f",
+            )
+        }),
+        ("soft mask", |d, fonts| {
+            let entries = format!("{FORM} /Group << /S /Transparency /CS /DeviceGray >> {fonts}");
+            let g = d.stream(&entries, b"BT /F1 12 Tf 72 50 Td (MARK) Tj ET");
+            let state = format!(
+                "/ExtGState << /G1 << /SMask << /Type /Mask /S /Luminosity /G {g} 0 R >> >> >>"
+            );
+            (state, "/G1 gs 0 0 612 792 re f")
+        }),
+        ("glyph", |d, fonts| {
+            let g = d.stream("", b"600 0 d0 BT /F1 1 Tf 72 50 Td (MARK) Tj ET");
+            let font = d.add(format!("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a {g} 0 R >> /Encoding << /Type /Encoding /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [600] {fonts} >>"));
+            // The fonts of a page are one dictionary, so this one comes by way
+            // of a form.
+            let form = d.stream(
+                &format!("{FORM} /Resources << /Font << /F3 {font} 0 R >> >>"),
+                b"/F3 12 Tf",
+            );
+            (format!("/XObject << /X {form} 0 R >>"), "/X Do")
+        }),
+        ("layer", |d, _| {
+            let layer = d.add("<< /Type /OCG /Name (Hidden) >>");
+            (
+                format!("/Properties << /L {layer} 0 R >>"),
+                "/OC /L BDC BT /F1 12 Tf 72 50 Td (MARK) Tj ET EMC",
+            )
+        }),
+    ];
+    for (what, case) in cases {
+        let mut d = PdfDoc::default();
+        let font = d.helvetica();
+        let fonts = format!("/Resources << /Font << /F1 {font} 0 R >> >>");
+        let (resources, draw) = case(&mut d, &fonts);
+        let layers = match what {
+            "layer" => {
+                let n = d.add("null") - 1;
+                format!("/OCProperties << /OCGs [{n} 0 R] /D << /OFF [{n} 0 R] >> >>")
+            }
+            _ => String::new(),
+        };
+        let p = page(&mut d, format!("{body} {draw}").as_bytes(), &resources, "");
+        assert_eq!(
+            page_text(&d.finish_with(&[p], "", &layers, "")),
+            "BODY\nMARK",
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn values_of_fields_and_notes_are_read_when_they_are_not_drawn() {
+    let mut d = PdfDoc::default();
+    let font = d.helvetica();
+    let fonts = format!("/Resources << /Font << /F1 {font} 0 R >> >>");
+    let look = d.stream(
+        &format!("{FORM} {fonts}"),
+        b"BT /F1 10 Tf 2 5 Td (DRAWN11) Tj ET",
+    );
+    let parent = d.add("<< /FT /Tx /T (group) /V (INHERITED22) >>");
+    let annotations = [
+        format!("/Subtype /Widget /FT /Tx /V (DRAWN11) /AP << /N {look} 0 R >>"),
+        "/Subtype /Widget /FT /Tx /V (TYPED33) /AP << /N 999 0 R >>".into(),
+        format!("/Subtype /Widget /Parent {parent} 0 R"),
+        // UTF-16, an array, and a hidden note.
+        "/Subtype /Widget /FT /Ch /V [<FEFF00570049004400450034> (CHOICE55)]".into(),
+        "/Subtype /Text /F 2 /Contents (NOTE66\\rline)".into(),
+        // Nothing was entered in these.
+        "/Subtype /Widget /FT /Tx /V ()".into(),
+        "/Subtype /Widget /FT /Btn /V /Off".into(),
+    ];
+    let annotations: Vec<String> = annotations
+        .iter()
+        .map(|a| {
+            format!(
+                "{} 0 R",
+                d.add(format!("<< /Type /Annot /Rect [72 500 272 520] {a} >>"))
+            )
+        })
+        .collect();
+    let shown = annotations.join(" ");
+    // A field that no page shows.
+    let alone = d.add("<< /FT /Tx /T (alone) /V (NOWHERE77) >>");
+    let form = format!("/AcroForm << /Fields [{shown} {parent} 0 R {alone} 0 R] >>");
+    let p = page(
+        &mut d,
+        &pdf_lines("BODY"),
+        "",
+        &format!("/Annots [{shown}]"),
+    );
+    let x = extract(&d.finish_with(&[p], "", &form, ""));
+    assert_eq!(x.status(), TargetStatus::Scanned);
+    let want = "BODY\nDRAWN11\nTYPED33\nINHERITED22\nWIDE4\nCHOICE55\nNOTE66\nline";
+    assert_eq!(
+        texts(&x),
+        [
+            ("page/1".into(), want.into()),
+            ("form".into(), "NOWHERE77".to_string())
+        ]
+    );
+}
+
+// Documents that cannot be read, or not whole.
+
+/// Why a document is partial whose page draws the text `BODY` and then what
+/// `contents` adds after it, as a further entry of the page's contents.
+fn partial_with(contents: impl FnOnce(&mut PdfDoc) -> String) -> String {
+    let mut d = PdfDoc::default();
+    let font = d.helvetica();
+    let first = d.deflated("", &pdf_lines("BODY"));
+    let more = contents(&mut d);
+    let p = format!("/Resources << /Font << /F1 {font} 0 R >> >> /Contents [{first} 0 R {more}]");
+    let x = extract(&d.finish(&[p], ""));
+    let why = partial(&x);
+    assert!(texts(&x)[0].1.starts_with("BODY"));
+    why.strip_prefix("member 1 read only in part (")
+        .unwrap_or(&why)
+        .to_string()
+}
+
+#[test]
+fn content_that_is_damaged_or_missing_is_never_passed_over() {
+    let damaged = "its data ends early or is corrupt)";
+    let long: String = (0..400)
+        .map(|i| format!("BT /F1 9 Tf (line {}) Tj ET\n", i * 7919))
+        .collect();
+    let z = synth::zlib(long.as_bytes());
+    let half = z.len() / 2;
+    let mut corrupt = z.clone();
+    corrupt[half..half + 40].fill(0xff);
+    let flate = "/Filter /FlateDecode";
+    for (what, entries, data) in [
+        ("cut", flate, &z[..half]),
+        ("corrupt", flate, &corrupt[..]),
+        (
+            "not deflated",
+            flate,
+            &[0x78, 0x9c, 0xff, 0xff, 0xff, 0xff][..],
+        ),
+        (
+            "cut in base 16",
+            "/Filter [/ASCIIHexDecode /FlateDecode]",
+            &hex(&z[..half])[..],
+        ),
+        (
+            "cut inside another deflated stream",
+            "/Filter [/FlateDecode /FlateDecode]",
+            &synth::zlib(&z[..half])[..],
+        ),
+        ("unknown filter", "/Filter /Foo", &b"q Q"[..]),
+    ] {
+        let why = partial_with(|d| format!("{} 0 R", d.stream(entries, data)));
+        assert_eq!(why, damaged, "{what}");
+    }
+    let missing = "content it refers to is missing)";
+    assert_eq!(partial_with(|_| "998 0 R".into()), missing);
+    let why = partial_with(|d| {
+        format!(
+            "{} 0 R",
+            d.stream("", b"BT /F1 12 Tf 72 600 Td <<<< (x ] ) >> (LOST) Tj ET")
+        )
+    });
+    assert_eq!(why, "content after a malformed operator)");
+    // The checksum, and a few bytes of it, are often left out.
+    let mut d = PdfDoc::default();
+    let z = synth::zlib(&pdf_lines("WHOLE"));
+    let font = d.helvetica();
+    let c = d.stream(flate, &z[..z.len() - 4]);
+    let p = format!("/Resources << /Font << /F1 {font} 0 R >> >> /Contents {c} 0 R");
+    assert_eq!(page_text(&d.finish(&[p], "")), "WHOLE");
+}
+
+fn hex(data: &[u8]) -> Vec<u8> {
+    data.iter()
+        .flat_map(|b| format!("{b:02x}").into_bytes())
+        .collect()
+}
+
+#[test]
+fn pages_and_files_that_are_not_read_are_counted() {
+    let one = |kids: &str, catalog: &str| {
+        let mut d = PdfDoc::default();
+        let p = page(&mut d, &pdf_lines("BODY"), "", "");
+        extract(&d.finish_with(&[p], kids, catalog, ""))
+    };
+    let x = one("997 0 R 998 0 R", "");
+    assert_eq!(
+        partial(&x),
+        "members 2..3 not scanned (page missing from the document)"
+    );
+    // Nothing in the tree is missing, but it claims more pages than it has.
+    let mut bytes = synth::pdf(&["BODY"]);
+    let count = bytes.windows(8).position(|w| w == b"/Count 1").unwrap();
+    bytes[count + 7] = b'4';
+    assert_eq!(
+        partial(&extract(&bytes)),
+        "members 2..4 not scanned (page missing from the document)"
+    );
+    let files = "/Names << /EmbeddedFiles << /Names [(a) 990 0 R (b) 991 0 R] >> >>";
+    assert_eq!(
+        partial(&one("", files)),
+        "members 2..3 not scanned (attached file)"
+    );
+    // One in the annotation itself, one by reference, and a link to a file
+    // that is not in the document.
+    let mut d = PdfDoc::default();
+    let spec = |file: &str| format!("<< /Type /Filespec /F (a.txt) {file} >>");
+    let inside = "/EF << /F 990 0 R >>";
+    let by_reference = d.add(spec(inside));
+    let annots: Vec<String> = [spec(inside), format!("{by_reference} 0 R"), spec("")]
+        .iter()
+        .map(|fs| format!("<< /Type /Annot /Subtype /FileAttachment /Rect [0 0 9 9] /FS {fs} >>"))
+        .collect();
+    let annots = format!("/Annots [{}]", annots.join(" "));
+    let p = page(&mut d, &pdf_lines("BODY"), "", &annots);
+    assert_eq!(
+        partial(&extract(&d.finish(&[p], ""))),
+        "members 2..3 not scanned (attached file)"
+    );
+    // A page whose only content is missing, and no other text.
+    let mut d = PdfDoc::default();
+    let p = page(&mut d, b"", "", "").replace("/Contents ", "/Contents 99");
+    assert_eq!(
+        unscanned(&extract(&d.finish(&[p], ""))),
+        "pdf content missing or damaged"
+    );
+}
+
+#[test]
+fn a_document_without_text_is_unscanned() {
+    let x = extract(&drawn(b"0 0 1 rg 72 72 200 200 re f\n"));
+    let why = "pdf has no text layer (text in images is not read)";
+    assert_eq!(unscanned(&x), why);
+    let x = extract(&PdfDoc::default().finish(&[], ""));
+    assert_eq!(unscanned(&x), "pdf has no readable page");
+}
+
+#[test]
+fn a_document_whose_structure_cannot_be_read_is_unscanned() {
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    bytes.extend_from_slice(&[0u8; 512]);
+    assert_eq!(unscanned(&extract(&bytes)), "pdf structure not readable");
+}
+
+#[test]
+fn a_document_that_needs_a_password_is_unscanned() {
+    let mut d = PdfDoc::default();
+    let p = page(&mut d, &pdf_lines("HIDDEN"), "", "");
+    let o = "28bf4e5e4e758a4164004e56fffa01082e2e00b6d0683e802f0ca9fe6453697a";
+    let bytes = d.finish(
+        &[p],
+        &format!("/Encrypt << /Filter /Standard /V 1 /R 2 /O <{o}> /U <{o}> /P -4 >>"),
+    );
+    assert_eq!(unscanned(&extract(&bytes)), "pdf is encrypted");
+}
+
+#[test]
+fn pages_past_a_limit_are_counted_as_not_read() {
+    let pages: Vec<String> = (1..=6).map(|i| format!("{i}{}", "x".repeat(99))).collect();
+    let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+    let doc = synth::pdf(&pages);
+    let minute = Duration::from_secs(60);
+    let limits = Limits {
+        container_members: 2,
+        ..Limits::default()
+    };
+    let x = extract_within(&doc, &limits, minute);
+    assert_eq!(x.members.len(), 2);
+    assert_eq!(
+        partial(&x),
+        "members 3..6 not read (limits.container_members)"
+    );
+    // The text limit falls inside the third page.
+    let limits = Limits {
+        container_bytes: 250,
+        ..Limits::default()
+    };
+    let x = extract_within(&doc, &limits, minute);
+    assert_eq!(x.members.len(), 3);
+    assert_eq!(x.members[2].content.bytes.len(), 50);
+    assert_eq!(x.total, 6);
+    let want = "member 3 read only in part (limits.container_bytes); members 4..6 not read (limits.container_bytes)";
+    assert_eq!(partial(&x), want);
+    // A text that just fits is whole, whatever empty pages follow it.
+    let limits = Limits {
+        container_bytes: 100,
+        ..Limits::default()
+    };
+    let x = extract_within(&synth::pdf(&[pages[0], "", ""]), &limits, minute);
+    assert_eq!(x.status(), TargetStatus::Scanned);
+    let x = extract_within(&synth::pdf(&[pages[0], "", "y"]), &limits, minute);
+    assert!(partial(&x).contains("limits.container_bytes"));
+}
+
+#[test]
+fn a_document_over_the_size_limit_is_not_read() {
+    struct Large;
+    impl riskgrep_core::classify::Source for Large {
+        fn range(&self, _: u64, _: u64) -> std::io::Result<Vec<u8>> {
+            panic!("read");
+        }
+    }
+    let (limits, soon) = (Limits::default(), Instant::now() + Duration::from_secs(60));
+    let x = container::extract(&PDF, &Large, container::pdf::FILE_MAX + 1, &limits, soon);
+    assert_eq!(unscanned(&x), "pdf over 256 MiB not read");
+}
+
+// Hostile documents.
+
+#[test]
+fn a_stream_that_inflates_without_end_runs_out_of_memory() {
+    // 600 MiB of spaces, deflated twice to a few kilobytes.
+    let twice = synth::zlib(&synth::zlib_mebibytes(b" ", 600));
+    let mut d = PdfDoc::default();
+    let font = d.helvetica();
+    let c = d.stream("/Filter [/FlateDecode /FlateDecode]", &twice);
+    let p = format!("/Resources << /Font << /F1 {font} 0 R >> >> /Contents {c} 0 R");
+    let x = extract(&d.finish(&[p], ""));
+    assert_eq!(unscanned(&x), "pdf reader ran out of memory");
+}
+
+/// A page with text, then one that draws 400 forms of 32 MiB each, which takes
+/// minutes to look through.
+fn endless() -> Vec<u8> {
+    let mut d = PdfDoc::default();
+    let twice = synth::zlib(&synth::zlib_mebibytes(b"q Q\n", 32));
+    let entries = format!("{FORM} /Filter [/FlateDecode /FlateDecode]");
+    let (mut names, mut draws) = (String::new(), String::new());
+    for i in 0..400 {
+        let form = d.stream(&entries, &twice);
+        names.push_str(&format!("/X{i} {form} 0 R "));
+        draws.push_str(&format!("/X{i} Do "));
+    }
+    let first = page(&mut d, &pdf_lines("FIRSTPAGE"), "", "");
+    let xobject = format!("/XObject << {names} >>");
+    let last = page(&mut d, draws.as_bytes(), &xobject, "");
+    d.finish(&[first, last], "")
+}
+
+#[test]
+fn forms_that_draw_each_other_are_each_read_once() {
+    // Drawing this as a viewer does would take 2^60 steps.
+    let mut d = PdfDoc::default();
+    let font = d.helvetica();
+    let text = b"BT /F1 12 Tf 72 600 Td (DEEPTEXT) Tj ET";
+    let fonts = format!("/Resources << /Font << /F1 {font} 0 R >> >>");
+    let mut next = d.stream(&format!("{FORM} {fonts}"), text);
+    for _ in 0..60 {
+        next = d.stream(
+            &format!("{FORM} /Resources << /XObject << /X {next} 0 R >> >>"),
+            b"/X Do /X Do",
+        );
+    }
+    let xobject = format!("/XObject << /X {next} 0 R >>");
+    let p = page(&mut d, b"/X Do", &xobject, "");
+    assert_eq!(page_text(&d.finish(&[p], "")), "DEEPTEXT");
+}
+
+#[test]
+fn a_page_that_draws_without_end_is_stopped_and_earlier_pages_are_kept() {
+    let start = Instant::now();
+    let x = extract_within(&endless(), &Limits::default(), Duration::from_secs(8));
+    // Half of the budget, so that what was read can still be scanned.
+    let took = start.elapsed().as_secs_f64();
+    assert!((3.0..8.0).contains(&took), "{took}");
+    let want = "member 2 not scanned (pdf reader ran out of time)";
+    assert_eq!(partial(&x), want);
+    assert_eq!(texts(&x), [("page/1".to_string(), "FIRSTPAGE".to_string())]);
+}
+
+#[test]
+fn a_form_that_draws_itself_is_not_missing() {
+    let mut d = PdfDoc::default();
+    let font = d.helvetica();
+    let form = d.reserve();
+    let text = "BT /F1 12 Tf 72 600 Td (MARK) Tj ET /X Do";
+    let entries =
+        format!("{FORM} /Resources << /Font << /F1 {font} 0 R >> /XObject << /X {form} 0 R >> >>");
+    let body = format!(
+        "<< /Length {} {entries} >>\nstream\n{text}\nendstream",
+        text.len()
+    );
+    d.set(form, body);
+    let xobject = format!("/XObject << /X {form} 0 R >>");
+    let p = page(&mut d, b"/X Do", &xobject, "");
+    assert_eq!(page_text(&d.finish(&[p], "")), "MARK");
+}
+
+#[test]
+fn a_form_read_for_one_page_is_read_again_for_the_next() {
+    let mut d = PdfDoc::default();
+    let font = d.helvetica();
+    let fonts = format!("/Resources << /Font << /F1 {font} 0 R >> >>");
+    let text = d.stream(
+        &format!("{FORM} {fonts}"),
+        b"BT /F1 12 Tf 72 600 Td (MARK) Tj ET",
+    );
+    let x = format!("/XObject << /X {text} 0 R >>");
+    let outer = d.stream(&format!("{FORM} /Resources << {x} >>"), b"/X Do");
+    // The first page draws the inner form before the one around it.
+    let both = format!("/XObject << /X {text} 0 R /Y {outer} 0 R >>");
+    let one = page(&mut d, b"/X Do /Y Do", &both, "");
+    let two = page(&mut d, b"/Y Do", &both, "");
+    let x = extract(&d.finish(&[one, two], ""));
+    let want = ["page/1", "page/2"].map(|p| (p.to_string(), "MARK".to_string()));
+    assert_eq!(texts(&x), want);
+}
+
+#[test]
+fn a_value_past_the_text_limit_leaves_the_rest_of_the_document() {
+    let limits = Limits {
+        container_bytes: 1 << 20,
+        ..Limits::default()
+    };
+    let long = "x y ".repeat(1 << 20);
+    for on_page in [true, false] {
+        let mut d = PdfDoc::default();
+        let first = page(&mut d, &pdf_lines("FIRST"), "", "");
+        let (annots, fields) = if on_page {
+            let note = "/Type /Annot /Subtype /Text /Rect [0 0 9 9]";
+            (
+                format!("/Annots [<< {note} /Contents ({long}) >>]"),
+                String::new(),
+            )
+        } else {
+            let field = d.add(format!("<< /FT /Tx /T (a) /V ({long}) >>"));
+            (
+                String::new(),
+                format!("/AcroForm << /Fields [{field} 0 R] >>"),
+            )
+        };
+        let second = page(&mut d, &pdf_lines("SECOND"), "", &annots);
+        let bytes = d.finish_with(&[first, second], "", &fields, "");
+        let x = extract_within(&bytes, &limits, Duration::from_secs(60));
+        assert!(
+            partial(&x).contains("limits.container_bytes"),
+            "{on_page}: {}",
+            partial(&x)
+        );
+        // The text of fields on no page comes first, and here takes it all.
+        let first = if on_page { "FIRST" } else { "F" };
+        assert_eq!(texts(&x)[0].1, first);
+    }
+}
+
+#[test]
+fn structures_nested_or_referring_to_themselves_do_no_harm() {
+    let tint = |function: &str, d: &mut PdfDoc, data: &[u8]| {
+        let f = d.deflated(function, data);
+        format!("/ColorSpace << /CS0 [/Separation /Spot /DeviceRGB {f} 0 R] >>")
+    };
+    let paint: &[u8] = b"/CS0 cs 0.5 scn 0 0 9 9 re f BT /F1 12 Tf 72 700 Td (MARK) Tj ET";
+    let calculator = "/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1]";
+    let deep = 1 << 20;
+    for (what, braces) in [
+        ("closed", ["{".repeat(deep), "}".repeat(deep)].concat()),
+        ("open", "{".repeat(deep)),
+    ] {
+        let mut d = PdfDoc::default();
+        let r = tint(calculator, &mut d, braces.as_bytes());
+        let p = page(&mut d, paint, &r, "");
+        assert_eq!(page_text(&d.finish(&[p], "")), "MARK", "{what}");
+    }
+    for space in [
+        "[/Pattern SELF]",
+        "[/Indexed SELF 1 <000000ffffff>]",
+        "[/Separation /Spot /DeviceRGB << /FunctionType 3 /Domain [0 1] /Functions [SELF SELF] /Bounds [0.5] /Encode [0 1 0 1] >>]",
+    ] {
+        let mut d = PdfDoc::default();
+        let n = d.reserve();
+        d.set(n, space.replace("SELF", &format!("{n} 0 R")));
+        let p = page(&mut d, paint, &format!("/ColorSpace << /CS0 {n} 0 R >>"), "");
+        assert_eq!(page_text(&d.finish(&[p], "")), "MARK", "{space}");
+    }
+    let mut d = PdfDoc::default();
+    let form = d.reserve();
+    d.set(
+        form,
+        format!("<< /Length 5 {FORM} /Resources << /XObject << /X {form} 0 R >> >> >>\nstream\n/X Do\nendstream"),
+    );
+    let xobject = format!("/XObject << /X {form} 0 R >>");
+    let p = page(
+        &mut d,
+        b"BT /F1 12 Tf 72 700 Td (MARK) Tj ET /X Do",
+        &xobject,
+        "",
+    );
+    assert_eq!(page_text(&d.finish(&[p], "")), "MARK");
+    let nested = [vec![b'['; 400_000], vec![b']'; 400_000]].concat();
+    let content = [&pdf_lines("MARK")[..], &nested].concat();
+    let x = extract(&drawn(&content));
+    assert!(partial(&x).contains("content after a malformed operator"));
+    assert_eq!(texts(&x)[0].1, "MARK");
+}
+
+#[test]
+fn damaged_documents_are_read_or_refused_but_never_stop_the_scan() {
+    // Changed bytes reach the parser, the fonts, and the page's operators.
+    let doc = synth::pdf(&["First page of text", "Second page of text"]);
+    let mut rng = synth::Rng::new(20);
+    let mut below = |n: usize| (rng.next_u64() % n as u64) as usize;
+    for _ in 0..60 {
+        let mut bad = doc.clone();
+        for _ in 0..4 {
+            let at = 8 + below(bad.len() - 8);
+            bad[at] = below(256) as u8;
+        }
+        let why = format!("{:?}", extract(&bad).status());
+        for fault in ["ran out", "no answer", "version"] {
+            assert!(!why.contains(fault), "{why}");
+        }
+    }
+}
+
+// The programs, with the helper that belongs to them and with faulty ones.
+
+/// A directory with the program in it, and the shell script `helper` as its
+/// helper. Both are on the program's file system, to link it.
+fn installed(helper: Option<&str>) -> tempfile::TempDir {
+    warm_up();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let program = dir.path().join("riskgrep");
+    fs::hard_link(env!("CARGO_BIN_EXE_riskgrep"), program).unwrap();
+    if let Some(script) = helper {
+        // Written by a process of its own: Linux refuses to run a file that is
+        // open for writing, as it would be for a moment in each process that
+        // another test starts while this one writes it.
+        let write = r#"printf '%s\n' "$1" > "$0" && chmod 755 "$0""#;
+        let status = Command::new("sh")
+            .args(["-c", write])
+            .arg(dir.path().join("riskgrep-pdf-reader"))
+            .arg(format!("#!/bin/sh\n{script}"))
+            .status();
+        assert!(status.unwrap().success());
+    }
+    dir
+}
+
+/// What a scan may take, in milliseconds. Half of it is the reader's, which
+/// has to start on a loaded machine, so only a test that waits for it to pass
+/// uses the short one.
+const LONG: u32 = 60_000;
+const SHORT: u32 = 8_000;
+
+/// `riskgrep scan` of `files` in `dir` within `budget`, with the evidence cache
+/// when `cached`.
+fn scan_files(dir: &Path, budget: u32, cached: bool, files: &[&str]) -> Output {
+    // Compiling the rules takes longer than everything else here, so the runs
+    // with one budget share one cache of them.
+    static HOMES: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let homes = HOMES.get_or_init(|| {
+        let homes = tempfile::tempdir().unwrap();
+        for budget in [LONG, SHORT] {
+            let config = homes.path().join(format!("{budget}/.config/riskgrep"));
+            fs::create_dir_all(&config).unwrap();
+            let limits = format!("[limits]\ntime_budget_ms = {budget}\n");
+            fs::write(config.join("config.toml"), limits).unwrap();
+        }
+        homes
+    });
+    let home = homes.path().join(budget.to_string());
+    Command::new(dir.join("riskgrep"))
+        .arg("scan")
+        .args(files)
+        .args(["--format", "json"])
+        .args((!cached).then_some("--no-cache"))
+        .current_dir(dir)
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .output()
+        .unwrap()
+}
+
+/// The report in the output of a scan.
+fn report(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+        let said = String::from_utf8_lossy(&out.stderr);
+        panic!("{}: {said}", out.status)
+    })
+}
+
+/// The reports on a PDF with a secret on each of two pages and on a text file
+/// with one.
+fn scan(dir: &Path, budget: u32, cached: bool) -> (Value, Value, Output) {
+    let key = |seed| format!("id = {}", synth::fake_secret("aws_access_key", seed));
+    let doc = synth::pdf(&[&key(1), &key(2)]);
+    fs::write(dir.join("a.pdf"), doc).unwrap();
+    fs::write(dir.join("b.txt"), key(3)).unwrap();
+    let out = scan_files(dir, budget, cached, &["a.pdf", "b.txt"]);
+    let report = report(&out);
+    let target = |i: usize| report["targets"][i].clone();
+    (target(0), target(1), out)
+}
+
+#[test]
+fn a_secret_is_found_on_its_page_and_the_result_is_cached() {
+    let dir = installed(Some(&format!("exec '{HELPER}' \"$@\"")));
+    let (pdf, _, _) = scan(dir.path(), LONG, true);
+    assert_eq!(pdf["status"], "scanned");
+    assert!(pdf["scores"]["secret"].as_f64().unwrap() >= 95.0);
+    let mut members: Vec<&str> = pdf["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["member"].as_str().unwrap())
+        .collect();
+    members.dedup();
+    assert_eq!(members, ["page/1", "page/2"]);
+    // A cached document needs no helper.
+    fs::remove_file(dir.path().join("riskgrep-pdf-reader")).unwrap();
+    assert_eq!(scan(dir.path(), LONG, true).0["evidence"], pdf["evidence"]);
+}
+
+/// Stands in for the helper, run by the script `fault` writes: it fails in the
+/// way `PDF_FAULT` names. Reading its limits from this test's own program
+/// keeps every fault out of the programs that are installed.
+#[test]
+#[ignore = "run as a helper program"]
+fn faulty_helper() {
+    if std::env::var_os("PDF_FAULT").is_none() {
+        return;
+    }
+    // The harness writes to standard output, which is the null device here.
+    // SAFETY: plain system calls on this process's own descriptors.
+    unsafe {
+        libc::dup2(3, 1);
+    }
+    helper::serve(fail)
+}
+
+fn fault(name: &str) -> String {
+    let me = std::env::current_exe().unwrap();
+    format!(
+        "PDF_FAULT={name} exec '{}' faulty_helper --exact --ignored --nocapture 3>&1 1>/dev/null 7</dev/null",
+        me.display()
+    )
+}
+
+fn fail(_: Vec<u8>, answer: &mut Answer) {
+    #[allow(unconditional_recursion)]
+    fn deeper(n: u64) -> u64 {
+        let a = std::hint::black_box([n; 64]);
+        deeper(n + 1) + a[(n % 64) as usize]
+    }
+    let fault = std::env::var("PDF_FAULT").unwrap();
+    let page = PageText::from(format!("id = {}", synth::fake_secret("aws_access_key", 1)));
+    answer.pages(2, &Document::default());
+    if let "abort-later" | "skip" = fault.as_str() {
+        answer.page(Some(&page));
+    }
+    match fault.as_str() {
+        "stack" => drop(std::hint::black_box(deeper(0))),
+        "abort" | "abort-later" => std::process::abort(),
+        // SAFETY: none; the invalid write is the fault under test.
+        "memory-access" => unsafe { std::ptr::write_volatile(8 as *mut u8, 1) },
+        "panic" => panic!("injected"),
+        "loop" => loop {
+            std::hint::spin_loop();
+        },
+        "sleep" => std::thread::sleep(Duration::from_secs(60)),
+        "allocate" => {
+            let mut held = Vec::new();
+            loop {
+                held.push(vec![1u8; 1 << 20]);
+            }
+        }
+        "silent" => {}
+        "skip" => {
+            answer.page(None);
+            answer.done();
+        }
+        // Reads its own program, then says whether that worked as a page.
+        "open" => {
+            let file = fs::read(std::env::current_exe().unwrap()).is_ok();
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").is_ok();
+            // A descriptor the program left open, and the core dump limit.
+            let mut core: libc::rlimit = unsafe { std::mem::zeroed() };
+            // SAFETY: plain system calls; `core` lives through its call.
+            let left_open = unsafe {
+                libc::getrlimit(libc::RLIMIT_CORE, &mut core);
+                libc::fcntl(7, libc::F_GETFD) != -1
+            };
+            let core = core.rlim_max;
+            let told = format!("file {file} socket {socket} left open {left_open} core {core}");
+            answer.page(Some(&told.into()));
+            answer.page(None);
+            answer.done();
+        }
+        other => panic!("no fault {other}"),
+    }
+}
+
+#[test]
+fn whatever_the_reader_does_the_next_target_is_scanned() {
+    let crashed = "pdf reader crashed";
+    for (name, reason) in [
+        ("stack", crashed),
+        ("abort", crashed),
+        ("memory-access", crashed),
+        ("panic", crashed),
+        ("loop", "pdf reader ran out of time"),
+        ("sleep", "pdf reader ran out of time"),
+        ("allocate", "pdf reader ran out of memory"),
+        ("silent", "pdf reader gave no answer"),
+    ] {
+        let dir = installed(Some(&fault(name)));
+        let budget = if reason.contains("time") { SHORT } else { LONG };
+        let (pdf, next, out) = scan(dir.path(), budget, false);
+        assert_eq!(pdf["status"], "unscanned", "{name}: {pdf}");
+        assert_eq!(pdf["reason"], reason, "{name}");
+        assert_eq!(next["status"], "scanned", "{name}");
+        assert!(next["scores"]["secret"].as_f64().unwrap() >= 95.0, "{name}");
+        assert!(out.stderr.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn pages_read_before_a_failure_are_scanned_and_nothing_is_cached() {
+    let key = synth::fake_secret("aws_access_key", 1);
+    for (name, not_read) in [
+        ("abort-later", "member 2 not scanned (pdf reader crashed)"),
+        ("skip", "member 2 unreadable"),
+    ] {
+        let dir = installed(Some(&fault(name)));
+        fs::write(dir.path().join("a.pdf"), synth::pdf(&[&key, name])).unwrap();
+        let scan = || {
+            let out = scan_files(dir.path(), LONG, true, &["a.pdf"]);
+            let report = report(&out);
+            report["targets"][0].clone()
+        };
+        let pdf = scan();
+        assert_eq!(pdf["status"], "partial", "{name}: {pdf}");
+        assert_eq!(pdf["not_read"], not_read, "{name}");
+        assert!(pdf["scores"]["secret"].as_f64().unwrap() >= 95.0, "{name}");
+        fs::remove_file(dir.path().join("riskgrep-pdf-reader")).unwrap();
+        assert_eq!(scan()["reason"], "pdf reader not found beside the program");
+    }
+}
+
+#[test]
+fn the_reader_ends_itself_without_leaving_a_crash_report() {
+    // Each of these would end a program by a signal, for which the system may
+    // write parts of its memory to disk.
+    for (name, wall_ms, status) in [
+        ("stack", 60_000u64, 70),
+        ("abort", 60_000, 70),
+        ("memory-access", 60_000, 70),
+        // With nobody left to stop it, its own timer does.
+        ("sleep", 200, 72),
+        ("loop", 200, 72),
+        ("allocate", 60_000, 71),
+    ] {
+        let dir = installed(Some(&fault(name)));
+        let mut child = Command::new(dir.path().join("riskgrep-pdf-reader"))
+            .arg("--serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let fields = [wall_ms, 64 << 20, 1 << 20, 0];
+        let request: Vec<u8> = fields.iter().flat_map(|v| v.to_le_bytes()).collect();
+        child.stdin.take().unwrap().write_all(&request).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(status), "{name}");
+    }
+}
+
+#[test]
+fn the_reader_can_open_no_file_and_no_socket() {
+    use_helper_at(Path::new(HELPER));
+    let dir = installed(Some(&fault("open")));
+    let limits = riskgrep_core::pdf::client::Limits {
+        heap: 64 << 20,
+        text: 1 << 20,
+        deadline: Instant::now() + Duration::from_secs(60),
+    };
+    let helper = dir.path().join("riskgrep-pdf-reader");
+    let a = riskgrep_core::pdf::client::read_with(&helper, &&b"x"[..], 1, limits);
+    let riskgrep_core::pdf::client::Page::Text(at, _) = &a.pages[0] else {
+        panic!("{:?}", a.end)
+    };
+    assert_eq!(
+        a.text(at),
+        b"file false socket false left open false core 0"
+    );
+}
+
+#[test]
+fn a_missing_helper_and_one_of_another_version_are_reported() {
+    for (helper, reason) in [
+        (None, "pdf reader not found beside the program"),
+        (
+            Some("printf 'riskgrep pdf reader 1.3.0\\n'"),
+            "pdf reader is of another version",
+        ),
+    ] {
+        let dir = installed(helper);
+        let (pdf, next, _) = scan(dir.path(), LONG, false);
+        assert_eq!(pdf["reason"], reason);
+        assert_eq!(next["status"], "scanned");
+    }
+}
+
+#[test]
+fn the_helper_is_found_beside_the_program_a_link_leads_to() {
+    let dir = installed(Some(&format!("exec '{HELPER}' \"$@\"")));
+    let elsewhere = tempfile::tempdir().unwrap();
+    let link = elsewhere.path().join("riskgrep");
+    std::os::unix::fs::symlink(dir.path().join("riskgrep"), link).unwrap();
+    assert_eq!(scan(elsewhere.path(), LONG, false).0["status"], "scanned");
+}
+
+#[test]
+fn a_slow_document_in_an_archive_leaves_its_neighbours_scanned() {
+    let key = format!("id = {}", synth::fake_secret("aws_access_key", 4));
+    let zip = synth::zip(&[("slow.pdf", endless()), ("notes.txt", key.into_bytes())]);
+    let dir = installed(Some(&format!("exec '{HELPER}' \"$@\"")));
+    fs::write(dir.path().join("docs.zip"), zip).unwrap();
+    let out = scan_files(dir.path(), SHORT, false, &["docs.zip"]);
+    let report = report(&out);
+    let zip = &report["targets"][0];
+    assert_eq!(zip["status"], "partial", "{zip}");
+    assert!(zip["scores"]["secret"].as_f64().unwrap() >= 95.0, "{zip}");
+}
+
+#[test]
+fn run_by_hand_the_helper_explains_itself() {
+    let out = Command::new(HELPER).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("riskgrep"));
+}

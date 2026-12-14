@@ -88,7 +88,7 @@ pub fn scan_within(
             .name("riskgrep-scan".into())
             .stack_size(WORKER_STACK)
             .spawn(move || {
-                let _ = tx.send(scan(cfg, root.as_deref(), &cwd, job));
+                let _ = tx.send(scan_until(cfg, root.as_deref(), &cwd, job, Some(deadline)));
             })
     };
     if spawned.is_err() {
@@ -138,6 +138,17 @@ fn scan_names(
 /// Scans what `job` reads. A walk that reaches `limits.walk_files` adds an
 /// `unscanned` target (`walk limit`) for the root it stopped in.
 pub fn scan(cfg: Config, root: Option<&Path>, cwd: &Path, job: Job) -> Result<Report, String> {
+    scan_until(cfg, root, cwd, job, None)
+}
+
+/// [`scan`] for a caller that waits until `until`.
+fn scan_until(
+    cfg: Config,
+    root: Option<&Path>,
+    cwd: &Path,
+    job: Job,
+    until: Option<Instant>,
+) -> Result<Report, String> {
     let limit = cfg.limits.walk_files;
     let mut limit_hit = None;
     let files = match job {
@@ -174,6 +185,9 @@ pub fn scan(cfg: Config, root: Option<&Path>, cwd: &Path, job: Job) -> Result<Re
     } else {
         let mut rg =
             RiskGrep::new(cfg, root).map_err(|e| format!("could not start scanner ({})", e.0))?;
+        if let Some(until) = until {
+            rg.stop_reading_at(until);
+        }
         let report = rg.scan_paths(&files);
         // Close the evidence cache normally (the SQLite close checkpoints
         // the WAL), then skip the rules and scanner destructors: the process

@@ -22,6 +22,7 @@ use std::path::Path;
 use std::time::Instant;
 
 pub mod gzip;
+pub mod pdf;
 pub mod sqlite;
 pub mod tar;
 pub mod zip;
@@ -96,7 +97,8 @@ pub fn extractor(kind: ContainerKind) -> Option<&'static dyn Extractor> {
         ContainerKind::Tar => Some(&tar::TAR),
         ContainerKind::Gzip => Some(&gzip::GZIP),
         ContainerKind::Sqlite => Some(&sqlite::SQLITE),
-        ContainerKind::SevenZ | ContainerKind::Pdf | ContainerKind::Compressed(_) => None,
+        ContainerKind::Pdf => Some(&pdf::PDF),
+        ContainerKind::SevenZ | ContainerKind::Compressed(_) => None,
     }
 }
 
@@ -144,6 +146,14 @@ pub enum Hidden {
     FreePagesNotRead,
     /// Pages or cells of the table could not be read.
     PagesUnreadable,
+    /// Too much of the page's text stands for no character.
+    TextUnmapped,
+    /// Text of the page could not be read.
+    TextNotRead,
+    /// The page refers to content that is not in the document.
+    ContentMissing,
+    /// The page's content after an operator that makes no sense was not read.
+    ContentNotRead,
 }
 
 impl Hidden {
@@ -157,6 +167,12 @@ impl Hidden {
             Hidden::RowsNotRead => "rows not read".into(),
             Hidden::FreePagesNotRead => "free pages not read".into(),
             Hidden::PagesUnreadable => "unreadable pages".into(),
+            Hidden::TextUnmapped => {
+                "text in a font that does not say which characters it holds".into()
+            }
+            Hidden::TextNotRead => "text in a font that could not be loaded".into(),
+            Hidden::ContentMissing => "content it refers to is missing".into(),
+            Hidden::ContentNotRead => "content after a malformed operator".into(),
         }
     }
 }
@@ -231,9 +247,13 @@ pub trait Walk {
     fn directory_entry(&mut self, what: Hidden);
     /// The number of members left unoffered after a `Flow::Stop`.
     fn rest(&mut self, n: u64);
+    /// [`Walk::rest`] when the extractor stopped, not the walk, with `cause`.
+    fn rest_because(&mut self, n: u64, cause: Cause);
     /// The deadline has passed: work done before offering members (such as
     /// reading headers) should stop.
     fn expired(&self) -> bool;
+    /// When the deadline passes.
+    fn deadline(&self) -> Instant;
     /// Bytes of the container that belong to no member or comment offered
     /// (data before the first member or between members): they are not read,
     /// so the container is never reported whole.
@@ -931,6 +951,10 @@ impl Walk for Walker<'_> {
         Instant::now() >= self.deadline
     }
 
+    fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
     fn read_to_end(&self) -> bool {
         self.last.as_ref().is_some_and(|l| l.whole)
     }
@@ -987,6 +1011,10 @@ impl Walk for Walker<'_> {
                 "limits.container_members".into()
             })
         });
+        self.rest_because(n, cause);
+    }
+
+    fn rest_because(&mut self, n: u64, cause: Cause) {
         if n == 0 {
             return;
         }

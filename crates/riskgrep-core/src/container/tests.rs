@@ -507,6 +507,12 @@ impl Walk for Expiring {
     fn rest(&mut self, n: u64) {
         self.rest = n;
     }
+    fn rest_because(&mut self, n: u64, _: Cause) {
+        self.rest = n;
+    }
+    fn deadline(&self) -> Instant {
+        Instant::now()
+    }
     fn expired(&self) -> bool {
         let left = self.checks.get();
         self.checks.set(left.saturating_sub(1));
