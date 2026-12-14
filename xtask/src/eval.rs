@@ -696,8 +696,10 @@ fn credential_files(out: &mut Vec<Sample>) {
             "onepassword_json_password_item",
             "onepassword_json_concealed",
             "onepassword_json_history",
+            "onepassword_json_typed_field",
+            "onepassword_json_totp",
             "onepassword_json_reordered",
-        ][i % 5];
+        ][i % 7];
         push(
             "onepassword_1pux",
             "account.1pux",

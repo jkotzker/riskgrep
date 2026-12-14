@@ -330,6 +330,20 @@ path = "export.data"
 expect = 95
 
 [[case]]
+# A password-typed login field with no designation.
+rule = "onepassword_export_values"
+synth = "file:onepassword_json_typed_field"
+path = "export.data"
+expect = 95
+
+[[case]]
+# A one-time-password seed with no `otpauth` URI.
+rule = "onepassword_export_values"
+synth = "file:onepassword_json_totp"
+path = "export.data"
+expect = 95
+
+[[case]]
 # Secure notes: no password, so not an export of credentials.
 rule = "onepassword_export_values"
 synth = "file:onepassword_json_no_password"

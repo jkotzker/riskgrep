@@ -620,6 +620,8 @@ pub const CREDENTIAL_FILE_KINDS: &[&str] = &[
     "onepassword_json_password_item",
     "onepassword_json_concealed",
     "onepassword_json_history",
+    "onepassword_json_typed_field",
+    "onepassword_json_totp",
     "onepassword_json_reordered",
     "lastpass_csv",
     "chrome_csv",
@@ -722,10 +724,13 @@ fn logins(r: &mut Rng, n: usize) -> Vec<Login> {
 /// then items with `details` and `overview`. `kind` says where the three
 /// items hold their secrets: `onepassword_json` in the two designated
 /// `loginFields`; `_concealed` in a concealed section field; `_history` in
-/// `passwordHistory`; `_password_item` in a `password` member (the format page
+/// `passwordHistory`; `_typed_field` in a `loginFields` field of type `P` with
+/// an empty designation; `_totp` as the bare seed of a one-time-password
+/// section field (under the key `totp`, which the format page does not name);
+/// `_password_item` in a `password` member (the format page
 /// does not say where a Password item keeps its value); `_reordered` as
 /// `onepassword_json`, with each account's vaults ahead of its `attrs`;
-/// `_no_password` nowhere (secure notes).
+/// `_no_password` nowhere (secure notes, beside an empty password field).
 fn onepassword_export(out: &mut String, r: &mut Rng, kind: &str) {
     let (account, vault) = (uuid_text(r), uuid_text(r));
     let attrs = format!(
@@ -750,16 +755,16 @@ fn onepassword_export(out: &mut String, r: &mut Rng, kind: &str) {
         let sep = if i + 1 < list.len() { "," } else { "" };
         let id = uuid_text(r);
         let (user, password) = (&l.user, &l.password);
-        let section = |value: &str| {
+        let section = |kind: &str, value: &str| {
             format!(
                 "\"sections\":[{{\"title\":\"Extra\",\"name\":\"extra\",\"fields\":[\
-                 {{\"title\":\"Key\",\"id\":\"key\",\"value\":{{\"concealed\":\"{value}\"}}}}]}}]"
+                 {{\"title\":\"Key\",\"id\":\"key\",\"value\":{{\"{kind}\":\"{value}\"}}}}]}}]"
             )
         };
-        let login = |name: &str, value: &str, field: &str| {
+        let login = |name: &str, designation: &str, value: &str, field: &str| {
             format!(
                 "{{\"value\":\"{value}\",\"id\":\"\",\"name\":\"{name}\",\
-                 \"fieldType\":\"{field}\",\"designation\":\"{name}\"}}"
+                 \"fieldType\":\"{field}\",\"designation\":\"{designation}\"}}"
             )
         };
         let mut logins = String::new();
@@ -773,23 +778,37 @@ fn onepassword_export(out: &mut String, r: &mut Rng, kind: &str) {
                 "005"
             }
             "onepassword_json_concealed" => {
-                sections = section(password);
+                sections = section("concealed", password);
                 "112"
             }
             "onepassword_json_history" => {
                 history = format!("{{\"value\":\"{password}\",\"time\":1500000000}}");
                 "005"
             }
+            "onepassword_json_typed_field" => {
+                logins = format!(
+                    "{},{}",
+                    login("user", "", user, "T"),
+                    login("pass", "", password, "P")
+                );
+                "001"
+            }
+            "onepassword_json_totp" => {
+                let seed = r.pick(BASE32, 32);
+                sections = section("totp", &seed);
+                "001"
+            }
             "onepassword_json_no_password" => {
+                logins = login("pass", "", "", "P");
                 note = "Remember to water the plants.".into();
-                sections = section("");
+                sections = section("concealed", "");
                 "003"
             }
             _ => {
                 logins = format!(
                     "{},{}",
-                    login("username", user, "T"),
-                    login("password", password, "P")
+                    login("username", "username", user, "T"),
+                    login("password", "password", password, "P")
                 );
                 "001"
             }
@@ -1035,6 +1054,8 @@ pub fn credential_file(kind: &str, seed: u64) -> Vec<u8> {
         | "onepassword_json_password_item"
         | "onepassword_json_concealed"
         | "onepassword_json_history"
+        | "onepassword_json_typed_field"
+        | "onepassword_json_totp"
         | "onepassword_json_reordered"
         | "onepassword_json_no_password" => onepassword_export(&mut out, &mut r, kind),
         "lastpass_csv" => {

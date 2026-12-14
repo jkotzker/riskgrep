@@ -109,6 +109,8 @@ fn an_export_without_a_login_field_is_still_an_export() {
         "onepassword_json_password_item",
         "onepassword_json_concealed",
         "onepassword_json_history",
+        "onepassword_json_typed_field",
+        "onepassword_json_totp",
     ] {
         assert_export(&scan("account.1pux", &pux(data(kind))), "export.data");
     }
@@ -207,6 +209,8 @@ fn show_refuses_an_export_whose_passwords_it_cannot_mask() {
         data("onepassword_json_password_item"),
         data("onepassword_json_concealed"),
         data("onepassword_json_history"),
+        data("onepassword_json_typed_field"),
+        data("onepassword_json_totp"),
         mixed.into_bytes(),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -232,16 +236,90 @@ fn show_refuses_an_export_whose_passwords_it_cannot_mask() {
     }
 }
 
-/// Both export rules match such a file, and it is one export.
 #[test]
-fn two_places_for_passwords_score_as_one_export() {
+fn an_export_both_rules_match_scores_them_together() {
     let login = String::from_utf8(data("onepassword_json")).unwrap();
-    let mixed = login.replacen(
+    let both = login.replacen(
         r#""sections":[]"#,
         r#""sections":[{"fields":[{"value":{"concealed":"x y"}}]}]"#,
         1,
     );
-    assert_eq!(secret(&scan("export.data", mixed.as_bytes())), 95.0);
+    assert_ne!(both, login);
+    let score = secret(&scan("export.data", both.as_bytes()));
+    assert!((99.7..99.8).contains(&score), "{score}");
+}
+
+/// A weight override of the login rule is what such an export scores.
+#[test]
+fn a_weight_override_of_the_login_rule_is_not_capped() {
+    let mut cfg = Config::default();
+    cfg.weight_overrides
+        .insert("secrets_core:onepassword_json_export".into(), 99.0);
+    let t = scan_with(cfg, "export.data", &data("onepassword_json"));
+    assert_eq!(secret(&t), 99.0, "{:?}", t.evidence);
+}
+
+/// A `loginFields` entry of `export.data`, its keys in the documented order or
+/// in reverse.
+fn typed_field(field_type: &str, value: &str, reversed: bool) -> Vec<u8> {
+    let mut keys = [
+        format!(r#""value":"{value}""#),
+        r#""id":"""#.to_string(),
+        r#""name":"pass""#.to_string(),
+        format!(r#""fieldType":"{field_type}""#),
+        r#""designation":"""#.to_string(),
+    ];
+    if reversed {
+        keys.reverse();
+    }
+    format!(
+        r#"{{"accounts":[{{"attrs":{{}},"vaults":[{{"attrs":{{}},"items":[{{"details":{{"loginFields":[{{{}}}]}}}}]}}]}}]}}"#,
+        keys.join(",")
+    )
+    .into_bytes()
+}
+
+#[test]
+fn a_password_typed_field_with_a_value_is_a_password() {
+    // As JSON spells it, a value holding a quote, braces, and a backslash: the
+    // characters that end a JSON string or object.
+    let value = r#"ab\"{cd}\\"#;
+    serde_json::from_slice::<serde_json::Value>(&typed_field("P", value, false)).unwrap();
+    for reversed in [false, true] {
+        assert_export(
+            &scan("account.1pux", &pux(typed_field("P", value, reversed))),
+            "export.data",
+        );
+        assert_clean(&scan("account.1pux", &pux(typed_field("P", "", reversed))));
+        assert_clean(&scan(
+            "account.1pux",
+            &pux(typed_field("T", value, reversed)),
+        ));
+    }
+}
+
+#[test]
+fn the_1pux_extension_is_matched_in_any_case() {
+    let export = pux(data("onepassword_json_reordered"));
+    assert_export(&scan("ACCOUNT.1PUX", &export), "export.data");
+}
+
+/// The layout counts at the start of a file only, so a document that quotes an
+/// export is not one.
+#[test]
+fn a_document_that_quotes_the_layout_is_not_an_export() {
+    let mut doc =
+        b"# The export format\n\nAn export starts like the one below, followed by each item.\n\n"
+            .to_vec();
+    doc.extend(data("onepassword_json_concealed"));
+    let t = scan("format.md", &doc);
+    assert!(
+        t.evidence
+            .iter()
+            .all(|e| !e.rule.starts_with("onepassword_")),
+        "{:?}",
+        t.evidence
+    );
 }
 
 /// Offsets of the zip records that start with `sig`.
