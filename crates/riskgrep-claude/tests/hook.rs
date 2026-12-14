@@ -9,6 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 /// Writing an executable and starting a program exclude each other. A
 /// program started by another thread while an executable is open for
@@ -66,15 +67,52 @@ struct Out {
     code: Option<i32>,
 }
 
+/// A decision's word. A failed comparison prints the reason with it: an `ask`
+/// for a file that could not be scanned is another fault than one for a score.
+struct Word {
+    word: String,
+    reason: String,
+}
+
+impl From<&str> for Word {
+    fn from(word: &str) -> Word {
+        Word {
+            word: word.into(),
+            reason: String::new(),
+        }
+    }
+}
+
+impl PartialEq for Word {
+    fn eq(&self, other: &Word) -> bool {
+        self.word == other.word
+    }
+}
+
+impl PartialEq<&str> for Word {
+    fn eq(&self, word: &&str) -> bool {
+        self.word == *word
+    }
+}
+
+impl std::fmt::Debug for Word {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}, with the reason {:?}", self.word, self.reason)
+    }
+}
+
 impl Out {
-    fn decision(&self) -> (String, String) {
+    fn decision(&self) -> (Word, String) {
         let v: Value = serde_json::from_str(&self.stdout).expect("stdout is JSON");
         let h = &v["hookSpecificOutput"];
         assert_eq!(h["hookEventName"], "PreToolUse");
-        (
-            h["permissionDecision"].as_str().unwrap().to_string(),
-            h["permissionDecisionReason"].as_str().unwrap().to_string(),
-        )
+        let text = |k: &str| h[k].as_str().unwrap().to_string();
+        let reason = text("permissionDecisionReason");
+        let word = Word {
+            word: text("permissionDecision"),
+            reason: reason.clone(),
+        };
+        (word, reason)
     }
 
     fn silent(&self) {
@@ -125,10 +163,7 @@ fn copy_tree(from: &Path, to: &Path) {
 fn warm_home() -> &'static Path {
     static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     HOME.get_or_init(|| {
-        let e = Env {
-            home: tempfile::tempdir().unwrap(),
-            work: tempfile::tempdir().unwrap(),
-        };
+        let e = Env::cold();
         e.user_config("[claude_code]\ntime_budget_ms = 600000\n");
         let f = e.write("warm.txt", b"warm\n");
         let out = e.run("Read", json!({ "file_path": f }));
@@ -139,11 +174,16 @@ fn warm_home() -> &'static Path {
 }
 
 impl Env {
-    fn new() -> Env {
-        let e = Env {
+    /// Without any cache, as after an install.
+    fn cold() -> Env {
+        Env {
             home: tempfile::tempdir().unwrap(),
             work: tempfile::tempdir().unwrap(),
-        };
+        }
+    }
+
+    fn new() -> Env {
+        let e = Env::cold();
         for sub in CACHE_SUBDIRS {
             let from = warm_home().join(sub);
             if from.is_dir() {
@@ -168,6 +208,15 @@ impl Env {
         let d = self.home.path().join(".config/riskgrep");
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("config.toml"), toml).unwrap();
+    }
+
+    /// The evidence cache, after a first call.
+    fn evidence_db(&self) -> PathBuf {
+        CACHE_SUBDIRS
+            .map(|d| self.home.path().join(d).join("evidence.sqlite"))
+            .into_iter()
+            .find(|p| p.exists())
+            .expect("a cache")
     }
 
     fn git_init(&self) {
@@ -389,7 +438,7 @@ fn aws_line(seed: u64) -> String {
 
 /// The decision for a `Read` of `f` with optional `offset` and `limit`:
 /// `"none"` when the hook prints nothing.
-fn read_decision(e: &Env, f: &Path, offset: Option<u64>, limit: Option<u64>) -> (String, String) {
+fn read_decision(e: &Env, f: &Path, offset: Option<u64>, limit: Option<u64>) -> (Word, String) {
     let mut input = json!({ "file_path": f });
     if let Some(o) = offset {
         input["offset"] = json!(o);
@@ -686,16 +735,16 @@ fn cached_runs_decide_as_uncached_runs() {
         (&der, Some(5), Some(1)),
         (&der, None, None),
     ];
-    let first: Vec<(String, String)> = calls
+    let first: Vec<(Word, String)> = calls
         .iter()
         .map(|(f, o, l)| read_decision(&e, f, *o, *l))
         .collect();
-    let second: Vec<(String, String)> = calls
+    let second: Vec<(Word, String)> = calls
         .iter()
         .map(|(f, o, l)| read_decision(&e, f, *o, *l))
         .collect();
     assert_eq!(first, second);
-    let kinds: Vec<&str> = first.iter().map(|d| d.0.as_str()).collect();
+    let kinds: Vec<&str> = first.iter().map(|d| d.0.word.as_str()).collect();
     assert_eq!(kinds, ["deny", "none", "deny", "ask", "ask"]);
 }
 
@@ -714,6 +763,110 @@ fn notebook_read_uses_notebook_path() {
         .run("NotebookRead", json!({ "notebook_path": f }))
         .decision();
     assert_eq!(d, "deny");
+}
+
+/// Another process holds the cache: to write to it, and alone, as when it
+/// closes the cache.
+const HOLDS: [&str; 2] = [
+    "BEGIN IMMEDIATE",
+    "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE held(a)",
+];
+
+/// The cache is held for longer than the whole time budget.
+#[test]
+fn a_held_cache_changes_no_decision() {
+    let e = Env::new();
+    let clean = e.write("clean.txt", b"nothing here\n");
+    let read = |f: &Path| e.run("Read", json!({ "file_path": f }));
+    assert_eq!(read(&clean).stdout, "");
+    let db = e.evidence_db();
+    for (n, hold) in HOLDS.into_iter().enumerate() {
+        let other = rusqlite::Connection::open(&db).unwrap();
+        other.execute_batch(hold).unwrap();
+        let f = e.write(&format!("{n}.env"), aws_file().as_bytes());
+        assert_eq!(read(&f).decision().0, "deny", "{hold}");
+        let f = e.write(&format!("{n}.txt"), format!("clean {n}\n").as_bytes());
+        assert_eq!(read(&f).stdout, "", "{hold}");
+    }
+}
+
+/// Nor does it take the rest of the budget. Waiting for the cache for as long
+/// as any other scan does would take 2 s.
+#[test]
+fn a_held_cache_costs_a_share_of_the_budget() {
+    let e = Env::new();
+    e.user_config("[claude_code]\ntime_budget_ms = 4000\n");
+    let read = |name: String| {
+        let f = e.write(&name, format!("{name}\n").as_bytes());
+        let start = Instant::now();
+        let out = e.run("Read", json!({ "file_path": f }));
+        assert_eq!(out.stdout, "");
+        start.elapsed()
+    };
+    read("first".into());
+    let db = e.evidence_db();
+    for hold in HOLDS {
+        let other = rusqlite::Connection::open(&db).unwrap();
+        other.execute_batch(hold).unwrap();
+        // The fastest of some calls, for a busy machine.
+        let fast =
+            (0..10).any(|i| read(format!("{i}{}", hold.len())) < Duration::from_millis(1500));
+        assert!(fast, "{hold}");
+    }
+}
+
+/// The first call compiles the rules and has more to scan than fits its budget.
+/// The rules are stored all the same, so the calls after it have time to scan.
+#[test]
+fn a_first_call_that_runs_out_of_time_leaves_the_rules() {
+    let e = Env::cold();
+    e.user_config("[claude_code]\ntime_budget_ms = 600000\n");
+    let f = e.write("clean.txt", b"nothing here\n");
+    let start = Instant::now();
+    e.run("Read", json!({ "file_path": f })).silent();
+    let compiling = start.elapsed().as_millis();
+
+    // Rows as in a list of checksums: far more than any budget here.
+    let mut x = 1u64;
+    let mut rows = String::new();
+    while rows.len() < 1 << 20 {
+        for _ in 0..4 {
+            x = x
+                .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                .wrapping_add(0x1405_7b7e);
+            rows += &format!("{x:016x}");
+        }
+        rows += "  d/file.bin\n";
+    }
+    for on_error in ["ask", "allow"] {
+        let e = Env::cold();
+        for i in 0..40 {
+            e.write(&format!("d/{i}.txt"), format!("{i}\n{rows}").as_bytes());
+        }
+        let budget = |ms| {
+            let set = format!("on_error = \"{on_error}\"\ntime_budget_ms = {ms}\n");
+            e.user_config(&format!("[claude_code]\n{set}"));
+        };
+        budget(3 * compiling);
+        let d = e.dir().join("d");
+        let out = e.run("Grep", json!({ "pattern": "x", "path": d }));
+        if on_error == "ask" {
+            assert_eq!(out.decision().1, "RiskGrep: scan exceeded time budget");
+        } else {
+            out.silent();
+        }
+
+        // Too short to compile the rules again. One of some calls must fit,
+        // for a busy machine.
+        budget(compiling / 2);
+        let denied = (0..10).any(|i| {
+            let f = e.write(&format!("{i}.env"), aws_file().as_bytes());
+            e.run("Read", json!({ "file_path": f }))
+                .stdout
+                .contains("\"deny\"")
+        });
+        assert!(denied, "{on_error}: the rules are not stored");
+    }
 }
 
 #[test]
@@ -1534,10 +1687,9 @@ fn mcp_on_unresolved_is_separate_from_the_shell_setting() {
     let reason = format!("RiskGrep: could not determine the files {tool} reads");
     // `mcp.on_unresolved` asks about MCP tools only.
     e.user_config("[mcp]\non_unresolved = \"ask\"\n");
-    assert_eq!(
-        e.run(tool, json!({ "path": f })).decision(),
-        ("ask".to_string(), reason.clone())
-    );
+    let (d, why) = e.run(tool, json!({ "path": f })).decision();
+    assert_eq!(d, "ask");
+    assert_eq!(why, reason);
     e.run("Bash", json!({ "command": UNRESOLVED_CMD })).silent();
     // The shell setting alone still covers MCP tools, as before.
     e.user_config("[claude_code]\non_unresolved = \"ask\"\n");
@@ -1555,10 +1707,9 @@ fn mcp_on_unresolved_is_separate_from_the_shell_setting() {
     e.user_config(
         "[mcp]\non_unresolved = \"ask\"\n\n[claude_code.mcp]\non_unresolved = \"deny\"\n",
     );
-    assert_eq!(
-        e.run(tool, json!({ "path": f })).decision(),
-        ("deny".to_string(), reason)
-    );
+    let (d, why) = e.run(tool, json!({ "path": f })).decision();
+    assert_eq!(d, "deny");
+    assert_eq!(why, reason);
     e.user_config(
         "[mcp]\non_unresolved = \"ask\"\n\n[claude_code.mcp]\non_unresolved = \"allow\"\n",
     );
@@ -1576,12 +1727,11 @@ fn mcp_server_entry_decision_covers_its_unmapped_tools() {
          [mcp.servers.notes.tools.\"*\"]\ndecision = \"deny\"\n",
     );
     let tool = "mcp__desktop-commander__start_process";
+    let (d, why) = e.run(tool, json!({ "command": "ls" })).decision();
+    assert_eq!(d, "ask");
     assert_eq!(
-        e.run(tool, json!({ "command": "ls" })).decision(),
-        (
-            "ask".to_string(),
-            format!("RiskGrep: the MCP configuration asks before {tool}")
-        )
+        why,
+        format!("RiskGrep: the MCP configuration asks before {tool}")
     );
     // The server's built-in and own entries still apply.
     e.run(
@@ -1604,12 +1754,11 @@ fn mcp_server_entry_decision_covers_its_unmapped_tools() {
         json!({ "command": "ls" }),
     )
     .silent();
+    let (d, why) = e.run("mcp__notes__open", json!({})).decision();
+    assert_eq!(d, "deny");
     assert_eq!(
-        e.run("mcp__notes__open", json!({})).decision(),
-        (
-            "deny".to_string(),
-            "RiskGrep: the MCP configuration denies mcp__notes__open".to_string()
-        )
+        why,
+        "RiskGrep: the MCP configuration denies mcp__notes__open"
     );
 }
 

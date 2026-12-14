@@ -3,6 +3,7 @@
 use crate::agent::decide::{error_decision, Decision};
 use crate::agent::resolve;
 use crate::agent::WORKER_STACK;
+use crate::cache::cache_wait;
 use crate::clock;
 use crate::config::{Action, Config};
 use crate::mcp::McpPlan;
@@ -74,14 +75,15 @@ pub fn plan_job(plan: McpPlan, name: &str) -> Result<Option<Job>, Decision> {
     }))
 }
 
-/// What the scanning thread sends.
+/// What the scanning thread sends. It ends when nothing is left to do.
 enum Sent {
-    /// [`Progress::Stored`], and when the rest must end. Sent together, so
-    /// that the shorter wait never starts without the report.
-    Stored(Report, Instant),
+    /// [`Progress::Stored`], or the finished report, and when the work after
+    /// it must end. Sent together, so that the shorter wait never starts
+    /// without the report.
+    Report(Report, Instant),
     /// [`Progress::Viewed`].
     Viewed(usize, Box<TargetReport>),
-    Done(Result<Report, String>),
+    Failed(String),
 }
 
 /// [`scan`] on a thread of its own, waited for until `deadline`. The error
@@ -91,8 +93,11 @@ enum Sent {
 /// is, and before any archive behind other data is read, so neither costs a
 /// finding: when they do not end in time, the report has what was found until
 /// then, with the files that miss one `partial`, or `unscanned` when nothing
-/// of them was scanned. `decides` says whether the findings of a report already give a
-/// decision to explain (see [`views_end`]).
+/// of them was scanned. Nor do the caches cost one: no scan waits for a write
+/// to them, and the report is handed over before they are finished, which
+/// another process or a busy disk can hold up. `decides` says whether the
+/// findings of a report already give a decision to explain (see
+/// [`views_end`]).
 pub fn scan_within(
     cfg: Config,
     root: Option<PathBuf>,
@@ -115,7 +120,7 @@ pub fn scan_within(
                             let now = clock::now();
                             let end = views_end(decides(&report), now, deadline);
                             until = checks_end(now, end);
-                            Sent::Stored(report, end)
+                            Sent::Report(report, end)
                         }
                         Progress::Viewed(at, target) => Sent::Viewed(at, target),
                     });
@@ -125,8 +130,17 @@ pub fn scan_within(
                     until: checks_end(clock::now(), deadline),
                     tell: &mut tell,
                 };
-                let done = scan_telling(cfg, root.as_deref(), &cwd, job, call);
-                let _ = tx.send(Sent::Done(done));
+                match scan_unfinished(cfg, root.as_deref(), &cwd, job, call) {
+                    Ok((report, rest)) => {
+                        let creates = rest.creates_cache().then(|| decides(&report));
+                        let end = caches_end(creates, clock::now(), deadline);
+                        let _ = tx.send(Sent::Report(report, end));
+                        rest.finish();
+                    }
+                    Err(reason) => {
+                        let _ = tx.send(Sent::Failed(reason));
+                    }
+                }
             })
     };
     if spawned.is_err() {
@@ -155,13 +169,24 @@ fn views_end(decided: bool, now: Instant, deadline: Instant) -> Instant {
     }
 }
 
+/// When the caches must be finished, for a call that ends at `deadline` and
+/// whose report is there at `now`. A cache that this call has to create gets as
+/// long as the views ([`views_end`]), because every later call waits longer
+/// without it: `creates` then says whether the report gives a decision.
+fn caches_end(creates: Option<bool>, now: Instant, deadline: Instant) -> Instant {
+    match creates {
+        Some(decided) => views_end(decided, now, deadline),
+        None => now + cache_wait(deadline.saturating_duration_since(now)),
+    }
+}
+
 /// The report of the scanning thread, or the best it sent in time.
 fn receive(rx: &Receiver<Sent>, deadline: Instant) -> Result<Report, String> {
     let mut until = deadline;
     let mut best: Option<Report> = None;
     let failed = loop {
         match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(Sent::Stored(report, end)) => {
+            Ok(Sent::Report(report, end)) => {
                 best = Some(report);
                 until = end.min(deadline);
             }
@@ -170,8 +195,7 @@ fn receive(rx: &Receiver<Sent>, deadline: Instant) -> Result<Report, String> {
                     *target = *t;
                 }
             }
-            Ok(Sent::Done(Ok(report))) => return Ok(report),
-            Ok(Sent::Done(Err(reason))) => return Err(format!("RiskGrep: {reason}")),
+            Ok(Sent::Failed(reason)) => return Err(format!("RiskGrep: {reason}")),
             Err(RecvTimeoutError::Timeout) => break "RiskGrep: scan exceeded time budget",
             Err(RecvTimeoutError::Disconnected) => break "RiskGrep: scan failed unexpectedly",
         }
@@ -193,16 +217,17 @@ fn scan_names(
     root: Option<&Path>,
     cwd: &Path,
     names: &[PathBuf],
-) -> Result<Report, String> {
+    until: Instant,
+) -> Result<(Report, Unfinished), String> {
     if names.is_empty() {
-        return Ok(Report::from_targets("", "", Vec::new()));
+        let report = Report::from_targets("", "", Vec::new());
+        return Ok((report, Unfinished(None)));
     }
     let cfg = Config {
         no_cache: true,
         ..cfg
     };
-    let mut rg =
-        RiskGrep::new(cfg, root).map_err(|e| format!("could not start scanner ({})", e.0))?;
+    let mut rg = start(cfg, root, until)?;
     let names: Vec<String> = names
         .iter()
         .map(|p| {
@@ -213,8 +238,12 @@ fn scan_names(
         })
         .collect();
     let report = rg.scan_names(&names);
-    std::mem::forget(rg);
-    Ok(report)
+    Ok((report, Unfinished(Some(rg))))
+}
+
+fn start(cfg: Config, root: Option<&Path>, until: Instant) -> Result<RiskGrep, String> {
+    RiskGrep::for_call(cfg, root, crate::paths::cache_dir(), until)
+        .map_err(|e| format!("could not start scanner ({})", e.0))
 }
 
 /// Scans what `job` reads. A walk that reaches `limits.walk_files` adds an
@@ -237,6 +266,39 @@ pub(crate) fn scan_telling(
     job: Job,
     call: Call,
 ) -> Result<Report, String> {
+    let (report, rest) = scan_unfinished(cfg, root, cwd, job, call)?;
+    rest.finish();
+    Ok(report)
+}
+
+/// What is left to do once a report is there.
+struct Unfinished(Option<RiskGrep>);
+
+impl Unfinished {
+    fn creates_cache(&self) -> bool {
+        self.0.as_ref().is_some_and(RiskGrep::creates_cache)
+    }
+
+    /// Write what is left to the caches and close the evidence cache normally (the
+    /// SQLite close checkpoints the WAL), then skip the rules and scanner
+    /// destructors: the process exits right after the decision and the OS
+    /// reclaims their memory.
+    fn finish(self) {
+        if let Some(mut rg) = self.0 {
+            rg.close_cache();
+            std::mem::forget(rg);
+        }
+    }
+}
+
+/// [`scan_telling`] up to the report.
+fn scan_unfinished(
+    cfg: Config,
+    root: Option<&Path>,
+    cwd: &Path,
+    job: Job,
+    call: Call,
+) -> Result<(Report, Unfinished), String> {
     let limit = cfg.limits.walk_files;
     let mut limit_hit = None;
     let files = match job {
@@ -265,17 +327,25 @@ pub(crate) fn scan_telling(
             max_depth,
         } => {
             let w = resolve::walk_entries(&roots, glob.as_deref(), max_depth, false, limit);
-            return scan_names(cfg, root, cwd, &w.entries);
+            return scan_names(cfg, root, cwd, &w.entries, call.until);
         }
     };
     if files.is_empty() {
-        return Ok(with_limit(
-            Report::from_targets("", "", Vec::new()),
-            limit_hit,
-        ));
+        let report = Report::from_targets("", "", Vec::new());
+        return Ok((with_limit(report, limit_hit), Unfinished(None)));
     }
-    let mut rg =
-        RiskGrep::new(cfg, root).map_err(|e| format!("could not start scanner ({})", e.0))?;
+    let rg = start(cfg, root, call.until)?;
+    Ok(scan_files(rg, &files, limit_hit, call))
+}
+
+/// The report on `files`, with a target for the root in which a walk for them
+/// stopped.
+fn scan_files(
+    mut rg: RiskGrep,
+    files: &[PathBuf],
+    limit_hit: Option<String>,
+    call: Call,
+) -> (Report, Unfinished) {
     let mut tell = |p| {
         (call.tell)(match p {
             Progress::Stored(r) => Progress::Stored(with_limit(r, limit_hit.clone())),
@@ -286,13 +356,8 @@ pub(crate) fn scan_telling(
         until: call.until,
         tell: &mut tell,
     };
-    let report = rg.scan_call(&files, call);
-    // Close the evidence cache normally (the SQLite close checkpoints
-    // the WAL), then skip the rules and scanner destructors: the process
-    // exits right after the decision and the OS reclaims their memory.
-    rg.close_cache();
-    std::mem::forget(rg);
-    Ok(with_limit(report, limit_hit))
+    let report = rg.scan_call(files, call);
+    (with_limit(report, limit_hit), Unfinished(Some(rg)))
 }
 
 /// `report` with an `unscanned` target for `dir`, the root a walk stopped in.
@@ -320,6 +385,7 @@ fn with_limit(report: Report, dir: Option<String>) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::Cache;
     use crate::Category;
 
     fn target(name: &str, partial: bool, secret: f64) -> TargetReport {
@@ -356,7 +422,7 @@ mod tests {
     fn a_view_that_does_not_end_costs_no_finding() {
         let (tx, rx) = mpsc::channel();
         let now = Instant::now();
-        tx.send(Sent::Stored(stored(), now)).unwrap();
+        tx.send(Sent::Report(stored(), now)).unwrap();
         tx.send(Sent::Viewed(0, Box::new(target("a", false, 80.0))))
             .unwrap();
         let r = receive(&rx, now + Duration::from_secs(60)).unwrap();
@@ -373,7 +439,7 @@ mod tests {
     fn a_thread_that_fails_in_a_view_costs_no_finding() {
         let far = Instant::now() + Duration::from_secs(1000);
         let (tx, rx) = mpsc::channel();
-        tx.send(Sent::Stored(stored(), far)).unwrap();
+        tx.send(Sent::Report(stored(), far)).unwrap();
         drop(tx);
         assert_eq!(receive(&rx, far), Ok(stored()));
         let (tx, rx) = mpsc::channel();
@@ -382,6 +448,157 @@ mod tests {
             receive(&rx, far),
             Err("RiskGrep: scan failed unexpectedly".into())
         );
+    }
+
+    /// Another process writes to the cache, or the disk is busy, while files
+    /// are scanned: the report is there all the same, and the rows are written
+    /// once they can be.
+    #[test]
+    fn a_report_does_not_wait_for_the_cache() {
+        for n in [1, 4] {
+            let d = tempfile::tempdir().unwrap();
+            let cache = d.path().join("cache");
+            let files = key_files(d.path(), n);
+            drop(Cache::open(&cache).unwrap());
+            let other = rusqlite::Connection::open(cache.join("evidence.sqlite")).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+            let (report, rest) = scan_files(for_call(&cache), &files, None, far_call());
+            assert_eq!(report.targets.len(), n as usize);
+            for t in &report.targets {
+                assert_eq!(t.status, TargetStatus::Scanned);
+                assert!(t.scores[&Category("secret".into())] >= 95.0);
+            }
+            assert_eq!(rows(&other), (0, 0));
+            other.execute_batch("ROLLBACK").unwrap();
+            rest.finish();
+            assert_eq!(rows(&other), (n as i64, n as i64));
+        }
+    }
+
+    /// The first call after an install, a change of the rules, or a cleared
+    /// cache: the report does not wait for the tables. The rules are there once
+    /// the call is finished.
+    #[test]
+    fn a_report_does_not_wait_for_a_new_cache() {
+        for n in [1, 4] {
+            let d = tempfile::tempdir().unwrap();
+            let cache = d.path().join("cache");
+            let files = key_files(d.path(), n);
+            let (report, rest) = scan_files(for_call(&cache), &files, None, far_call());
+            for t in &report.targets {
+                assert!(t.scores[&Category("secret".into())] >= 95.0);
+            }
+            assert!(rest.creates_cache());
+            let db = cache.join("evidence.sqlite");
+            if n == 1 {
+                // More files than one have a thread that writes meanwhile.
+                assert_eq!(std::fs::metadata(&db).unwrap().len(), 0);
+            }
+            rest.finish();
+            assert_eq!(saved_rules(&cache), 2);
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            assert_eq!(rows(&conn), (n as i64, n as i64));
+            assert!(!for_call(&cache).creates_cache());
+        }
+    }
+
+    fn for_call(cache: &Path) -> RiskGrep {
+        let until = clock::now() + Duration::from_secs(600);
+        RiskGrep::for_call(Config::default(), None, Some(cache.into()), until).unwrap()
+    }
+
+    /// The files of the rules cache: the rules and their metadata.
+    fn saved_rules(cache: &Path) -> usize {
+        std::fs::read_dir(cache.join("bundles")).map_or(0, Iterator::count)
+    }
+
+    /// `n` files with a key each.
+    fn key_files(dir: &Path, n: u64) -> Vec<PathBuf> {
+        let file = |i| {
+            let f = dir.join(format!("{i}.env"));
+            let key = crate::synth::fake_secret("aws_access_key", i);
+            std::fs::write(&f, format!("id = \"{key}\"\n")).unwrap();
+            f
+        };
+        (0..n).map(file).collect()
+    }
+
+    /// The rows of `evidence` and `stat`.
+    fn rows(conn: &rusqlite::Connection) -> (i64, i64) {
+        let count = |table| {
+            let sql = format!("SELECT count(*) FROM {table}");
+            conn.query_row(&sql, [], |r| r.get(0)).unwrap()
+        };
+        (count("evidence"), count("stat"))
+    }
+
+    fn far_call() -> Call<'static> {
+        let far = clock::now() + Duration::from_secs(600);
+        Call {
+            until: far,
+            tell: Box::leak(Box::new(move |_| far)),
+        }
+    }
+
+    /// The disk gets more time to create the tables ([`caches_end`]), but a
+    /// process that holds the database does not.
+    #[test]
+    fn creating_a_held_cache_is_given_up_soon() {
+        for n in [1, 4] {
+            let d = tempfile::tempdir().unwrap();
+            let cache = d.path().join("cache");
+            let files = key_files(d.path(), n);
+            let mut rg = for_call(&cache);
+            rg.scan_names(&["rules.txt".to_string()]);
+            rg.close_cache();
+            let until = clock::now() + Duration::from_secs(5);
+            let dir = Some(cache.clone());
+            let rg = RiskGrep::for_call(Config::default(), None, dir, until).unwrap();
+            let other = rusqlite::Connection::open(cache.join("evidence.sqlite")).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let (report, rest) = scan_files(rg, &files, None, far_call());
+            assert_eq!(report.targets.len(), n as usize);
+            let start = Instant::now();
+            rest.finish();
+            assert!(start.elapsed() < Duration::from_millis(1900));
+            other.execute_batch("ROLLBACK").unwrap();
+        }
+    }
+
+    #[test]
+    fn caches_get_a_share_of_the_time_left() {
+        let now = Instant::now();
+        let secs = |n| now + Duration::from_secs(n);
+        assert_eq!(caches_end(None, now, secs(10)), secs(1));
+        assert_eq!(caches_end(None, now, secs(1000)), secs(2));
+        assert_eq!(caches_end(Some(true), now, secs(10)), secs(5));
+        assert_eq!(caches_end(Some(false), now, secs(10)), secs(10));
+    }
+
+    /// Opening waits for a share of the call's time, not for two seconds.
+    #[test]
+    fn opening_a_held_cache_leaves_time_to_scan() {
+        let d = tempfile::tempdir().unwrap();
+        drop(Cache::open(d.path()).unwrap());
+        let other = rusqlite::Connection::open(d.path().join("evidence.sqlite")).unwrap();
+        other
+            .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE held(a)")
+            .unwrap();
+        let start = Instant::now();
+        assert!(Cache::open_for_call(d.path(), Duration::from_millis(500)).is_none());
+        assert!(start.elapsed() < Duration::from_millis(2000));
+    }
+
+    /// The report is there and the cache is not finished in its time.
+    #[test]
+    fn a_cache_that_does_not_end_costs_no_report() {
+        let (tx, rx) = mpsc::channel();
+        let now = Instant::now();
+        let far = now + Duration::from_secs(1000);
+        tx.send(Sent::Report(stored(), now)).unwrap();
+        assert_eq!(receive(&rx, far), Ok(stored()));
+        assert!(now.elapsed() < Duration::from_secs(1000));
     }
 
     #[test]
