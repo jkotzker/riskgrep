@@ -547,17 +547,17 @@ fn text_that_goes_on_in_a_form_stays_in_one_piece() {
     // Half on the page and half in a form. `HALF` is 2.5 em wide.
     let halves = |content: &str| {
         with_fonts(content, |d, _| {
-            let entries = format!("{FORM} /Matrix [1 0 0 1 7 0] {}", fonts(d));
+            let entries = format!("{FORM} /Matrix [1 0 0 1 107 0] {}", fonts(d));
             let form = d.stream(&entries, b"BT /F1 10 Tf (9901) Tj ET");
             format!("/XObject << /X1 {form} 0 R >>")
         })
     };
-    let place = "q 1 0 0 1 90 700 cm /X1 Do Q";
+    let place = "q 1 0 0 1 -10 700 cm /X1 Do Q";
     let half = "BT /F1 10 Tf 72 700 Td (HALF) Tj ET";
     assert_eq!(page_text(&halves(&format!("{half} {place}"))), "HALF9901");
     let label = "BT /F1 10 Tf 60 700 Td (key:) Tj ET";
     assert_eq!(page_text(&halves(&format!("{label} {place}"))), "key: 9901");
-    let above = "q 1 0 0 1 90 720 cm /X1 Do Q";
+    let above = "q 1 0 0 1 -10 720 cm /X1 Do Q";
     assert_eq!(page_text(&halves(&format!("{half} {above}"))), "HALF\n9901");
 
     // A form for each character, as it is drawn: some twice, none lost.
@@ -579,26 +579,28 @@ fn text_that_goes_on_in_a_form_stays_in_one_piece() {
     assert_eq!(page_text(&bytes), word);
 
     // A form, a saved state, or a matrix in the middle of a line of text does
-    // not move what follows, nor lose the gap before it.
+    // not lose the place where it goes on, nor the gap before it.
     let far = "q 1 0 0 1 300 100 cm /X1 Do Q";
-    for (what, between, want) in [
-        ("form", far, "ONETWO\n9901"),
-        ("gap", "[-900] TJ q Q", "ONE TWO"),
-        ("state", "q /F1 99 Tf 5 Tc Q", "ONETWO"),
-        ("matrix", "1 0 0 1 0 0 cm", "ONETWO"),
+    for (between, want) in [
+        (far, "ONE\n9901\nTWO"),
+        ("/X1 Do", "ONE\n9901\nTWO"),
+        ("q /F1 99 Tf 5 Tc Q", "ONETWO"),
+        ("[-900] TJ q Q", "ONE TWO"),
+        ("1 0 0 1 0 0 cm", "ONETWO"),
+        ("1 0 0 1 0 40 cm", "ONE\nTWO"),
     ] {
-        let line = format!("BT /F1 10 Tf 3 Ts 72 700 Td (ONE) Tj {between} (TWO) Tj ET");
-        let t = page_text(&halves(&line));
-        let t = match what {
-            // Written where it is drawn, between the two.
-            "form" => {
-                assert_eq!(t, "ONE\n9901\nTWO");
-                continue;
-            }
-            _ => t,
-        };
-        assert_eq!(t, want, "{what}");
+        let line = format!("BT /F1 10 Tf 6 Ts 72 700 Td (ONE) Tj {between} (TWO) Tj ET");
+        assert_eq!(page_text(&halves(&line)), want, "{between}");
     }
+
+    // What a pattern draws is read by itself, wherever it is.
+    let content = format!("{half} /Pattern cs /P1 scn 0 0 612 792 re f");
+    let bytes = with_fonts(&content, |d, _| {
+        let entries = format!("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 600 800] /XStep 600 /YStep 800 {}", fonts(d));
+        let p = d.stream(&entries, b"BT /F1 10 Tf 97.5 700 Td (9901) Tj ET");
+        format!("/Pattern << /P1 {p} 0 R >>")
+    });
+    assert_eq!(page_text(&bytes), "HALF\n9901");
 }
 
 #[test]
