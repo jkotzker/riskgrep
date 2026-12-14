@@ -452,8 +452,9 @@ pub(crate) enum Late {
 
 /// Work that only adds to what the members read so far say: opening the
 /// archives found behind other data in a member and the members of a slow
-/// format ([`Late`]), and telling which format a binary member is of. It is put off so that it cannot take the time or the
-/// limits of an ordinary member (see [`Extracted::resume`]).
+/// format ([`Late`]), and telling which format a binary member is of. It is put
+/// off so that it cannot take the time or the limits of an ordinary member (see
+/// [`Extracted::resume`]).
 #[derive(Debug)]
 struct Later {
     lookup: Lookup,
@@ -533,6 +534,33 @@ impl Extracted {
         self.do_later(limits, deadline, Some(late));
     }
 
+    /// The size of the members of a slow format that are left to read, which
+    /// are held until then.
+    pub(crate) fn slow_bytes(&self) -> u64 {
+        let found = self.later.iter().flat_map(|l| &l.items.archives);
+        let slow = found.filter(|f| f.late == Late::Slow);
+        slow.map(|f| f.bytes.len() as u64).sum()
+    }
+
+    /// Let go of those members: they count as not read, because of `cause`.
+    pub(crate) fn release_slow(&mut self, cause: &Cause) {
+        let Some(later) = &mut self.later else {
+            return;
+        };
+        while let Some(f) = later.items.next(Late::Slow) {
+            self.unread.push(Unread {
+                seq: f.seq,
+                last: f.seq,
+                path: Some(f.path),
+                cause: cause.clone(),
+                partly: false,
+            });
+        }
+        if later.items.archives.is_empty() && later.items.binaries.is_empty() {
+            self.later = None;
+        }
+    }
+
     /// The part of what was put off that only takes a time bounded by the size
     /// of the members read: tell the formats of the binary ones.
     pub(crate) fn tell_formats(&mut self, limits: &Limits, deadline: Instant) {
@@ -607,10 +635,9 @@ impl Extracted {
         if let Some(late) = late {
             while let Some(found) = w.later.next(late) {
                 let (seq, path, text) = (found.seq, found.path.clone(), found.text);
-                if late == Late::Slow && w.expired() {
-                    // Starting on it would take time that is not there.
-                    let cause = Cause::Limit("limits.time_budget_ms".into());
-                    w.unread(seq, Some(path), cause, text);
+                if let (Late::Slow, Some(limit)) = (late, w.used_up()) {
+                    // Nothing in it could be kept, and reading it takes time.
+                    w.unread(seq, Some(path), Cause::Limit(limit.into()), text);
                     continue;
                 }
                 let opened = contained(|| {
@@ -993,6 +1020,19 @@ enum Got {
 }
 
 impl Walker<'_> {
+    /// The limit that lets nothing more be read, if there is one.
+    fn used_up(&self) -> Option<&'static str> {
+        if self.expired() {
+            Some("limits.time_budget_ms")
+        } else if self.bytes_left == 0 {
+            Some("limits.container_bytes")
+        } else if self.seq >= u64::from(self.limits.container_members) {
+            Some("limits.container_members")
+        } else {
+            None
+        }
+    }
+
     /// What was found, with what is put off.
     fn end(mut self) -> Extracted {
         if !self.later.archives.is_empty() || !self.later.binaries.is_empty() {

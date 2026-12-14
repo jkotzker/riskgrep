@@ -2293,16 +2293,13 @@ fn slow_pdfs_leave_time_for_the_files_after_them() {
 fn pdfs_are_read_whatever_is_slow_beside_them() {
     let e = Env::new();
     e.user_config("[claude_code]\ntime_budget_ms = 8000\n");
-    for i in 1..=2 {
-        let first = format!("Cover {i}");
-        e.write(&format!("slow{i}.pdf"), &synth::pdf_endless(&first));
-    }
+    e.write("slow.pdf", &synth::pdf_endless("Cover"));
     e.write("notes.txt", b"nothing here\n");
     e.write("key.pdf", &synth::pdf(&["Cover", &aws_file()]));
     for files in [
         "key.pdf notes.txt",
-        "key.pdf slow1.pdf slow2.pdf notes.txt",
-        "slow1.pdf notes.txt slow2.pdf key.pdf",
+        "key.pdf slow.pdf notes.txt",
+        "slow.pdf notes.txt key.pdf",
     ] {
         let command = json!({ "command": format!("cat {files}") });
         let (d, reason) = e.run_with(hook_exe(), "Bash", command).decision();

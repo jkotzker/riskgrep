@@ -1181,7 +1181,7 @@ impl RiskGrep {
                     Some(e) if shared => e,
                     e => return self.finish(e, p),
                 };
-                let (mut started, raw) = match self.begin(engine, scanner, p, until) {
+                let (mut started, mut raw) = match self.begin(engine, scanner, p, until) {
                     Ok(begun) => begun,
                     Err(raw) => return raw,
                 };
@@ -1195,6 +1195,20 @@ impl RiskGrep {
                         if let Some(path) = started.p.real.take() {
                             behind.release(path);
                             started.p.hash = None;
+                        }
+                    }
+                }
+                if let Some(w) = &mut started.p.container {
+                    held += w.extracted.slow_bytes();
+                    if held > HELD_MAX {
+                        held -= w.extracted.slow_bytes();
+                        let cause = Cause::Limit("the call's memory limit".into());
+                        w.extracted.release_slow(&cause);
+                        let target = started.p.target.clone();
+                        raw =
+                            contained(|| self.settle(&started)).unwrap_or_else(|| panicked(target));
+                        if !started.waits() {
+                            return raw;
                         }
                     }
                 }

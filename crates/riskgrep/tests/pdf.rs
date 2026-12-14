@@ -6,7 +6,7 @@
 use riskgrep_core::classify::Limits;
 use riskgrep_core::config::Config;
 use riskgrep_core::container::pdf::PDF;
-use riskgrep_core::container::{self, Extracted};
+use riskgrep_core::container::{self, Cause, ContainerKind, Extracted};
 use riskgrep_core::model::{TargetReport, TargetStatus};
 use riskgrep_core::pdf::helper::{self, Answer, Document, PageText};
 use riskgrep_core::pdf::use_helper_at;
@@ -1119,6 +1119,30 @@ fn documents_are_read_wherever_they_are() {
         found.sort_unstable();
         assert_eq!(found, want, "{}", t.target);
         assert_eq!(t.status, TargetStatus::Scanned, "{}", t.target);
+    }
+}
+
+#[test]
+fn a_document_is_not_started_on_when_its_archive_is_at_a_limit() {
+    warm_up();
+    use_helper_at(Path::new(HELPER));
+    let pdf = synth::pdf(&["TEXT"]);
+    let zip = synth::zip(&[("a.pdf", pdf.clone()), ("z.txt", vec![b'a'; 5000])]);
+    for (bytes, members, why) in [
+        (pdf.len() as u64 + 100, 1000, "limits.container_bytes"),
+        (1 << 20, 2, "limits.container_members"),
+    ] {
+        let limits = Limits {
+            container_bytes: bytes,
+            container_members: members,
+            ..Limits::default()
+        };
+        let until = Instant::now() + Duration::from_secs(60);
+        let ext = container::extractor(ContainerKind::Zip).unwrap();
+        let x = container::extract(ext, &&zip[..], zip.len() as u64, &limits, until);
+        let a = x.unread.iter().find(|u| u.path.as_deref() == Some("a.pdf"));
+        assert_eq!(a.unwrap().cause, Cause::Limit(why.into()));
+        assert_eq!(x.opened, 0, "{why}");
     }
 }
 

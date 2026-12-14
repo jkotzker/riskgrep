@@ -495,3 +495,31 @@ fn documents_are_read_after_everything_else() {
         assert_eq!((&a.status, &a.evidence), (&b.status, &b.evidence));
     }
 }
+
+/// The documents in archives are held until their turn, so only as many as
+/// [`HELD_MAX`] allows. Those of the other archives are not read, and it is
+/// said so.
+#[test]
+fn documents_in_archives_are_held_up_to_a_size() {
+    use_script();
+    let pdf = [PDF, &vec![b' '; HELD_MAX as usize / 2]].concat();
+    let names = ["a.zip", "b.zip", "c.zip", "d.zip"];
+    let files = names.map(|n| {
+        let members = [("in.pdf", pdf.clone()), ("in.txt", text(&key(50)))];
+        (n, zip_of(&members))
+    });
+    let (_, last, _) = call(&files, secs(500));
+    let released = TargetStatus::Partial {
+        not_read: "member 1 not read (the call's memory limit)".into(),
+    };
+    let whole = last
+        .targets
+        .iter()
+        .filter(|t| t.status == TargetStatus::Scanned);
+    assert_eq!(whole.count(), 1);
+    assert_eq!(last.targets[0].status, TargetStatus::Scanned);
+    for t in &last.targets[1..] {
+        assert_eq!(t.status, released);
+        assert!(secret(t) >= 80.0);
+    }
+}
