@@ -10,7 +10,7 @@ use crate::cache::{Cache, ContainerRow, Entry, StatKey};
 use crate::classify::{self, Content, FileClass, Known, Limits, Source, Tail};
 use crate::clock;
 use crate::config::{self, Config};
-use crate::container::{self, Cause, Extracted, Extractor, Unread};
+use crate::container::{self, Cause, Extracted, Extractor, Late, Unread};
 use crate::engine::{Engine, Scan, ScanError};
 use crate::meta::RuleMeta;
 use crate::model::{
@@ -302,11 +302,12 @@ struct Pending {
     container: Option<Box<Walked>>,
     /// Set when an archive was found at the end of the file, behind data of
     /// another format: read once that data is scanned, if it is, and once
-    /// every other file of the same call is ([`RiskGrep::scan_call`]).
+    /// every other file of the same call is ([`RiskGrep::scan_call`]). Also for
+    /// a container of a slow format ([`Extractor::slow`]), with no data ahead.
     behind: Option<Box<Behind>>,
 }
 
-/// An archive behind other data: the whole file, since offsets can count from
+/// A container that is read late: the whole file, since offsets can count from
 /// its start.
 struct Behind {
     ext: &'static dyn Extractor,
@@ -328,6 +329,14 @@ enum Bytes {
 /// The most bytes of files kept in memory while their archives wait for the
 /// other files of a call.
 const HELD_MAX: u64 = if cfg!(test) { 64 << 10 } else { 64 << 20 };
+
+/// When a container behind other data, or one that is not, is read.
+fn late(ext: &dyn Extractor) -> Late {
+    match ext.slow() {
+        true => Late::Slow,
+        false => Late::Behind,
+    }
+}
 
 impl Behind {
     fn read(&self, limits: &Limits, deadline: Instant) -> Extracted {
@@ -454,8 +463,8 @@ struct Started {
     own: Option<Own>,
     /// One for each member of the container read so far, in order.
     members: Vec<Text>,
-    /// How many of them are not from an archive behind other data.
-    ordinary: usize,
+    /// How many of them are from work that is done: a panic later leaves them.
+    kept: usize,
     /// What is left of the target's time budget for what is stored.
     left: Duration,
     /// And of the one for views, which is as long.
@@ -467,15 +476,23 @@ struct Started {
 enum Work {
     /// Scan the views of the texts read so far.
     Views,
-    /// Read the archives found behind other data, and scan their members.
-    Archives,
+    /// Read the containers put off for this reason, and scan their members.
+    Read(Late),
 }
 
 /// The order the rest of the work is done in, for all files of a call. The
 /// views come before the archives because all of them take about as long as
 /// the scans already made, while one archive can take all the time there is.
 /// The members of the archives have views too, after all of the archives.
-const REST: [Work; 3] = [Work::Views, Work::Archives, Work::Views];
+/// Containers of a slow format come after all of that, so that one which takes
+/// all the time left costs nothing but others of its kind.
+const REST: [Work; 5] = [
+    Work::Views,
+    Work::Read(Late::Behind),
+    Work::Views,
+    Work::Read(Late::Slow),
+    Work::Views,
+];
 
 impl Started {
     fn has(&self, work: Work) -> bool {
@@ -484,15 +501,17 @@ impl Started {
                 let own = matches!(&self.own, Some(Own::Text(t)) if t.waits());
                 own || self.members.iter().any(Text::waits)
             }
-            Work::Archives => {
-                let pending = |w: &Walked| w.extracted.is_pending();
-                self.p.behind.is_some() || self.p.container.as_deref().is_some_and(pending)
+            Work::Read(kind) => {
+                let of_file = |b: &Behind| late(b.ext) == kind;
+                let of_members = |w: &Walked| w.extracted.has(kind);
+                self.p.behind.as_deref().is_some_and(of_file)
+                    || self.p.container.as_deref().is_some_and(of_members)
             }
         }
     }
 
     fn waits(&self) -> bool {
-        self.has(Work::Views) || self.has(Work::Archives)
+        REST.into_iter().any(|work| self.has(work))
     }
 
     /// Settle the target's own content, if nothing is left to do for it.
@@ -515,16 +534,16 @@ impl Started {
                 }
                 self.members.iter_mut().for_each(Text::fail_view);
             }
-            Work::Archives => {
+            Work::Read(_) => {
                 if let Some(behind) = self.p.behind.take() {
                     self.p.container = Some(Box::new(Walked {
                         extracted: Extracted::failed(behind.ext.id(), PANICKED.into()),
                         spent: Duration::ZERO,
                     }));
                 }
-                self.members.truncate(self.ordinary);
+                self.members.truncate(self.kept);
                 if let Some(w) = &mut self.p.container {
-                    w.extracted.fail(self.ordinary);
+                    w.extracted.fail(self.kept);
                 }
             }
         }
@@ -541,8 +560,8 @@ impl Started {
 
 /// A file of a call whose result is not final yet.
 enum Waiting {
-    /// Nothing of it is read but that an archive is behind its data.
-    Job(Job),
+    /// Nothing of it is read but that it holds a container to read late.
+    Job(Job, Late),
     Started(Box<Started>),
     No,
 }
@@ -552,7 +571,7 @@ enum Waiting {
 #[cfg_attr(not(feature = "agent"), allow(dead_code))]
 pub(crate) enum Progress {
     /// Every file is scanned as stored, and some have a view still to be
-    /// scanned, or an archive behind other data still to be read. They are
+    /// scanned, or a container that is read late. They are
     /// `partial`, or `unscanned` when nothing else in them is scanned, for now.
     Stored(Report),
     /// The target at this index of that report, with more of that done.
@@ -570,8 +589,8 @@ pub(crate) struct Call<'t> {
 
 enum Step {
     Done(Raw),
-    /// An archive behind data that is not scanned, left for later.
-    Wait(Job),
+    /// A container to read late, and no content to scan before it.
+    Wait(Job, Late),
     Scan(Box<Pending>),
 }
 
@@ -1129,9 +1148,9 @@ impl RiskGrep {
         let until = call.as_ref().map(|c| c.until);
         let shared = until.is_some();
         let mut waiting: Vec<(usize, Waiting)> = Vec::new();
-        let wait = |job: Job, at: usize, waiting: &mut Vec<(usize, Waiting)>| {
+        let wait = |job: Job, kind: Late, at: usize, waiting: &mut Vec<(usize, Waiting)>| {
             let raw = Raw::status(job.target().to_string(), unscanned("timeout"));
-            waiting.push((at, Waiting::Job(job)));
+            waiting.push((at, Waiting::Job(job, kind)));
             raw
         };
         let jobs = self.expand(paths);
@@ -1141,7 +1160,7 @@ impl RiskGrep {
         for job in jobs.by_ref() {
             match self.prepare(job, shared) {
                 Step::Done(r) => raws.push(r),
-                Step::Wait(job) => raws.push(wait(job, raws.len(), &mut waiting)),
+                Step::Wait(job, kind) => raws.push(wait(job, kind, raws.len(), &mut waiting)),
                 Step::Scan(p) => {
                     first = Some(*p);
                     break;
@@ -1182,7 +1201,7 @@ impl RiskGrep {
             for job in jobs {
                 let raw = match self.prepare(job, shared) {
                     Step::Done(r) => r,
-                    Step::Wait(job) => wait(job, raws.len(), &mut waiting),
+                    Step::Wait(job, kind) => wait(job, kind, raws.len(), &mut waiting),
                     Step::Scan(p) => finish(*p, raws.len(), &mut waiting),
                 };
                 raws.push(raw);
@@ -1216,10 +1235,10 @@ impl RiskGrep {
                     return;
                 }
                 let begun = match std::mem::replace(w, Waiting::No) {
-                    Waiting::Job(job) if work == Work::Archives => {
+                    Waiting::Job(job, kind) if work == Work::Read(kind) => {
                         match (self.prepare(job, false), engine.zip(scanner.as_mut())) {
                             (Step::Done(raw), _) => Err(raw),
-                            (Step::Wait(_), _) => continue,
+                            (Step::Wait(..), _) => continue,
                             (Step::Scan(p), None) => Err(self.finish(None, *p)),
                             (Step::Scan(p), Some((engine, scanner))) => self
                                 .begin(engine, scanner, *p, Some(until))
@@ -1477,7 +1496,7 @@ impl RiskGrep {
             return Raw::cached(name.into(), name.into(), entry, blob_text, &first);
         }
         let own = first.is_scanned_itself();
-        let found = ext.filter(|_| first.may_end_as_zip());
+        let found = ext.filter(|x| x.slow() || first.may_end_as_zip());
         if let (Some(ext), None) = (ext, found) {
             let start = Instant::now();
             let x = container::extract_first(
@@ -1609,8 +1628,8 @@ impl RiskGrep {
 
     /// Everything up to the engine scan: type checks, classification, cache
     /// lookups, and the bounded read. Never loads the bundle. `shared`: the
-    /// file shares a deadline with others, so an archive behind data that is
-    /// not scanned is left for later ([`Step::Wait`]) without reading it.
+    /// file shares a deadline with others, so a container that is read late
+    /// with nothing to scan before it is left ([`Step::Wait`]) unread.
     fn prepare(&self, job: Job, shared: bool) -> Step {
         let (target, input, explicit) = match job {
             Job::Done(r) => return Step::Done(r),
@@ -1621,26 +1640,29 @@ impl RiskGrep {
             } => (target, input, explicit),
         };
         match contained(|| self.prepare_file(&target, &input, explicit, shared)) {
-            Some(Ok(Some(step))) => step,
-            Some(Ok(None)) => Step::Wait(Job::File {
-                target,
-                input,
-                explicit,
-            }),
+            Some(Ok(Ok(step))) => step,
+            Some(Ok(Err(kind))) => {
+                let job = Job::File {
+                    target,
+                    input,
+                    explicit,
+                };
+                Step::Wait(job, kind)
+            }
             Some(Err(e)) => Step::Done(Raw::status(target, unreadable(&e))),
             None => Step::Done(panicked(target)),
         }
     }
 
-    /// `None`: to be left for later.
+    /// The error within is when to do it instead.
     fn prepare_file(
         &self,
         target: &str,
         input: &Path,
         explicit: bool,
         shared: bool,
-    ) -> io::Result<Option<Step>> {
-        let done = |s: TargetStatus| Ok(Some(Step::Done(Raw::status(target.to_string(), s))));
+    ) -> io::Result<Result<Step, Late>> {
+        let done = |s: TargetStatus| Ok(Ok(Step::Done(Raw::status(target.to_string(), s))));
         let mut md = fs::symlink_metadata(input)?;
         if md.file_type().is_symlink() {
             if !explicit {
@@ -1689,7 +1711,7 @@ impl RiskGrep {
         let cache = self.cache.as_ref().filter(|_| beside.is_empty());
         let text = first.is_text();
         let hit = |entry: Entry| {
-            Ok(Some(Step::Done(Raw::cached(
+            Ok(Ok(Step::Done(Raw::cached(
                 target.to_string(),
                 rel.clone(),
                 entry,
@@ -1705,9 +1727,10 @@ impl RiskGrep {
                 return hit(entry);
             }
         }
-        let (own, found) = (first.is_scanned_itself(), first.may_end_as_zip());
-        if ext.is_some() && found && !own && shared {
-            return Ok(None);
+        let own = first.is_scanned_itself();
+        let put_off = ext.filter(|x| x.slow() || first.may_end_as_zip()).map(late);
+        if let (Some(kind), false, true) = (put_off, own, shared) {
+            return Ok(Err(kind));
         }
         if let Some(ext) = ext {
             let start = Instant::now();
@@ -1733,7 +1756,7 @@ impl RiskGrep {
                     return hit(entry);
                 }
             }
-            if found {
+            if put_off.is_some() {
                 // Nothing is read of data that is not scanned.
                 let content = match &whole {
                     Some(b) => classify::slice_for_scan(b, &first, &self.cfg.limits)?,
@@ -1748,7 +1771,7 @@ impl RiskGrep {
                 let stable = fs::metadata(&real)
                     .map(|m| StatKey::from_metadata(&real, &m) == key)
                     .unwrap_or(false);
-                return Ok(Some(Step::Scan(Box::new(Pending {
+                return Ok(Ok(Step::Scan(Box::new(Pending {
                     target: target.to_string(),
                     rel,
                     path_ext,
@@ -1790,7 +1813,7 @@ impl RiskGrep {
             let stable = fs::metadata(&real)
                 .map(|m| StatKey::from_metadata(&real, &m) == key)
                 .unwrap_or(false);
-            return Ok(Some(Step::Scan(Box::new(Pending {
+            return Ok(Ok(Step::Scan(Box::new(Pending {
                 target: target.to_string(),
                 rel,
                 path_ext,
@@ -1836,7 +1859,7 @@ impl RiskGrep {
                 return hit(entry);
             }
         }
-        Ok(Some(Step::Scan(Box::new(Pending {
+        Ok(Ok(Step::Scan(Box::new(Pending {
             target: target.to_string(),
             rel,
             path_ext,
@@ -1926,14 +1949,14 @@ impl RiskGrep {
             }),
             p,
             members: Vec::new(),
-            ordinary: 0,
+            kept: 0,
             left: Duration::ZERO,
             views_left: budget,
         };
         if s.p.container.is_some() {
             announce(Stage::Scan, &s.p.target);
             self.scan_members(engine, scanner, &mut s, own, limit);
-            s.ordinary = s.members.len();
+            s.kept = s.members.len();
             if let Some(w) = &mut s.p.container {
                 w.extracted.tell_formats(&self.cfg.limits, own);
             }
@@ -2071,7 +2094,7 @@ impl RiskGrep {
                 s.views_left = deadline.saturating_duration_since(clock::now());
                 s.settle_own();
             }
-            Work::Archives => {
+            Work::Read(kind) => {
                 if s.p.behind.is_some() {
                     s.left = s.left.max(limits.time_budget.min(BUDGET_MAX) / 4);
                 }
@@ -2091,10 +2114,14 @@ impl RiskGrep {
                     s.p.behind = None;
                     self.scan_members(engine, scanner, s, deadline, limit);
                 }
-                while let Some(w) = (s.p.container.as_mut()).filter(|w| w.extracted.is_pending()) {
-                    w.extracted.resume(limits, deadline);
+                while let Some(w) = (s.p.container.as_mut()).filter(|w| w.extracted.has(kind)) {
+                    w.extracted.resume(limits, deadline, kind);
                     self.scan_members(engine, scanner, s, deadline, limit);
                 }
+                if let Some(w) = &mut s.p.container {
+                    w.extracted.tell_formats(limits, deadline);
+                }
+                s.kept = s.members.len();
                 s.left = deadline.saturating_duration_since(clock::now());
             }
         }

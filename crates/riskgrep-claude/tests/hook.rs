@@ -2229,17 +2229,41 @@ fn slow_pdfs_leave_time_for_the_files_after_them() {
         e.user_config(&format!(
             "[limits]\ntime_budget_ms = 60000\n[claude_code]\ntime_budget_ms = 8000\non_error = \"{on_error}\"\n"
         ));
-        for i in 1..=3 {
+        let mut command = "cat".to_string();
+        for i in 1..=12 {
             let page = format!("Cover {i}");
             e.write(&format!("{i}.pdf"), &synth::pdf(&[&page]));
+            command.push_str(&format!(" {i}.pdf"));
         }
         e.write("b.txt", aws_file().as_bytes());
-        let command = "cat 1.pdf 2.pdf 3.pdf b.txt";
+        command.push_str(" b.txt");
         let (d, reason) = e
             .run_with(&hook, "Bash", json!({ "command": command }))
             .decision();
         assert_eq!(d, "deny", "{on_error}: {reason}");
         assert!(reason.contains("b.txt scored secret"), "{reason}");
+    }
+}
+
+#[test]
+fn pdfs_are_read_whatever_is_slow_beside_them() {
+    let e = Env::new();
+    e.user_config("[claude_code]\ntime_budget_ms = 8000\n");
+    for i in 1..=2 {
+        let first = format!("Cover {i}");
+        e.write(&format!("slow{i}.pdf"), &synth::pdf_endless(&first));
+    }
+    e.write("notes.txt", b"nothing here\n");
+    e.write("key.pdf", &synth::pdf(&["Cover", &aws_file()]));
+    for files in [
+        "key.pdf notes.txt",
+        "key.pdf slow1.pdf slow2.pdf notes.txt",
+        "slow1.pdf notes.txt slow2.pdf key.pdf",
+    ] {
+        let command = json!({ "command": format!("cat {files}") });
+        let (d, reason) = e.run_with(hook_exe(), "Bash", command).decision();
+        assert_eq!(d, "deny", "{files}: {reason}");
+        assert!(reason.contains("key.pdf!/page/2"), "{files}: {reason}");
     }
 }
 

@@ -134,7 +134,7 @@ fn first(entries: &[Entry], limits: &Limits, deadline: Instant) -> Extracted {
 
 fn run_with(entries: &[Entry], limits: &Limits, deadline: Instant) -> Extracted {
     let mut x = first(entries, limits, deadline);
-    x.resume(limits, deadline);
+    x.resume(limits, deadline, Late::Behind);
     x
 }
 
@@ -175,7 +175,7 @@ fn binary_members_are_told_after_the_time_is_spent() {
     ];
     let mut x = first(&entries, &limits, Instant::now() + Duration::from_secs(60));
     assert!(x.is_pending());
-    x.resume(&limits, Instant::now());
+    x.resume(&limits, Instant::now(), Late::Behind);
     assert_eq!(x.status(), TargetStatus::Scanned);
     assert_eq!(x.skipped_kinds.get("png"), Some(&1));
 }

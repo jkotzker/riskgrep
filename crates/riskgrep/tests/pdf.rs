@@ -4,11 +4,13 @@
 //! secrets are generated and never printed.
 
 use riskgrep_core::classify::Limits;
+use riskgrep_core::config::Config;
 use riskgrep_core::container::pdf::PDF;
 use riskgrep_core::container::{self, Extracted};
-use riskgrep_core::model::TargetStatus;
+use riskgrep_core::model::{TargetReport, TargetStatus};
 use riskgrep_core::pdf::helper::{self, Answer, Document, PageText};
 use riskgrep_core::pdf::use_helper_at;
+use riskgrep_core::scanner::{RiskGrep, Stage, BEFORE_STAGE};
 use riskgrep_core::synth::{self, pdf_lines, PdfDoc};
 use serde_json::Value;
 use std::fs;
@@ -21,9 +23,7 @@ use std::time::{Duration, Instant};
 const HELPER: &str = env!("CARGO_BIN_EXE_riskgrep-pdf-reader");
 
 /// Run both programs once, where they were built. macOS checks a program the
-/// first time it runs. On a busy machine that can outlast a reader's time, and
-/// it kills the program if the path it was started by is gone before the check
-/// ends, as a link in another test's directory may be.
+/// first time it runs, which on a busy machine can outlast a reader's time.
 fn warm_up() {
     static DONE: Once = Once::new();
     DONE.call_once(|| {
@@ -603,24 +603,6 @@ fn a_stream_that_inflates_without_end_runs_out_of_memory() {
     assert_eq!(unscanned(&x), "pdf reader ran out of memory");
 }
 
-/// A page with text, then one that draws 400 forms of 32 MiB each, which takes
-/// minutes to look through.
-fn endless() -> Vec<u8> {
-    let mut d = PdfDoc::default();
-    let twice = synth::zlib(&synth::zlib_mebibytes(b"q Q\n", 32));
-    let entries = format!("{FORM} /Filter [/FlateDecode /FlateDecode]");
-    let (mut names, mut draws) = (String::new(), String::new());
-    for i in 0..400 {
-        let form = d.stream(&entries, &twice);
-        names.push_str(&format!("/X{i} {form} 0 R "));
-        draws.push_str(&format!("/X{i} Do "));
-    }
-    let first = page(&mut d, &pdf_lines("FIRSTPAGE"), "", "");
-    let xobject = format!("/XObject << {names} >>");
-    let last = page(&mut d, draws.as_bytes(), &xobject, "");
-    d.finish(&[first, last], "")
-}
-
 #[test]
 fn forms_that_draw_each_other_are_each_read_once() {
     // Drawing this as a viewer does would take 2^60 steps.
@@ -643,7 +625,11 @@ fn forms_that_draw_each_other_are_each_read_once() {
 #[test]
 fn a_page_that_draws_without_end_is_stopped_and_earlier_pages_are_kept() {
     let start = Instant::now();
-    let x = extract_within(&endless(), &Limits::default(), Duration::from_secs(8));
+    let x = extract_within(
+        &synth::pdf_endless("FIRSTPAGE"),
+        &Limits::default(),
+        Duration::from_secs(8),
+    );
     // Half of the budget, so that what was read can still be scanned.
     let took = start.elapsed().as_secs_f64();
     assert!((3.0..8.0).contains(&took), "{took}");
@@ -799,12 +785,21 @@ fn damaged_documents_are_read_or_refused_but_never_stop_the_scan() {
 // The programs, with the helper that belongs to them and with faulty ones.
 
 /// A directory with the program in it, and the shell script `helper` as its
-/// helper. Both are on the program's file system, to link it.
+/// helper.
 fn installed(helper: Option<&str>) -> tempfile::TempDir {
     warm_up();
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let program = dir.path().join("riskgrep");
-    fs::hard_link(env!("CARGO_BIN_EXE_riskgrep"), program).unwrap();
+    let built = env!("CARGO_BIN_EXE_riskgrep");
+    if cfg!(target_os = "macos") {
+        // macOS now and then kills a new program of which another path, such
+        // as a link in another test's directory, has just been removed.
+        fs::copy(built, program).unwrap();
+    } else {
+        // Linux refuses to run a file that is open for writing, as a copy
+        // would be in each process that another test starts meanwhile.
+        fs::hard_link(built, program).unwrap();
+    }
     if let Some(script) = helper {
         // Written by a process of its own: Linux refuses to run a file that is
         // open for writing, as it would be for a moment in each process that
@@ -1022,6 +1017,209 @@ fn pages_read_before_a_failure_are_scanned_and_nothing_is_cached() {
 }
 
 #[test]
+fn an_archive_with_a_document_whose_reader_failed_is_not_cached() {
+    let key = format!("id = {}", synth::fake_secret("aws_access_key", 1));
+    let dir = installed(Some(&fault("abort-later")));
+    let members = [
+        ("a.pdf", synth::pdf(&[&key, "abort-later"])),
+        ("b.txt", b"notes".to_vec()),
+    ];
+    fs::write(dir.path().join("docs.zip"), synth::zip(&members)).unwrap();
+    let scan = || {
+        let out = scan_files(dir.path(), LONG, true, &["docs.zip"]);
+        report(&out)["targets"][0].clone()
+    };
+    let zip = scan();
+    assert_eq!(zip["status"], "partial", "{zip}");
+    assert!(zip["not_read"].as_str().unwrap().contains("crashed"));
+    assert!(zip["scores"]["secret"].as_f64().unwrap() >= 95.0);
+    fs::remove_file(dir.path().join("riskgrep-pdf-reader")).unwrap();
+    let why = scan()["not_read"].to_string();
+    assert!(why.contains("reader not found beside"), "{why}");
+}
+
+// Documents among other files, read by the real helper.
+
+fn key(seed: u64) -> String {
+    format!("id = {}", synth::fake_secret("aws_access_key", seed))
+}
+
+/// The targets of one scan of `files`, in order.
+fn scan_all(files: &[(&str, Vec<u8>)]) -> Vec<TargetReport> {
+    warm_up();
+    use_helper_at(Path::new(HELPER));
+    static CACHE: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| tempfile::tempdir().unwrap());
+    let d = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = files.iter().map(|(n, _)| d.path().join(n)).collect();
+    for (path, (_, data)) in paths.iter().zip(files) {
+        fs::write(path, data).unwrap();
+    }
+    let cfg = Config {
+        no_cache: true,
+        ..Config::default()
+    };
+    let mut g = RiskGrep::with_cache_dir(cfg, None, Some(cache.path().into())).unwrap();
+    g.scan_paths(&paths).targets
+}
+
+/// The members of `t` with a key in them.
+fn with_key(t: &TargetReport) -> Vec<&str> {
+    let keys = t.evidence.iter().filter(|e| e.rule == "aws_access_token");
+    keys.map(|e| e.member.as_deref().unwrap_or("")).collect()
+}
+
+/// A page whose note has a key with an invisible character in it.
+fn split_key_in_a_note(seed: u64) -> Vec<u8> {
+    let key = key(seed);
+    let text = format!("{}\u{200b}{}", &key[..12], &key[12..]);
+    let units: String = text.encode_utf16().map(|u| format!("{u:04X}")).collect();
+    let mut d = PdfDoc::default();
+    let note = format!("/Annots [<< /Type /Annot /Subtype /Text /Contents <FEFF{units}> >>]");
+    let p = page(&mut d, &pdf_lines("BODY"), "", &note);
+    d.finish(&[p], "")
+}
+
+#[test]
+fn documents_are_read_wherever_they_are() {
+    let pdf = |seed| synth::pdf(&["Cover", &key(seed)]);
+    let inner = synth::zip(&[("in.pdf", pdf(3)), ("in.txt", key(4).into_bytes())]);
+    let text = "a line of text\n".repeat(1000).into_bytes();
+    let targets = scan_all(&[
+        ("a.pdf", pdf(1)),
+        (
+            "b.zip",
+            synth::zip(&[
+                ("b.pdf", pdf(2)),
+                ("c.zip", inner.clone()),
+                ("note.pdf", split_key_in_a_note(5)),
+                ("z.txt", key(6).into_bytes()),
+            ]),
+        ),
+        // Behind a text, and compressed by itself.
+        ("d.txt", [&text[..], &inner].concat()),
+        ("e.pdf.gz", synth::gzip(&pdf(7))),
+        ("note.pdf", split_key_in_a_note(8)),
+    ]);
+    let want: [&[&str]; 5] = [
+        &["page/2"],
+        &[
+            "b.pdf!/page/2",
+            "c.zip!/in.pdf!/page/2",
+            "c.zip!/in.txt",
+            "note.pdf!/page/1",
+            "z.txt",
+        ],
+        &["in.pdf!/page/2", "in.txt"],
+        &["e.pdf!/page/2"],
+        &["page/1"],
+    ];
+    for (t, want) in targets.iter().zip(want) {
+        let mut found = with_key(t);
+        found.sort_unstable();
+        assert_eq!(found, want, "{}", t.target);
+        assert_eq!(t.status, TargetStatus::Scanned, "{}", t.target);
+    }
+}
+
+#[test]
+fn a_panic_while_reading_a_document_costs_that_document() {
+    let _ = BEFORE_STAGE.set(|stage, name| {
+        assert!(stage != Stage::Archive || !name.ends_with("panics.pdf"));
+    });
+    let pdf = |seed| synth::pdf(&[&key(seed)]);
+    let zip = synth::zip(&[
+        ("a.pdf", pdf(11)),
+        ("panics.pdf", pdf(12)),
+        ("z.pdf", pdf(13)),
+        ("z.txt", key(14).into_bytes()),
+    ]);
+    let targets = scan_all(&[
+        ("a.pdf", pdf(15)),
+        ("panics.pdf", pdf(16)),
+        ("b.zip", zip),
+        ("z.pdf", pdf(17)),
+    ]);
+    let failed = "scan failed unexpectedly";
+    let want = TargetStatus::Unscanned {
+        reason: failed.into(),
+    };
+    assert_eq!(targets[1].status, want);
+    assert_eq!(with_key(&targets[0]), ["page/1"]);
+    assert_eq!(with_key(&targets[3]), ["page/1"]);
+    let mut found = with_key(&targets[2]);
+    found.sort_unstable();
+    assert_eq!(found, ["a.pdf!/page/1", "z.pdf!/page/1", "z.txt"]);
+    let want = TargetStatus::Partial {
+        not_read: format!("member 2 not scanned ({failed})"),
+    };
+    assert_eq!(targets[2].status, want);
+}
+
+#[test]
+fn show_and_baselines_take_documents() {
+    let dir = installed(Some(&format!("exec '{HELPER}' \"$@\"")));
+    let run = |args: &[&str]| {
+        // Makes the homes and fills the cache of rules.
+        static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
+        let home = HOME.get_or_init(|| tempfile::tempdir().unwrap());
+        Command::new(dir.path().join("riskgrep"))
+            .args(args)
+            .current_dir(dir.path())
+            .env("HOME", home.path())
+            .env("XDG_CACHE_HOME", home.path().join(".cache"))
+            .env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
+            .output()
+            .unwrap()
+    };
+    let said = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let git = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
+        .status();
+    assert!(git.unwrap().success());
+    let key = key(21);
+    fs::write(dir.path().join("a.pdf"), synth::pdf(&["SHOWN", &key])).unwrap();
+    let mut d = PdfDoc::default();
+    let whole = page(&mut d, &pdf_lines("SHOWN"), "", "");
+    let missing = page(&mut d, b"", "", "").replace("/Contents ", "/Contents 99");
+    fs::write(dir.path().join("part.pdf"), d.finish(&[whole, missing], "")).unwrap();
+
+    // A summary of a whole document, and nothing of one read in part.
+    let out = run(&["show", "a.pdf"]);
+    let shown = said(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out.stderr));
+    assert!(shown.contains("pdf") && shown.contains("secret"), "{shown}");
+    assert!(!shown.contains("SHOWN") && !shown.contains(&key[5..]));
+    let out = run(&["show", "part.pdf"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{} {}",
+        out.status,
+        said(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    assert!(!said(&out.stderr).contains("SHOWN"));
+
+    let gate = ["scan", "a.pdf", "--fail-at", "secret=80"];
+    assert_eq!(run(&gate).status.code(), Some(1));
+    let out = run(&["baseline", "a.pdf", "part.pdf"]);
+    assert!(said(&out.stdout).contains("1 fingerprint"));
+    let note = "1 target(s) were not read or checked whole";
+    assert!(said(&out.stderr).contains(note), "{}", said(&out.stderr));
+    assert_eq!(run(&gate).status.code(), Some(0));
+    // The key is known on its page only.
+    fs::write(
+        dir.path().join("a.pdf"),
+        synth::pdf(&[&key, &self::key(22)]),
+    )
+    .unwrap();
+    assert_eq!(run(&gate).status.code(), Some(1));
+}
+
+#[test]
 fn the_reader_ends_itself_without_leaving_a_crash_report() {
     // Each of these would end a program by a signal, for which the system may
     // write parts of its memory to disk.
@@ -1096,7 +1294,10 @@ fn the_helper_is_found_beside_the_program_a_link_leads_to() {
 #[test]
 fn a_slow_document_in_an_archive_leaves_its_neighbours_scanned() {
     let key = format!("id = {}", synth::fake_secret("aws_access_key", 4));
-    let zip = synth::zip(&[("slow.pdf", endless()), ("notes.txt", key.into_bytes())]);
+    let zip = synth::zip(&[
+        ("slow.pdf", synth::pdf_endless("FIRSTPAGE")),
+        ("notes.txt", key.into_bytes()),
+    ]);
     let dir = installed(Some(&format!("exec '{HELPER}' \"$@\"")));
     fs::write(dir.path().join("docs.zip"), zip).unwrap();
     let out = scan_files(dir.path(), SHORT, false, &["docs.zip"]);

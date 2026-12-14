@@ -54,6 +54,11 @@ impl Extractor for Pdf {
         VERSION.into()
     }
 
+    /// A small document can keep its reader busy for ever.
+    fn slow(&self) -> bool {
+        true
+    }
+
     fn extract(
         &self,
         src: &dyn Source,

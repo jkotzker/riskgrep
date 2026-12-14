@@ -74,6 +74,12 @@ pub trait Extractor: Sync {
     fn beside(&self, _path: &Path) -> Vec<(&'static str, &'static str)> {
         Vec::new()
     }
+    /// Reading one can take all the time there is, whatever its size. It is
+    /// then read after everything else of the archive it is in, and of the
+    /// files that share a deadline with it.
+    fn slow(&self) -> bool {
+        false
+    }
     /// Walk the container in `src` (`size` bytes). An error means its
     /// structure could not be read; problems with single members are
     /// reported through [`Walk::not_read`].
@@ -435,9 +441,18 @@ pub struct Extracted {
     later: Option<Box<Later>>,
 }
 
+/// The containers that are read late, in the order they are read in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Late {
+    /// Archives found behind other data.
+    Behind,
+    /// Those of a slow format ([`Extractor::slow`]).
+    Slow,
+}
+
 /// Work that only adds to what the members read so far say: opening the
-/// archives found behind other data in a member, and telling which format a
-/// binary member is of. It is put off so that it cannot take the time or the
+/// archives found behind other data in a member and the members of a slow
+/// format ([`Late`]), and telling which format a binary member is of. It is put off so that it cannot take the time or the
 /// limits of an ordinary member (see [`Extracted::resume`]).
 #[derive(Debug)]
 struct Later {
@@ -456,9 +471,19 @@ struct Items {
     binaries: Vec<Binary>,
 }
 
-/// A member that ends as an archive does, behind data of its own.
+impl Items {
+    /// The next container to read of the kind `late`.
+    fn next(&mut self, late: Late) -> Option<Found> {
+        let at = self.archives.iter().position(|f| f.late == late)?;
+        self.archives.remove(at)
+    }
+}
+
+/// A member that ends as an archive does, behind data of its own, or that is a
+/// container of a slow format.
 #[derive(Debug)]
 struct Found {
+    late: Late,
     seq: u64,
     path: String,
     name: String,
@@ -493,16 +518,25 @@ impl Extracted {
         self.later.is_some()
     }
 
-    /// Do what was put off, under what the walk left of the limits and under
-    /// `deadline`: new members are added to `members`.
-    pub(crate) fn resume(&mut self, limits: &Limits, deadline: Instant) {
-        self.do_later(limits, deadline, true);
+    /// Whether containers of this kind are left to read.
+    pub(crate) fn has(&self, late: Late) -> bool {
+        let left = |l: &Later| l.items.archives.iter().any(|f| f.late == late);
+        self.later.as_deref().is_some_and(left)
     }
 
-    /// The part of [`Extracted::resume`] that only takes a time bounded by the
-    /// size of the members read: tell the formats of the binary ones.
+    /// Do what was put off for containers of the kind `late`, under what the
+    /// walk left of the limits and under `deadline`: new members are added to
+    /// `members`, and there may be more for [`Extracted::tell_formats`]. Of the
+    /// slow ones only the next is read, so that the caller can scan it before
+    /// another takes the time for that.
+    pub(crate) fn resume(&mut self, limits: &Limits, deadline: Instant, late: Late) {
+        self.do_later(limits, deadline, Some(late));
+    }
+
+    /// The part of what was put off that only takes a time bounded by the size
+    /// of the members read: tell the formats of the binary ones.
     pub(crate) fn tell_formats(&mut self, limits: &Limits, deadline: Instant) {
-        self.do_later(limits, deadline, false);
+        self.do_later(limits, deadline, None);
     }
 
     /// The members whose archives are still to be opened, as not read.
@@ -547,7 +581,7 @@ impl Extracted {
 
     /// A panic costs the archive or the binary member that caused it: it
     /// counts as not read, or as read in part if it was scanned as text.
-    fn do_later(&mut self, limits: &Limits, deadline: Instant, archives: bool) {
+    fn do_later(&mut self, limits: &Limits, deadline: Instant, late: Option<Late>) {
         let Some(later) = self.later.take() else {
             return;
         };
@@ -570,15 +604,24 @@ impl Extracted {
             later: later.items,
             out: std::mem::replace(self, Extracted::new(format)),
         };
-        if archives {
-            while let Some(found) = w.later.archives.pop_front() {
+        if let Some(late) = late {
+            while let Some(found) = w.later.next(late) {
                 let (seq, path, text) = (found.seq, found.path.clone(), found.text);
+                if late == Late::Slow && w.expired() {
+                    // Starting on it would take time that is not there.
+                    let cause = Cause::Limit("limits.time_budget_ms".into());
+                    w.unread(seq, Some(path), cause, text);
+                    continue;
+                }
                 let opened = contained(|| {
                     announce(Stage::Archive, &found.path);
                     w.open_found(found);
                 });
                 if opened.is_none() {
                     w.unread(seq, Some(path), Cause::Scan(PANICKED.into()), text);
+                }
+                if late == Late::Slow {
+                    break;
                 }
             }
         }
@@ -882,7 +925,12 @@ pub fn extract_named(
     deadline: Instant,
 ) -> Extracted {
     let mut x = extract_first(ext, name, src, size, false, limits, deadline);
-    x.resume(limits, deadline);
+    for late in [Late::Behind, Late::Slow] {
+        while x.has(late) {
+            x.resume(limits, deadline, late);
+        }
+    }
+    x.tell_formats(limits, deadline);
     x
 }
 
@@ -1358,6 +1406,7 @@ impl Walker<'_> {
             let mut prefix = self.prefix.clone();
             prefix.push(escape_name(&meta.name, seq));
             self.later.archives.push_back(Found {
+                late: Late::Behind,
                 seq,
                 path,
                 name: meta.name.clone(),
@@ -1394,6 +1443,24 @@ impl Walker<'_> {
                 let cause = Cause::Limit("limits.container_depth".into());
                 self.unread(seq, Some(path), cause, false);
                 return Placed::NotRead;
+            }
+            if ext.slow() {
+                let mut prefix = self.prefix.clone();
+                prefix.push(escape_name(&meta.name, seq));
+                self.later.archives.push_back(Found {
+                    late: Late::Slow,
+                    seq,
+                    path,
+                    name: meta.name.clone(),
+                    prefix,
+                    depth: self.depth,
+                    kind,
+                    bytes,
+                    text: false,
+                    as_text: false,
+                    hidden: false,
+                });
+                return Placed::Later;
             }
             self.depth += 1;
             self.prefix.push(escape_name(&meta.name, seq));

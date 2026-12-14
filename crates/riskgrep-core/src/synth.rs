@@ -2534,3 +2534,27 @@ pub fn pdf(pages: &[&str]) -> Vec<u8> {
         .collect();
     d.finish(&pages, "")
 }
+
+/// A PDF of two pages: one with the line `first`, and one that draws 400 forms
+/// of 32 MiB each, which takes minutes to read.
+pub fn pdf_endless(first: &str) -> Vec<u8> {
+    let mut d = PdfDoc::default();
+    let font = d.helvetica();
+    let twice = zlib(&zlib_mebibytes(b"q Q\n", 32));
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 9 9] /Filter [/FlateDecode /FlateDecode]";
+    let (mut names, mut draws) = (String::new(), String::new());
+    for i in 0..400 {
+        let n = d.stream(form, &twice);
+        names.push_str(&format!("/X{i} {n} 0 R "));
+        draws.push_str(&format!("/X{i} Do "));
+    }
+    let text = d.deflated("", &pdf_lines(first));
+    let draws = d.deflated("", draws.as_bytes());
+    d.finish(
+        &[
+            format!("/Resources << /Font << /F1 {font} 0 R >> >> /Contents {text} 0 R"),
+            format!("/Resources << /XObject << {names} >> >> /Contents {draws} 0 R"),
+        ],
+        "",
+    )
+}
