@@ -36,22 +36,27 @@ use std::time::{Duration, Instant, SystemTime};
 #[doc(hidden)]
 pub static AFTER_READ: OnceLock<fn(&Path)> = OnceLock::new();
 
-/// A step of one target's work that [`BEFORE_STAGE`] announces.
+/// A step of the work that [`BEFORE_STAGE`] announces.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
+    /// The rules are loaded or compiled, once for all targets.
+    Load,
     /// The rules run over the target's content, or over a member's.
     Scan,
     /// Its evidence is suppressed and scored.
     Score,
+    /// [`crate::show`] masks its text.
+    Mask,
 }
 
 /// Test hook: called before each [`Stage`] of a target with the target's
-/// name, and before each member of a container is scanned with its path.
+/// name, before each member of a container is scanned with its path, and
+/// before the rules are loaded with the cache directory they come from.
 #[doc(hidden)]
 pub static BEFORE_STAGE: OnceLock<fn(Stage, &str)> = OnceLock::new();
 
-fn announce(stage: Stage, name: &str) {
+pub(crate) fn announce(stage: Stage, name: &str) {
     if let Some(hook) = BEFORE_STAGE.get() {
         hook(stage, name);
     }
@@ -100,6 +105,9 @@ pub struct RiskGrep {
     cache_dir: Option<PathBuf>,
     cache: Option<Cache>,
     engine: EngineState,
+    /// True from when one target's work starts loading the rules until its
+    /// scanner is ready: see [`RiskGrep::contain`].
+    loading: bool,
     meta: MetaState,
     /// Set when the rule-metadata sidecar was found unusable, so the next
     /// bundle load rewrites it.
@@ -325,7 +333,7 @@ fn unscanned(reason: &str) -> TargetStatus {
 /// The panic is still announced to the process's panic hook. A program
 /// should set its own: the default one prints the panic's message, which can
 /// quote the content being read. Stack overflow and aborts are not caught.
-fn contained<T>(step: impl FnOnce() -> T) -> Option<T> {
+pub(crate) fn contained<T>(step: impl FnOnce() -> T) -> Option<T> {
     panic::catch_unwind(AssertUnwindSafe(step)).ok()
 }
 
@@ -697,6 +705,7 @@ impl RiskGrep {
             cache_dir,
             cache,
             engine: EngineState::NotLoaded,
+            loading: false,
             meta: MetaState::NotLoaded,
             sidecar_bad: false,
             baseline,
@@ -801,8 +810,7 @@ impl RiskGrep {
     /// name, so that a gate which treats `unscanned` as an error does not
     /// take the word `scanned` to mean that the members were read.
     pub fn scan_bytes(&mut self, name: &str, bytes: &[u8]) -> Report {
-        let raw = contained(|| self.read_bytes(name, bytes))
-            .unwrap_or_else(|| panicked(name.to_string()));
+        let raw = self.contain(name, |g| g.read_bytes(name, bytes));
         let targets = self.finalize(vec![raw]);
         self.report(targets)
     }
@@ -853,8 +861,7 @@ impl RiskGrep {
         bytes: &[u8],
         utf8: bool,
     ) -> Report {
-        let raw = contained(|| self.read_text_file(target, path, bytes, utf8))
-            .unwrap_or_else(|| panicked(target.to_string()));
+        let raw = self.contain(target, |g| g.read_text_file(target, path, bytes, utf8));
         let targets = self.finalize(vec![raw]);
         self.report(targets)
     }
@@ -969,8 +976,7 @@ impl RiskGrep {
         bytes: &[u8],
         only_lines: Option<&[RangeInclusive<u32>]>,
     ) -> TargetReport {
-        let mut raw = contained(|| self.prepare_blob(name, blob_id, bytes))
-            .unwrap_or_else(|| panicked(name.to_string()));
+        let mut raw = self.contain(name, |g| g.prepare_blob(name, blob_id, bytes));
         if let Some(only) = only_lines {
             if raw.text && !matches!(raw.status, TargetStatus::Partial { .. }) {
                 keep_lines(&mut raw.evidence, only);
@@ -1047,14 +1053,31 @@ impl RiskGrep {
         }
     }
 
+    /// [`contained`] for a whole target whose work loads the rules when it
+    /// needs them. A panic while they load is not this target's: every later
+    /// target would fail the same way, and `on_error` set to `allow` would
+    /// pass them all unscanned. It goes on and ends the run, as it does in
+    /// [`RiskGrep::scan_paths`], which loads the rules between targets.
+    fn contain(&mut self, target: &str, work: impl FnOnce(&mut Self) -> Raw) -> Raw {
+        self.loading = false;
+        match panic::catch_unwind(AssertUnwindSafe(|| work(self))) {
+            Ok(raw) => raw,
+            Err(panic) if self.loading => panic::resume_unwind(panic),
+            Err(_) => panicked(target.to_string()),
+        }
+    }
+
     /// Load the engine if needed and scan one pending target.
     fn scan_now(&mut self, p: Pending) -> Raw {
+        self.loading = true;
         self.load_engine();
         let engine = match &self.engine {
             EngineState::Loaded(e) => Some(&**e),
             _ => None,
         };
         let mut scanner = engine.map(|e| new_scanner(e, &self.cfg));
+        self.loading = false;
+        announce(Stage::Scan, &p.target);
         self.finish(engine.zip(scanner.as_mut()), p)
     }
 
@@ -1307,7 +1330,11 @@ impl RiskGrep {
         p: Pending,
     ) -> Raw {
         let target = p.target.clone();
-        contained(|| self.finish(engine.zip(scanner.as_mut()), p)).unwrap_or_else(|| {
+        let finish = || {
+            announce(Stage::Scan, &p.target);
+            self.finish(engine.zip(scanner.as_mut()), p)
+        };
+        contained(finish).unwrap_or_else(|| {
             *scanner = engine.map(|e| new_scanner(e, &self.cfg));
             panicked(target)
         })
@@ -1319,7 +1346,6 @@ impl RiskGrep {
         let Some((engine, scanner)) = engine else {
             return Raw::status(p.target, unscanned("rule load failure"));
         };
-        announce(Stage::Scan, &p.target);
         if p.container.is_some() {
             return self.finish_container(engine, scanner, p);
         }
@@ -1496,6 +1522,8 @@ impl RiskGrep {
         if !matches!(self.engine, EngineState::NotLoaded) {
             return;
         }
+        let dir = self.cache_dir.as_deref().unwrap_or(Path::new(""));
+        announce(Stage::Load, &dir.to_string_lossy());
         let refs: Vec<&Ruleset> = self.rulesets.iter().collect();
         let sidecar = if self.sidecar_bad {
             Sidecar::Rewrite

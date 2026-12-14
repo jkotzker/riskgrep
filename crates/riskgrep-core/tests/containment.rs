@@ -8,15 +8,18 @@ use riskgrep_core::scanner::{RiskGrep, Stage, AFTER_READ, BEFORE_STAGE};
 use riskgrep_core::show::{show_file, ShowOptions};
 use riskgrep_core::synth;
 use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use tempfile::TempDir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum At {
+    Load,
     Read,
     Scan,
     Score,
+    Mask,
 }
 
 /// Names that panic, and where. Every test uses names of its own, since the
@@ -25,9 +28,14 @@ static ARMED: Mutex<Vec<(At, &'static str)>> = Mutex::new(Vec::new());
 
 fn arm(at: At, name: &'static str) {
     let _ = AFTER_READ.set(|p: &Path| trip(At::Read, &p.to_string_lossy()));
-    let _ = BEFORE_STAGE.set(|stage, name| match stage {
-        Stage::Scan => trip(At::Scan, name),
-        Stage::Score => trip(At::Score, name),
+    let _ = BEFORE_STAGE.set(|stage, name| {
+        let at = match stage {
+            Stage::Load => At::Load,
+            Stage::Scan => At::Scan,
+            Stage::Score => At::Score,
+            Stage::Mask => At::Mask,
+        };
+        trip(at, name);
     });
     ARMED.lock().unwrap().push((at, name));
 }
@@ -214,18 +222,68 @@ fn a_panic_for_one_name_leaves_the_others_scored() {
     assert_eq!(r.targets[2].status, TargetStatus::Scanned);
 }
 
+/// `show` refuses a file that panics at any step: while its type is
+/// settled, which opens an `.npz`'s directory, while it is scanned, and
+/// while its text is masked.
 #[test]
 fn a_panic_refuses_the_masked_view() {
     let d = tempfile::tempdir().unwrap();
-    let f = d.path().join("shown.rs");
-    fs::write(&f, aws_line(180)).unwrap();
-    arm(At::Scan, "shown.rs");
-    let opts = ShowOptions::default();
-    let cfg = ShowConfig::default();
-    let Err(refusal) = show_file(&cfg, &f, &opts, Some(shared_cache())) else {
-        panic!("a file whose scan panicked was shown");
-    };
-    assert!(refusal.reason.contains("scan failed unexpectedly"));
-    disarm("shown.rs");
-    assert!(show_file(&cfg, &f, &opts, Some(shared_cache())).is_ok());
+    let npz = synth::npz(&[("a.npy", synth::npy("<f4", &[4]))]);
+    for (at, name, bytes) in [
+        (At::Read, "shown.npz", npz),
+        (At::Read, "shown-read.rs", aws_line(180).into_bytes()),
+        (At::Scan, "shown-scan.rs", aws_line(181).into_bytes()),
+        (At::Mask, "shown-mask.rs", aws_line(182).into_bytes()),
+    ] {
+        let f = d.path().join(name);
+        fs::write(&f, bytes).unwrap();
+        let show = || {
+            let (cfg, opts) = (ShowConfig::default(), ShowOptions::default());
+            show_file(&cfg, &f, &opts, Some(shared_cache()))
+        };
+        arm(at, name);
+        let Err(refusal) = show() else {
+            panic!("{name} was shown");
+        };
+        assert_eq!(refusal.reason, "could not scan (scan failed unexpectedly)");
+        disarm(name);
+        assert!(show().is_ok(), "{name}");
+    }
+}
+
+type Entry<'a> = (&'a str, &'a dyn Fn(&mut RiskGrep));
+
+/// A panic while the rules are loaded is about every target, so no entry
+/// point reports it as one target's failure, which `on_error = "allow"`
+/// would let pass.
+#[test]
+fn a_panic_while_loading_the_rules_ends_the_run() {
+    let d = tempfile::tempdir().unwrap();
+    let cache = d.path().join("load-panics");
+    let f = d.path().join("f.rs");
+    let text = aws_line(190);
+    fs::write(&f, &text).unwrap();
+    arm(At::Load, "load-panics");
+    let entries: [Entry; 4] = [
+        ("scan_paths", &|g| {
+            drop(g.scan_paths(std::slice::from_ref(&f)))
+        }),
+        ("scan_names", &|g| drop(g.scan_names(&["n".into()]))),
+        ("scan_bytes", &|g| {
+            drop(g.scan_bytes("load-stdin", text.as_bytes()));
+        }),
+        ("scan_blob", &|g| {
+            drop(g.scan_blob("load.rs", b"load-1", text.as_bytes(), None));
+        }),
+    ];
+    let mut g = RiskGrep::with_cache_dir(Config::default(), None, Some(cache)).unwrap();
+    for (entry, scan) in entries {
+        let ended = catch_unwind(AssertUnwindSafe(|| scan(&mut g))).is_err();
+        assert!(ended, "{entry} went on without rules");
+    }
+    // A later panic in one target is still that target's alone.
+    disarm("load-panics");
+    arm(At::Scan, "after-load");
+    failed(&one(g.scan_bytes("after-load", text.as_bytes())));
+    found(&one(g.scan_bytes("load-stdin", text.as_bytes())));
 }

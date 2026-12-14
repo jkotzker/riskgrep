@@ -136,6 +136,8 @@ mod tests {
     use std::process::{Command, Output, Stdio};
 
     const ARGS: &str = "RISKGREP_TEST_CHILD_ARGS";
+    /// Set to make loading the rules panic.
+    const LOAD_PANICS: &str = "RISKGREP_TEST_LOAD_PANICS";
 
     /// Not a test by itself: does nothing unless [`run_in`] started it.
     #[test]
@@ -152,6 +154,9 @@ mod tests {
         let _ = BEFORE_STAGE.set(|stage, name| {
             if stage == Stage::Scan && name == "scan-panics.rs" {
                 panic!("{}", fs::read_to_string(name).unwrap());
+            }
+            if stage == Stage::Load && std::env::var_os(LOAD_PANICS).is_some() {
+                panic!("rules");
             }
         });
         let args = cli::Cli::try_parse_from(args.split(' ')).unwrap();
@@ -263,5 +268,38 @@ mod tests {
         let stderr = texts(&out, &keys).1;
         assert!(stderr.contains("riskgrep: zlast.rs: "));
         assert!(!stderr.contains(failed));
+    }
+
+    #[test]
+    fn a_panic_while_loading_the_rules_stops_the_commit() {
+        let (d, keys) = files();
+        git(d.path(), &["init", "-q"]);
+        git(d.path(), &["add", "--", FILES[3]]);
+        let allow = "[git]\non_error = \"allow\"\n";
+        fs::write(d.path().join(".riskgrep.toml"), allow).unwrap();
+        for args in ["git pre-commit", "scan --on-error allow zlast.rs"] {
+            let out = command(d.path(), &std::env::current_exe().unwrap())
+                .args(["--exact", "tests::child", "--nocapture"])
+                .env(ARGS, format!("riskgrep {args}"))
+                .env(LOAD_PANICS, "1")
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(101), "{args}");
+            let (stdout, stderr) = texts(&out, &keys);
+            assert!(!stdout.contains("unscanned"), "{args}");
+            assert!(stderr.contains("riskgrep: internal error at "), "{args}");
+        }
+    }
+
+    #[test]
+    fn show_refuses_a_file_that_panics() {
+        let (d, keys) = files();
+        let out = run_in(d.path(), &format!("show {}", FILES[1]));
+        let (stdout, stderr) = texts(&out, &keys);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!stdout.contains("let id"), "part of the file was printed");
+        assert!(stderr.ends_with(
+            "riskgrep show: read-panics.rs: not shown: could not scan (scan failed unexpectedly)\n"
+        ));
     }
 }
