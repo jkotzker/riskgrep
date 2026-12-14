@@ -5,6 +5,7 @@
 use crate::container::ContainerKind;
 use crate::encoding::{self, Decoded, Encoding, Utf};
 use crate::post::{npz_past_the_cap, NPZ_MAX_MEMBERS, NPZ_MEMBER_BYTES};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
@@ -637,7 +638,7 @@ fn npz_member_headers<S: Source + ?Sized>(src: &S, size: u64) -> Content {
             .name_for_index(i)
             .and_then(Result::ok)
             .filter(|n| n.ends_with(".npy"))
-            .map(std::borrow::Cow::into_owned)
+            .map(Cow::into_owned)
         else {
             continue;
         };
@@ -685,10 +686,12 @@ fn npz_member_headers<S: Source + ?Sized>(src: &S, size: u64) -> Content {
 
 /// `class`, the class of `src` from its first bytes, unless more of the file
 /// says otherwise: a file of no archive format that ends as a zip archive does
-/// is one, with data ahead of it (see [`zip_end`]), and an `.npz` may be a
-/// zip like any other (see [`settle_npz`]). A prefixed `.npz` is always read as
-/// a zip: the tensor path reads nothing ahead of the members. What is ahead of
-/// an archive is still scanned as what it is, if it would be without one.
+/// is one, with data ahead of it (see [`zip_end`]), text or unknown binary may
+/// have a PDF in it (see [`pdf_header`]), and an `.npz` may be a zip like any
+/// other (see [`settle_npz`]). A prefixed `.npz` is always read as a zip: the
+/// tensor path reads nothing ahead of the members. What is ahead of an archive
+/// is still scanned as what it is, if it would be without one, and so is text
+/// with a PDF in it.
 pub fn settle<S: Source + ?Sized>(
     class: FileClass,
     src: &S,
@@ -698,7 +701,48 @@ pub fn settle<S: Source + ?Sized>(
     if class.may_end_as_zip() && zip_end(src, size).is_some() {
         return FileClass::Container(ContainerKind::Zip);
     }
+    let may_hold_pdf = class.is_any_text() || class == FileClass::UnknownBinary;
+    if may_hold_pdf && pdf_header(src, size).is_some() {
+        return FileClass::Container(ContainerKind::PdfInside);
+    }
     settle_npz(class, src, size, limits)
+}
+
+/// The first bytes of a file that the header of a PDF must be in. Readers of
+/// the format look for it there.
+const PDF_HEADER_IN: u64 = 1024;
+
+/// And those that an object must be in. Text that only names the header, as
+/// programs that look for one do, rarely has that too.
+const PDF_OBJECT_IN: u64 = 8192;
+
+/// Where a PDF starts in `src`, if one may: at a header, which is not at the
+/// start of every document, with an object after it.
+pub(crate) fn pdf_header<S: Source + ?Sized>(src: &S, size: u64) -> Option<u64> {
+    const MARK: &[u8] = b"%PDF-";
+    let first = |n: u64| {
+        let n = size.min(n);
+        match src.lent(0, n) {
+            Some(head) => Some(Cow::Borrowed(head)),
+            None => src.range(0, n).ok().map(Cow::Owned),
+        }
+    };
+    let head = first(PDF_HEADER_IN)?;
+    if !holds(&head, MARK[0]) {
+        return None;
+    }
+    let at = (0..head.len()).find(|&i| head[i] == MARK[0] && head[i..].starts_with(MARK))?;
+    let head = first(PDF_OBJECT_IN)?;
+    // `12 0 obj`
+    let (mut number, mut numbers) = (false, false);
+    let words = head[at + MARK.len()..].split(u8::is_ascii_whitespace);
+    let found = words.filter(|w| !w.is_empty()).any(|w| {
+        let object = numbers && w.starts_with(b"obj");
+        numbers = number && w.iter().all(u8::is_ascii_digit);
+        number = w.last().is_some_and(u8::is_ascii_digit);
+        object
+    });
+    found.then_some(at as u64)
 }
 
 /// Bytes of a zip end record before its comment, and of a directory header

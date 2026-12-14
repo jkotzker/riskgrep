@@ -875,3 +875,75 @@ fn slow_members_are_read_one_at_a_time_while_there_is_time() {
         }
     );
 }
+
+/// [`Slow`], unless there is nothing in it.
+struct Guess;
+
+impl Extractor for Guess {
+    fn id(&self) -> &'static str {
+        "guess"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn slow(&self) -> bool {
+        true
+    }
+
+    fn guess(&self) -> bool {
+        true
+    }
+
+    fn extract(&self, src: &dyn Source, n: u64, w: &mut dyn Walk) -> Result<(), ContainerError> {
+        match src.range(0, n).unwrap().ends_with(b"nothing") {
+            true => Err(ContainerError("nothing in it".into())),
+            false => Slow.extract(src, n, w),
+        }
+    }
+}
+
+/// Text that may have a document in it counts as read whenever that is not
+/// opened, but the result is marked as one that can change.
+#[test]
+fn text_that_may_hold_a_document_is_read_when_the_document_is_not() {
+    let lookup = |kind| match kind {
+        ContainerKind::PdfInside => Some(&Guess as &'static dyn Extractor),
+        _ => None,
+    };
+    let walk = |end: &str, limits: &Limits| {
+        let data = format!("text %PDF-1.7 1 0 obj {end}").into_bytes();
+        let bytes = build(&[Entry::Data("a.txt", data)]);
+        let later = Instant::now() + Duration::from_secs(60);
+        let src = (&&bytes[..] as &dyn Source, bytes.len() as u64);
+        extract_with(&Test, lookup, "", src, false, limits, later)
+    };
+    let (limits, now) = (Limits::default(), Instant::now());
+    let later = now + Duration::from_secs(60);
+    let read = |x: &Extracted| (x.status(), x.members.len(), x.is_unsure());
+
+    let mut x = walk("text", &limits);
+    assert!(x.has(Late::Slow) && x.is_unsure());
+    assert_eq!(x.waiting().count(), 0);
+    x.resume(&limits, later, Late::Slow);
+    assert_eq!(read(&x), (TargetStatus::Scanned, 2, false));
+
+    let alone = (TargetStatus::Scanned, 1, true);
+    let mut x = walk("nothing", &limits);
+    x.resume(&limits, later, Late::Slow);
+    assert_eq!(read(&x), alone);
+    let mut x = walk("text", &limits);
+    x.resume(&limits, now, Late::Slow);
+    assert_eq!(read(&x), alone);
+    let mut x = walk("text", &limits);
+    x.release_slow(&Cause::Limit("memory".into()));
+    assert_eq!(read(&x), alone);
+    let shallow = Limits {
+        container_depth: 1,
+        ..Limits::default()
+    };
+    let mut x = walk("text", &shallow);
+    x.resume(&shallow, later, Late::Slow);
+    assert_eq!(read(&x), alone);
+}

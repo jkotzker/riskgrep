@@ -10,7 +10,7 @@ use crate::cache::{Cache, ContainerRow, Entry, StatKey};
 use crate::classify::{self, Content, FileClass, Known, Limits, Source, Tail};
 use crate::clock;
 use crate::config::{self, Config};
-use crate::container::{self, Cause, Extracted, Extractor, Late, Unread};
+use crate::container::{self, Cause, ContainerKind, Extracted, Extractor, Late, Unread};
 use crate::engine::{Engine, Scan, ScanError};
 use crate::meta::RuleMeta;
 use crate::model::{
@@ -349,6 +349,11 @@ fn late(ext: &dyn Extractor) -> Late {
 }
 
 impl Behind {
+    /// It may be text and nothing else (see [`Extractor::guess`]).
+    fn guess(&self) -> bool {
+        self.after_content && self.ext.guess()
+    }
+
     fn read(&self, limits: &Limits, deadline: Instant) -> Extracted {
         let read = |source: &dyn Source, size| {
             container::extract_first(
@@ -545,7 +550,9 @@ impl Started {
                 self.members.iter_mut().for_each(Text::fail_view);
             }
             Work::Read(_) => {
-                if let Some(behind) = self.p.behind.take() {
+                if self.p.behind.as_ref().is_some_and(|b| b.guess()) {
+                    self.not_a_container();
+                } else if let Some(behind) = self.p.behind.take() {
                     self.p.container = Some(Box::new(Walked {
                         extracted: Extracted::failed(behind.ext.id(), PANICKED.into()),
                         spent: Duration::ZERO,
@@ -557,6 +564,13 @@ impl Started {
                 }
             }
         }
+    }
+
+    /// Nothing was read of what may be a container in the target's text. Its
+    /// result is that of the text, and not cached.
+    fn not_a_container(&mut self) {
+        self.p.behind = None;
+        self.p.hash = None;
     }
 
     /// What the target's own content has given until now.
@@ -1395,6 +1409,8 @@ impl RiskGrep {
         let size = bytes.len() as u64;
         let first = classify(name, head, size);
         let container = match classify::settle(first.clone(), bytes, size, &self.cfg.limits) {
+            // It may be text and nothing else.
+            FileClass::Container(ContainerKind::PdfInside) if first.is_any_text() => None,
             FileClass::Container(kind) => Some(kind),
             _ => None,
         };
@@ -2204,12 +2220,16 @@ impl RiskGrep {
                     });
                     let extracted =
                         read.unwrap_or_else(|| Extracted::failed(behind.ext.id(), PANICKED.into()));
-                    s.p.container = Some(Box::new(Walked {
-                        extracted,
-                        spent: Duration::ZERO,
-                    }));
-                    s.p.behind = None;
-                    self.scan_members(engine, scanner, s, deadline, limit);
+                    if behind.guess() && extracted.error.is_some() {
+                        s.not_a_container();
+                    } else {
+                        s.p.container = Some(Box::new(Walked {
+                            extracted,
+                            spent: Duration::ZERO,
+                        }));
+                        s.p.behind = None;
+                        self.scan_members(engine, scanner, s, deadline, limit);
+                    }
                 }
                 while let Some(w) = (s.p.container.as_mut()).filter(|w| w.extracted.has(kind)) {
                     w.extracted.resume(limits, deadline, kind);
@@ -2242,7 +2262,7 @@ impl RiskGrep {
         if let Some(w) = &p.container {
             return self.settle_container(p, &w.extracted, own, members);
         }
-        if let Some(behind) = &p.behind {
+        if let Some(behind) = p.behind.as_ref().filter(|b| !b.guess()) {
             let unread = Extracted::failed(behind.ext.id(), "timeout".into());
             return self.settle_container(p, &unread, own, members);
         }
@@ -2255,7 +2275,8 @@ impl RiskGrep {
         // Content that is almost all low-entropy values is not cached either,
         // and since its evidence row is never written, the stat-row lookup in
         // `prepare_file` cannot find a hit for it.
-        let hash = p.hash.filter(|_| !own.uncached);
+        // Nor is text in which a document is still to be looked for.
+        let hash = p.hash.filter(|_| !own.uncached && p.behind.is_none());
         if let (Some(c), Some(h), None) = (self.cache.as_ref(), hash, &own.not_read) {
             c.put_entry(h, &p.ekey, &own.evidence, None, own.allowlisted);
             if let Some((k, examined)) = &p.stat {
@@ -2295,7 +2316,7 @@ impl RiskGrep {
         // Set when a member's content is almost all low-entropy values: the
         // container is then not cached, as a file of that content would not
         // be (the container's digest can be as guessable as the member's).
-        let mut uncached = own.uncached;
+        let mut uncached = own.uncached || x.is_unsure();
         for (m, scan) in x.members.iter().zip(scans) {
             let cause = match scan {
                 Ok(scan) => {

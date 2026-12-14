@@ -1663,6 +1663,201 @@ fn documents_are_read_wherever_they_are() {
     }
 }
 
+/// A document with `text` on its second page behind `ahead`, for each way to
+/// count offsets (from the header, or from the start of the file) and to write
+/// the cross-reference table.
+fn behind(ahead: &[u8], text: &str) -> Vec<Vec<u8>> {
+    let doc = |(counted, table_in_stream)| {
+        let mut d = PdfDoc::default();
+        let cover = page(&mut d, &pdf_lines("Cover"), "", "");
+        let second = page(&mut d, &pdf_lines(text), "", "");
+        d.table_in_stream = table_in_stream;
+        if counted {
+            d.ahead = ahead.to_vec();
+            d.finish(&[cover, second], "")
+        } else {
+            [ahead, &d.finish(&[cover, second], "")].concat()
+        }
+    };
+    let ways = [(false, false), (false, true), (true, false), (true, true)];
+    ways.map(doc).to_vec()
+}
+
+/// `data` as a file called `name` and in each kind of archive.
+fn stored(name: &str, data: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let data = data.to_vec();
+    vec![
+        (name.into(), data.clone()),
+        (
+            format!("{name}.zip"),
+            synth::zip(&[(name, data.clone()), ("z.txt", b"text".to_vec())]),
+        ),
+        (
+            format!("{name}.tar"),
+            synth::tar(&[(name, data.clone()), ("z.txt", b"text".to_vec())]),
+        ),
+        (format!("{name}.gz"), synth::gzip(&data)),
+    ]
+}
+
+fn scan_stored(files: &[(String, Vec<u8>)]) -> Vec<TargetReport> {
+    let files: Vec<_> = files.iter().map(|(n, b)| (&n[..], b.clone())).collect();
+    scan_all(&files)
+}
+
+/// Readers of the format accept a header in the first 1,024 bytes.
+#[test]
+fn a_document_whose_header_is_not_at_the_start_is_read() {
+    let http = b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n\r\n";
+    let far = [&b"a line\n".repeat(145)[..], b"\n\n\n\n"].concat();
+    assert_eq!(far.len() + b"%PDF-".len(), 1024);
+    let aheads: [&[u8]; 6] = [
+        b"\xef\xbb\xbf",
+        b"\n",
+        b"stray line\r\n",
+        http,
+        &far,
+        b"\0\0\x01",
+    ];
+    let mut files = Vec::new();
+    for (i, ahead) in aheads.iter().enumerate() {
+        for (j, doc) in behind(ahead, &key(20)).iter().enumerate() {
+            files.extend(stored(&format!("{i}-{j}.pdf"), doc));
+        }
+    }
+    for (t, (file, _)) in scan_stored(&files).iter().zip(&files) {
+        let want = match file.split_once(".pdf.") {
+            Some((name, _)) => format!("{name}.pdf!/page/2"),
+            None => "page/2".into(),
+        };
+        assert_eq!(with_key(t), [want], "{file}");
+        assert_eq!(t.status, TargetStatus::Scanned, "{file}");
+    }
+
+    // One byte further, it is what it was.
+    let far = [&far[..], b"\n"].concat();
+    for doc in behind(&far, &key(21)) {
+        let t = scan_all(&[("a.pdf", doc)]).remove(0);
+        assert_eq!((with_key(&t).len(), t.container.is_none()), (0, true));
+    }
+}
+
+/// A document that has no byte in its first 8 KiB that text does not have.
+fn like_text(pages: &[&[u8]], trailer: &str) -> Vec<u8> {
+    let mut d = PdfDoc::default();
+    d.stream("", &[b' '; 9000]);
+    let pages: Vec<String> = pages.iter().map(|c| page(&mut d, c, "", "")).collect();
+    d.finish(&pages, trailer)
+}
+
+/// Text with a key of its own that has a header in it, and more or less of a
+/// document.
+fn texts_with_a_header() -> Vec<(&'static str, Vec<u8>)> {
+    let own = key(30);
+    let mentioned = format!("if head.startswith(b'%PDF-'):\n    {own}\n");
+    let quoted = format!("PDF = '%PDF-1.4\\n1 0 obj << /Type /Catalog >> endobj'\n{own}\n");
+    let encrypted = {
+        let o = "28bf4e5e4e758a4164004e56fffa01082e2e00b6d0683e802f0ca9fe6453697a";
+        let filter = "/Filter /Standard /V 1 /R 2";
+        let trailer = format!("/Encrypt << {filter} /O <{o}> /U <{o}> /P -4 >>");
+        like_text(&[&pdf_lines("HIDDEN")], &trailer)
+    };
+    let with = |pdf: &[u8]| [own.as_bytes(), b"\n", pdf].concat();
+    vec![
+        ("mentioned.py", mentioned.into_bytes()),
+        ("quoted.py", quoted.into_bytes()),
+        ("cut.sh", with(&like_text(&[b""], "")[..9500])),
+        ("images.sh", with(&like_text(&[b"0 0 9 9 re f"], ""))),
+        ("encrypted.sh", with(&encrypted)),
+    ]
+}
+
+#[test]
+fn text_with_a_pdf_header_keeps_its_result_whatever_the_document_gives() {
+    for (name, data) in texts_with_a_header() {
+        // The same without a header is text and nothing else.
+        let at = data.windows(5).position(|w| w == b"%PDF-").unwrap();
+        let mut plain = data.clone();
+        plain[at + 3] = b'X';
+        let with = scan_stored(&stored(name, &data));
+        let without = scan_stored(&stored(name, &plain));
+        for (with, without) in with.iter().zip(&without) {
+            assert_eq!(with.status, TargetStatus::Scanned, "{}", with.target);
+            assert_eq!(with_key(with).len(), 1, "{}", with.target);
+            let shown = |t: &TargetReport| format!("{:?} {:?}", t.scores, t.container);
+            assert_eq!(shown(with), shown(without), "{}", with.target);
+        }
+    }
+
+    // A document that can be read adds to what the text has.
+    let pdf = like_text(&[b"", &pdf_lines(&key(32))], "");
+    let script = [key(31).as_bytes(), b"\nexit\n", &pdf].concat();
+    let targets = scan_stored(&stored("a.sh", &script));
+    assert_eq!(with_key(&targets[0]), ["", "page/2"]);
+    for t in &targets[1..] {
+        assert_eq!(with_key(t), ["a.sh", "a.sh!/page/2"], "{}", t.target);
+    }
+}
+
+/// Nothing says that such a file is a document until it has been read as one.
+#[test]
+fn text_with_a_pdf_header_is_scanned_when_the_reader_fails_and_not_cached() {
+    let (name, data) = texts_with_a_header().remove(1);
+    let mut files = stored(name, &data);
+    let zip = files[1].1.clone();
+    let deep = synth::zip(&[("c.zip", synth::zip(&[("b.zip", zip)]))]);
+    files.push(("deep.zip".into(), deep));
+    // A document whose own bytes say nothing.
+    let doc = [&b"a line\n"[..], &like_text(&[&pdf_lines(&key(33))], "")].concat();
+    files.extend(stored("doc.txt", &doc));
+    let names: Vec<&str> = files.iter().map(|(n, _)| &n[..]).collect();
+    let run = |script: &str| {
+        let dir = installed(Some(script));
+        for (file, data) in &files {
+            fs::write(dir.path().join(file), data).unwrap();
+        }
+        let r = report(&scan_files(dir.path(), SHORT, true, &names));
+        let scores = r["targets"].as_array().unwrap().iter().map(|t| {
+            assert_eq!(t["status"], "scanned", "{script}: {t}");
+            t["scores"]["secret"].as_f64().unwrap_or(0.0) >= 95.0
+        });
+        scores.collect::<Vec<_>>()
+    };
+    let failed = [[true; 5].as_slice(), &[false; 4]].concat();
+    for script in ["kill -SEGV $$", "exit 3", "sleep 60"] {
+        assert_eq!(run(script), failed, "{script}");
+    }
+    // With a reader that works, what it finds counts.
+    assert_eq!(run(&format!("exec '{HELPER}' \"$@\"")), [true; 9]);
+}
+
+#[test]
+fn a_document_behind_other_data_is_read_in_git_and_not_on_stdin() {
+    warm_up();
+    use_helper_at(Path::new(HELPER));
+    let cache = tempfile::tempdir().unwrap();
+    let mut g =
+        RiskGrep::with_cache_dir(Config::default(), None, Some(cache.path().into())).unwrap();
+    let (_, text) = texts_with_a_header().remove(1);
+    let t = g.scan_bytes("<stdin>", &text).targets.remove(0);
+    assert_eq!((&t.status, with_key(&t).len()), (&TargetStatus::Scanned, 1));
+    let t = g.scan_blob("a.py", b"1", &text, None);
+    assert_eq!(
+        (&t.status, with_key(&t)),
+        (&TargetStatus::Scanned, vec![""])
+    );
+    for (i, doc) in behind(b"\0\n", &key(34)).iter().enumerate() {
+        let t = g.scan_bytes("<stdin>", doc).targets.remove(0);
+        let reason = "pdf not scanned on standard input".into();
+        assert_eq!(t.status, TargetStatus::Unscanned { reason });
+        let t = g.scan_blob("a.pdf", &[b'2', i as u8], doc, None);
+        assert_eq!(
+            (&t.status, with_key(&t)),
+            (&TargetStatus::Scanned, vec!["page/2"])
+        );
+    }
+}
+
 #[test]
 fn a_document_is_not_started_on_when_its_archive_is_at_a_limit() {
     warm_up();

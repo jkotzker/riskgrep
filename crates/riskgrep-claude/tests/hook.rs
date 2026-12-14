@@ -2475,6 +2475,37 @@ fn pdfs_are_read_whatever_is_slow_beside_them() {
 }
 
 #[test]
+fn a_pdf_behind_other_data_is_read_and_text_is_not_held_up_by_it() {
+    let reader = env!("CARGO_BIN_EXE_riskgrep-claude-pdf-reader");
+    output(&mut Command::new(reader));
+    let e = Env::new();
+    e.user_config("[claude_code]\ntime_budget_ms = 8000\n");
+    let pdf = synth::pdf(&["Cover", &aws_file()]);
+    let f = e.write("report.pdf", &[&b"stray line\n"[..], &pdf].concat());
+    let (d, reason) = e
+        .run_with(hook_exe(), "Read", json!({ "file_path": f }))
+        .decision();
+    assert_eq!(d, "deny", "{reason}");
+    assert!(reason.contains("report.pdf!/page/2"), "{reason}");
+
+    // Text that looks like one is scanned as ever, whatever its reader does.
+    let source = "PDF = '%PDF-1.4\\n1 0 obj << /Type /Catalog >> endobj'\n";
+    for script in ["kill -SEGV $$", "sleep 60"] {
+        let (_d, hook) = hook_with_reader(script);
+        let e = Env::new();
+        e.user_config("[claude_code]\ntime_budget_ms = 8000\n");
+        let clean = e.write("clean.py", source.as_bytes());
+        let key = e.write("key.py", format!("{source}{}", aws_file()).as_bytes());
+        let out = e.run_with(&hook, "Read", json!({ "file_path": clean }));
+        assert_eq!(out.stdout, "", "{script}");
+        let (d, reason) = e
+            .run_with(&hook, "Read", json!({ "file_path": key }))
+            .decision();
+        assert_eq!(d, "deny", "{script}: {reason}");
+    }
+}
+
+#[test]
 fn a_pdf_reader_that_fails_concerns_only_its_document() {
     for (script, why) in [
         ("kill -SEGV $$", "pdf reader crashed"),
