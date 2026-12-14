@@ -196,8 +196,8 @@ fn end_sentence(reason: &mut String) {
 /// Whether `riskgrep show` can be expected to mask `t`: text read as text
 /// (whole or in part; the command reads it whole), no evidence with
 /// structural facts, and at least one match located in the content (a file
-/// flagged by its name alone has nothing to mask), not only in a member of an
-/// archive behind the text, which the command does not open. This
+/// flagged by its name alone has nothing to mask), none in a member of an
+/// archive behind the text, whose stored bytes the command prints. This
 /// only selects candidates: the caller's `show` confirms the view.
 fn maskable(t: &TargetReport) -> bool {
     t.text
@@ -205,8 +205,8 @@ fn maskable(t: &TargetReport) -> bool {
             t.status,
             TargetStatus::Scanned | TargetStatus::Partial { .. }
         )
-        && t.evidence.iter().all(|e| e.shape.is_empty())
-        && (t.evidence.iter()).any(|e| e.member.is_none() && !e.locations.is_empty())
+        && (t.evidence.iter()).all(|e| e.shape.is_empty() && e.member.is_none())
+        && t.evidence.iter().any(|e| !e.locations.is_empty())
 }
 
 /// The sentence offering the masked view of the files among `files` that
@@ -1245,12 +1245,10 @@ mod tests {
     #[test]
     fn the_masked_view_covers_text_but_not_the_archive_behind_it() {
         let cfg = Config::default().claude_code;
-        let offered = |own: bool| {
-            let mut t = zip_target(&[("a.ini", 95.0)], TargetStatus::Scanned);
+        let offered = |members: &[(&str, f64)]| {
+            let mut t = zip_target(members, TargetStatus::Scanned);
             t.text = true;
-            if own {
-                t.evidence.push(ev("own", "secret", &[(3, 3)]));
-            }
+            t.evidence.push(ev("own", "secret", &[(3, 3)]));
             reason(decide_offering(
                 &report(vec![t]),
                 false,
@@ -1260,8 +1258,8 @@ mod tests {
             ))
             .contains("masked")
         };
-        assert!(offered(true));
-        assert!(!offered(false));
+        assert!(offered(&[]));
+        assert!(!offered(&[("a.ini", 95.0)]));
     }
 
     #[test]

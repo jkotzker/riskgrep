@@ -688,14 +688,14 @@ pub fn settle<S: Source + ?Sized>(
 const ZIP_END: usize = 22;
 const ZIP_HEADER: u64 = 46;
 
-/// The offset of the end record when a file ends as a zip archive does. The
+/// The end record when a file ends as a zip archive does. The
 /// record must be where tools look for one (within the longest comment of the
 /// end), and its directory must be there. Offsets count from the start of the
 /// file or of the archive, so the directory is looked for right before the end
 /// records, where encoders write it, and at the offset stated. The signature
 /// alone is four bytes that any binary can hold, and programs that read zip
 /// files do.
-pub(crate) fn zip_end<S: Source + ?Sized>(src: &S, size: u64) -> Option<u64> {
+pub(crate) fn zip_end<S: Source + ?Sized>(src: &S, size: u64) -> Option<ZipEnd> {
     let n = size.min(ZIP_END as u64 + u64::from(u16::MAX));
     if n < ZIP_END as u64 + ZIP_HEADER {
         return None;
@@ -708,11 +708,19 @@ pub(crate) fn zip_end<S: Source + ?Sized>(src: &S, size: u64) -> Option<u64> {
     let at = |i: usize| size - n + i as u64;
     (0..=tail.len() - ZIP_END)
         .rev()
-        .find(|&i| {
-            tail[i..].starts_with(b"PK\x05\x06")
-                && zip_directory_exists(src, &tail[i..i + ZIP_END], at(i))
-        })
-        .map(at)
+        .filter(|&i| tail[i..].starts_with(b"PK\x05\x06"))
+        .find_map(|i| zip_directory(src, &tail[i..i + ZIP_END], at(i)))
+}
+
+/// An end record that leads to a directory.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ZipEnd {
+    /// Offset of the record.
+    pub at: u64,
+    /// Offset of the directory.
+    pub directory: u64,
+    /// What the offsets in the archive count from.
+    pub base: u64,
 }
 
 /// The little-endian integer in the `n` bytes of `b` at `i`.
@@ -723,8 +731,8 @@ fn le(b: &[u8], i: usize, n: usize) -> u64 {
         .fold(0, |v, &x| (v << 8) | u64::from(x))
 }
 
-/// Whether the end record `end`, found at `at`, points at a directory.
-fn zip_directory_exists<S: Source + ?Sized>(src: &S, end: &[u8], at: u64) -> bool {
+/// The end record `end`, found at `at`, if it points at a directory.
+fn zip_directory<S: Source + ?Sized>(src: &S, end: &[u8], at: u64) -> Option<ZipEnd> {
     // Its first header, whole, within a directory of `len` bytes that ends
     // where the end records start or before.
     let is_directory = |start: u64, len: u64, stop: u64| {
@@ -736,31 +744,37 @@ fn zip_directory_exists<S: Source + ?Sized>(src: &S, end: &[u8], at: u64) -> boo
             })
     };
     let points = |len: u64, offset: u64, stop: u64| {
-        stop.checked_sub(len)
-            .is_some_and(|start| is_directory(start, len, stop))
-            || is_directory(offset, len, stop)
+        // Offsets count from the start of the file when the one stated is the
+        // directory's, or leads nowhere.
+        [stop.checked_sub(len), Some(offset)]
+            .into_iter()
+            .flatten()
+            .find(|&start| is_directory(start, len, stop))
+            .map(|directory| ZipEnd {
+                at,
+                directory,
+                base: directory.saturating_sub(offset),
+            })
     };
     let (len, offset) = (le(end, 12, 4), le(end, 16, 4));
-    if points(len, offset, at) {
-        return true;
+    if let Some(found) = points(len, offset, at) {
+        return Some(found);
     }
     // A zip64 end record, 56 bytes or more, and its locator, 20, may come
     // first, whether or not the end record leaves its own numbers to them.
-    let Some(locator) = at
+    let locator = at
         .checked_sub(20)
         .and_then(|l| src.range(l, 20).ok())
-        .filter(|l| l.starts_with(b"PK\x06\x07"))
-    else {
-        return false;
-    };
+        .filter(|l| l.starts_with(b"PK\x06\x07"))?;
     [at.checked_sub(76), Some(le(&locator, 8, 8))]
         .into_iter()
         .flatten()
-        .any(|r| {
-            src.range(r, 56).is_ok_and(|b| {
-                b.starts_with(b"PK\x06\x06")
-                    && (points(le(&b, 40, 8), le(&b, 48, 8), r) || points(len, offset, r))
-            })
+        .find_map(|r| {
+            let b = src.range(r, 56).ok()?;
+            if !b.starts_with(b"PK\x06\x06") {
+                return None;
+            }
+            points(le(&b, 40, 8), le(&b, 48, 8), r).or_else(|| points(len, offset, r))
         })
 }
 

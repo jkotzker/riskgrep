@@ -312,17 +312,11 @@ impl Extractor for Zip {
             true => None,
             false => zip_end(src, size),
         };
-        let comment = end.map(|end| comment_after(src, size, end));
-        let (found, size) = match end {
-            Some(end) => (
-                Found {
-                    src,
-                    end: Some(end),
-                },
-                end + END_LEN,
-            ),
-            None => (Found { src, end: None }, size),
+        let found = Found {
+            src,
+            end: end.map(|e| e.at),
         };
+        let size = end.map_or(size, |e| e.at + END_LEN);
         let left = Cell::new(DIRECTORY_MAX);
         let over = Cell::new(false);
         let open = |offset| {
@@ -342,8 +336,21 @@ impl Extractor for Zip {
         // record gives says where it begins); otherwise, and always for a
         // zip64 end record, it searches forward from the stated offset
         // through every byte before the end record.
-        let opened = open(zip::read::ArchiveOffset::Known(0))
-            .or_else(|_| open(zip::read::ArchiveOffset::Detect));
+        //
+        // An archive found by its end record is opened where that record leads
+        // first: left to look, the crate can take an earlier archive in the
+        // file.
+        let lead = end
+            .and_then(|e| Some((e, open(zip::read::ArchiveOffset::Known(e.base)).ok()?)))
+            .filter(|(e, z)| z.central_directory_start() == e.directory);
+        let (led, opened) = match lead {
+            Some((e, z)) => (Some(e.at), Ok(z)),
+            None => (
+                None,
+                open(zip::read::ArchiveOffset::Known(0))
+                    .or_else(|_| open(zip::read::ArchiveOffset::Detect)),
+            ),
+        };
         let mut zip = match opened {
             Ok(z) if !over.get() => z,
             _ if over.get() => {
@@ -362,12 +369,12 @@ impl Extractor for Zip {
                 "zip end record states no entries, but a directory is there".into(),
             ));
         }
-        let comment = comment.unwrap_or_else(|| zip.comment().to_vec());
-        // The archive, its comment included.
-        let size = match end {
-            Some(_) => size + comment.len() as u64,
-            None => size,
+        let comment = match led {
+            Some(at) => comment_after(src, file, at),
+            None => zip.comment().to_vec(),
         };
+        // The archive, its comment included.
+        let size = led.map_or(file, |at| at + END_LEN + comment.len() as u64);
         // Headers are read up front for the coverage check; past the
         // deadline the walk stops at its first member anyway, so the check
         // is skipped rather than allowed to overrun.

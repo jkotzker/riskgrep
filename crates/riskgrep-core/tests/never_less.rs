@@ -118,10 +118,11 @@ fn le32(v: usize) -> [u8; 4] {
 }
 
 /// A zip written part by part, so that a layout can hold what no encoder
-/// writes. Every member is stored, and offsets count from the start of the
-/// archive.
+/// writes. Every member is stored, and offsets count from `base` bytes ahead
+/// of the archive.
 #[derive(Default, Clone)]
 struct Zip {
+    base: usize,
     /// Ahead of the directory, after the last member.
     gap: Vec<u8>,
     /// An extra field of the first directory header.
@@ -164,7 +165,7 @@ impl Zip {
             dir.extend(&common);
             dir.extend(le16(extra.len()));
             dir.extend([0; 10]);
-            dir.extend(le32(at));
+            dir.extend(le32(self.base + at));
             dir.extend(name.as_bytes());
             dir.extend(extra);
         }
@@ -177,7 +178,7 @@ impl Zip {
             out.extend(b"PK\x06\x06");
             out.extend(44u64.to_le_bytes());
             out.extend([45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-            for v in [n, n, dir.len(), start] {
+            for v in [n, n, dir.len(), self.base + start] {
                 out.extend((v as u64).to_le_bytes());
             }
             out.extend(b"PK\x06\x07\0\0\0\0");
@@ -188,7 +189,7 @@ impl Zip {
         out.extend(le16(self.counts.unwrap_or(n)));
         out.extend(le16(self.counts.unwrap_or(n)));
         out.extend(le32(dir.len()));
-        out.extend(le32(start));
+        out.extend(le32(self.base + start));
         out.extend(le16(self.comment.len()));
         out.extend(&self.comment);
         out
@@ -594,7 +595,12 @@ fn archives_behind_a_binary_stub_are_found_in_every_layout() {
             .build(&secret_member()),
         ),
     ];
-    for (what, zip) in cases {
+    let adjusted = Zip {
+        base: stub.len(),
+        ..z.clone()
+    };
+    let two = [&adjusted.build(&plain())[..], &z.build(&secret_member())].concat();
+    for (what, zip) in cases.into_iter().chain([("after another", two)]) {
         let t = scan("setup.bin", &[&stub[..], &zip].concat());
         assert!(secret(&t) >= 95.0, "{what}: {:?}", t.status);
     }
