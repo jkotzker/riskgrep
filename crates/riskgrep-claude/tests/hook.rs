@@ -1334,6 +1334,12 @@ fn a_password_export_is_not_offered_the_masked_view() {
         reason.contains("with every match masked")
     };
     assert!(offered("config.env", aws_file().as_bytes()));
+    // A named group of credentials beside the key.
+    let value: String = (0..20u8)
+        .map(|i| format!("{}{}", char::from(b'k' + i % 7), i * 7 % 10))
+        .collect();
+    let group = format!("{}credentials:\n  a: {value}\n", aws_file());
+    assert!(!offered("group.yaml", group.as_bytes()));
     assert!(!offered(
         "vault.csv",
         &synth::credential_file("lastpass_csv", 1)

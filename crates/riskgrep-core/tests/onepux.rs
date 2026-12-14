@@ -206,7 +206,7 @@ fn show_refuses_an_export_whose_passwords_it_cannot_mask() {
     assert_ne!(mixed, login);
     // A login export is located by its header alone; the other rule locates
     // nothing.
-    let by_login = "rule onepassword_json_export does not locate every secret";
+    let by_login = "rule onepassword_json_export matched this file but cannot locate";
     let by_values = "rule onepassword_export_values matched the content without a location";
     for (export, why) in [
         (data("onepassword_json"), by_login),

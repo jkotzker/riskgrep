@@ -1311,9 +1311,21 @@ fn show_refuses_a_password_export_and_prints_nothing() {
         .code(2)
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains(
-            "rule lastpass_csv_export does not locate every secret",
+            "rule lastpass_csv_export matched this file but cannot locate everything sensitive",
         ))
         .stderr(predicate::str::contains(password).not());
+}
+
+#[test]
+fn show_help_names_the_files_whose_secrets_are_not_all_located() {
+    let dir = tempfile::tempdir().unwrap();
+    riskgrep(dir.path())
+        .args(["show", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "cannot locate everything sensitive",
+        ));
 }
 
 #[test]

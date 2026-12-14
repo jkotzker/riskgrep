@@ -62,7 +62,10 @@ fn refusal(name: &str, text: &str) -> String {
 }
 
 fn unmaskable(rule: &str) -> String {
-    format!("rule {rule} does not locate every secret in what it matches")
+    format!(
+        "rule {rule} matched this file but cannot locate everything sensitive in it, so a \
+         masked view could print some; open the file in your own editor if you need it"
+    )
 }
 
 /// One file per format, holding `@` as its password or other private value.
@@ -184,37 +187,6 @@ fn another_secret_in_the_file_does_not_unlock_it() {
     assert_eq!(refusal(name, &text), unmaskable(rule));
 }
 
-/// `text` written as `name` is shown, with none of `values` in the view.
-fn assert_masked(name: &str, text: &str, values: &[String]) {
-    let dir = tempfile::tempdir().unwrap();
-    let p = dir.path().join(name);
-    fs::write(&p, text).unwrap();
-    let shown = show_file(
-        &ShowConfig::default(),
-        &p,
-        &ShowOptions::default(),
-        Some(cache()),
-    );
-    let Ok(Shown::Masked { text: view, .. }) = shown else {
-        panic!("{name}: not shown: {:?}", shown.err().map(|r| r.reason));
-    };
-    let view = String::from_utf8(view).unwrap();
-    let left = values.iter().filter(|v| view.contains(v.as_str())).count();
-    assert_eq!(left, 0, "{name}: values in the view");
-}
-
-fn partly_read(rule: &str) -> String {
-    format!("rule {rule} does not read the whole of a group in this file")
-}
-
-const YAML: &str = "yaml_credential_mapping_member";
-const JSON: &str = "json_credential_object_member";
-const K8S: &str = "kubernetes_secret_yaml";
-
-fn secrets(n: u64) -> Vec<String> {
-    (1..=n).map(secret).collect()
-}
-
 /// `name:` over one indented member per value.
 fn mapping(name: &str, values: &[String]) -> String {
     let body: String = (values.iter().enumerate())
@@ -223,243 +195,64 @@ fn mapping(name: &str, values: &[String]) -> String {
     format!("{name}:\n{body}")
 }
 
-/// The YAML rule reads 30 lines under a key and the member line after them.
+/// A group a credential rule matches is not shown, whatever its size: the
+/// rule reads a bounded part of it, in the layouts it has patterns for.
 #[test]
-fn a_yaml_mapping_is_shown_up_to_what_the_rule_reads() {
-    let v = secrets(31);
-    assert_masked("a.yaml", &mapping("securityKeys", &v), &v);
-    let v = secrets(32);
-    assert_eq!(
-        refusal("a.yaml", &mapping("securityKeys", &v)),
-        partly_read(YAML)
-    );
-}
-
-#[test]
-fn every_yaml_mapping_of_a_file_is_checked() {
-    let v = secrets(40);
-    let two = format!(
-        "{}other: 1\n{}",
-        mapping("secrets", &v[..3]),
-        mapping("tokens_of.api_tokens", &v[3..6])
-    );
-    assert_masked("two.yaml", &two, &v[..6]);
-    let long_second = format!(
-        "{}{}",
-        mapping("secrets", &v[..3]),
-        mapping("securityKeys", &v[3..])
-    );
-    assert_eq!(refusal("long.yaml", &long_second), partly_read(YAML));
-    let nested = format!(
-        "secrets:\n  a: {}\n  inner:\n    b: {}\n    # note\n\n    c: {}\nplain: 1\n",
-        v[0], v[1], v[2]
-    );
-    assert_masked("nested.yaml", &nested, &v[..3]);
-    // A comment at the margin ends what the rule reads, not the mapping; an
-    // indentation it has no pattern for is not read at all.
-    for (name, text) in [
+fn a_named_group_of_credentials_is_not_shown() {
+    let v: Vec<String> = (1..=40).map(secret).collect();
+    for (name, rule, text) in [
+        (
+            "one.yaml",
+            "yaml_credential_mapping_member",
+            mapping("credentials", &v[..1]),
+        ),
+        (
+            "forty.yaml",
+            "yaml_credential_mapping_member",
+            mapping("secrets", &v),
+        ),
         (
             "comment.yaml",
-            format!("secrets:\n  a: {}\n# note\n  b: {}\n", v[0], v[1]),
+            "yaml_credential_mapping_member",
+            mapping("secrets: # public", &v),
         ),
         (
-            "deep.yaml",
-            format!(
-                "{}x:\n        secrets:\n          b: {}\n",
-                mapping("secrets", &v[..1]),
-                v[1]
-            ),
+            "one.json",
+            "json_credential_object_member",
+            format!("{{\"secrets\": {{\"a\": \"{}\"}}}}\n", v[0]),
         ),
         (
-            "invisible.yaml",
-            format!(
-                "secrets:\n  a: {}\n# note\n  b: {}\u{ad}{}\n",
-                v[0],
-                &v[1][..20],
-                &v[1][20..]
-            ),
+            "manifest.yaml",
+            "kubernetes_secret_yaml",
+            format!("apiVersion: v1\nkind: Secret\ndata:\n  a: {}\n", v[0]),
         ),
     ] {
-        assert_eq!(refusal(name, &text), partly_read(YAML), "{name}");
+        assert_eq!(refusal(name, &text), unmaskable(rule), "{name}");
     }
 }
 
-/// A value in a layout the rule has no pattern for is part of the group all
-/// the same.
+/// A `password:` field is one value, which its rules locate.
 #[test]
-fn a_value_in_a_layout_the_rule_does_not_read_is_never_shown() {
-    let v = secrets(2);
-    let (a, b) = (&v[0], &v[1]);
-    for (name, text) in [
-        (
-            "block.yaml",
-            format!("secrets:\n  a: {a}\n  b: |\n    {b}\n"),
-        ),
-        ("below.yaml", format!("secrets:\n  a: {a}\n  b:\n    {b}\n")),
-        (
-            "list.yaml",
-            format!("secrets:\n  a: {a}\n  b:\n    - {b}\n"),
-        ),
-        (
-            "column.yaml",
-            format!("secrets:\n- k: {a}\nsecret_key = \"{b}\"\n"),
-        ),
-        (
-            "quoted.yaml",
-            format!("secrets:\n  a: {a}\n  \"b c\": {b}\n"),
-        ),
-        ("flow.yaml", format!("secrets:\n  a: {a}\n  b: [x, {b}]\n")),
-    ] {
-        assert_eq!(refusal(name, &text), partly_read(YAML), "{name}");
-    }
-    for (name, text) in [
-        (
-            "array.json",
-            format!("{{\"secrets\": {{\"a\": \"{a}\", \"b\": [\"{b}\"]}}}}\n"),
-        ),
-        (
-            "second.json",
-            format!("{{\"secrets\": {{\"a\": \"{a}\", \"b\": [1, \"{b}\", 2]}}}}\n"),
-        ),
-    ] {
-        assert_eq!(refusal(name, &text), partly_read(JSON), "{name}");
-    }
-    // Longer than the 200 characters the rules read a value to.
-    let long = b.repeat(6);
-    assert_eq!(
-        refusal("long.yaml", &format!("secrets:\n  a: {a}\n  b: {long}\n")),
-        partly_read(YAML)
-    );
-    let json = format!("{{\"secrets\": {{\"a\": \"{a}\", \"b\": \"{long}\"}}}}\n");
-    assert_eq!(refusal("long.json", &json), partly_read(JSON));
-    // Public names, references, and short values are not the rules' secrets.
-    let plain = format!(
-        "secrets:\n  a: {a}\n  refs:\n    - db-password\n    - name: regcred\n\
-         publicSigningKeys:\n  - {b}\n"
-    );
-    assert_masked("plain.yaml", &plain, &v[..1]);
-}
-
-/// `{"securityKeys": {..}}` whose second member's name starts `at` bytes after
-/// the object opens.
-fn object_with_member_at(at: usize, v: &[String]) -> String {
-    let first = format!("\"a\": \"{}\", \"note\": \"", v[0]);
-    let filler = "x".repeat(at - first.len() - "\", ".len());
-    format!(
-        "{{\"securityKeys\": {{{first}{filler}\", \"b\": \"{}\"}}}}\n",
-        v[1]
+fn a_config_with_a_password_field_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("app.yaml");
+    let password = secret(7);
+    fs::write(
+        &p,
+        format!("database:\n  host: db\n  password: {password}\n"),
     )
-}
-
-/// The JSON rule reads 2,000 bytes of an object before its last member.
-/// Masking the first value, 40 bytes, with a marker of 10 brings a member 30
-/// bytes past that within reach of the rescan.
-#[test]
-fn a_json_object_is_shown_up_to_what_the_rule_reads() {
-    let v = secrets(2);
-    for at in [2000, 2030] {
-        assert_masked("a.json", &object_with_member_at(at, &v), &v);
-    }
-    assert_eq!(
-        refusal("a.json", &object_with_member_at(2031, &v)),
-        partly_read(JSON)
+    .unwrap();
+    let shown = show_file(
+        &ShowConfig::default(),
+        &p,
+        &ShowOptions::default(),
+        Some(cache()),
     );
-}
-
-#[test]
-fn every_json_object_of_a_file_is_checked() {
-    let v = secrets(4);
-    let two = format!(
-        "{{\"secrets\": {{\"a\": \"{}\"}}, \"x\": {{\"apiKeys\": {{\"b\": \"{}\"}}}}}}\n",
-        v[0], v[1]
-    );
-    assert_masked("two.json", &two, &v[..2]);
-    for (name, text) in [
-        (
-            "nested.json",
-            format!(
-                "{{\"secrets\": {{\"a\": \"{}\", \"in\": {{\"b\": \"{}\"}}, \"c\": \"{}\"}}}}\n",
-                v[0], v[1], v[2]
-            ),
-        ),
-        (
-            "comment.json",
-            format!(
-                "{{\"secrets\": {{\"a\": \"{}\", // not }} the end\n \"b\": \"{}\"}}}}\n",
-                v[0], v[1]
-            ),
-        ),
-        (
-            "brace.json",
-            format!(
-                "{{\"secrets\": {{\"a\": \"{}\", \"n\": \"}}\", \"b\": \"{}\"}}}}\n",
-                v[0], v[1]
-            ),
-        ),
-    ] {
-        assert_eq!(refusal(name, &text), partly_read(JSON), "{name}");
-    }
-}
-
-/// Each unclosed object runs to the end of the file, so walking them all
-/// would take time quadratic in its length.
-#[test]
-fn a_file_of_unclosed_objects_is_refused_at_once() {
-    let text = format!(
-        "a = \"{}\"\n{}",
-        synth::fake_secret("aws_access_key", 1),
-        "\"secrets\": {\n".repeat(100_000)
-    );
-    let start = std::time::Instant::now();
-    assert_eq!(refusal("a.txt", &text), partly_read(JSON));
-    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
-}
-
-fn manifest(data: &str) -> String {
-    format!("apiVersion: v1\nkind: Secret\nmetadata:\n  name: a\ndata:\n{data}")
-}
-
-#[test]
-fn a_kubernetes_secret_is_shown_when_every_entry_is_masked() {
-    let v = secrets(3);
-    let near = manifest(&format!("  a: {}\n  b: {}\n  c: \"\"\n", v[0], v[1]));
-    assert_masked("secret.yaml", &near, &v[..2]);
-    // A ConfigMap's data beside the manifest is not the Secret's.
-    let beside = format!(
-        "{}---\nkind: ConfigMap\ndata:\n  mode: {}\n",
-        manifest(&format!("  a: {}\n", v[0])),
-        v[2]
-    );
-    assert_masked("beside.yaml", &beside, &v[..1]);
-}
-
-#[test]
-fn a_kubernetes_secret_with_an_unread_entry_is_refused() {
-    let v = secrets(2);
-    let note = "note ".repeat(30);
-    for (name, text) in [
-        (
-            "gap.yaml",
-            manifest(&format!("  a: {}\n  # {note}\n  b: {}\n", v[0], v[1])),
-        ),
-        (
-            "short.yaml",
-            manifest(&format!(
-                "  a: {}\n  s: eA==\n  # {note}\n  b: {}\n",
-                v[0], v[1]
-            )),
-        ),
-        (
-            "wrapped.yaml",
-            manifest(&format!("  a: |\n    {}\n    {}\n", v[0], v[1])),
-        ),
-        (
-            "plain.yaml",
-            manifest(&format!("  a: {}\nstringData:\n  b: {}\n", v[0], v[1])),
-        ),
-    ] {
-        assert_eq!(refusal(name, &text), partly_read(K8S), "{name}");
-    }
+    let Ok(Shown::Masked { text, .. }) = shown else {
+        panic!("not shown: {:?}", shown.err().map(|r| r.reason));
+    };
+    let view = String::from_utf8(text).unwrap();
+    assert!(view.contains("host: db") && !view.contains(&password));
 }
 
 /// A code of another shape in a recognised list is not located.
@@ -479,10 +272,10 @@ fn a_list_of_recovery_codes_is_not_shown() {
     );
 }
 
-/// `unmaskable` and `show_group` are read by `show` alone: a scan reports the
-/// same findings and scores, and a baseline made without them still holds.
+/// `unmaskable` is read by `show` alone: a scan reports the same findings,
+/// digests, and scores with it and without it.
 #[test]
-fn the_show_keys_change_neither_findings_nor_baselines() {
+fn the_unmaskable_mark_changes_neither_findings_nor_scores() {
     let rules = |keys: &str| {
         let dir = tempfile::tempdir().unwrap();
         let set = dir.path().join("t");
@@ -515,20 +308,17 @@ fn the_show_keys_change_neither_findings_nor_baselines() {
         let mut rg = RiskGrep::with_cache_dir(cfg, None, Some(cache())).unwrap();
         rg.scan_paths(std::slice::from_ref(&file)).targets.remove(0)
     };
-    let plain = scan("");
-    for keys in ["unmaskable = true", "show_group = \"yaml_mapping\""] {
-        let marked = scan(keys);
-        assert!(!marked.evidence.is_empty());
-        assert_eq!(marked.scores, plain.scores, "{keys}");
-        assert_eq!(marked.evidence, plain.evidence, "{keys}");
-        // A baseline holds a fingerprint of these digests and nothing else.
-        let digests = |t: &riskgrep_core::TargetReport| t.evidence[0].fingerprints.clone();
-        assert!(!digests(&plain).is_empty());
-        assert_eq!(digests(&marked), digests(&plain), "{keys}");
-    }
+    let (plain, marked) = (scan(""), scan("unmaskable = true"));
+    assert!(!marked.evidence.is_empty());
+    assert_eq!(marked.scores, plain.scores);
+    assert_eq!(marked.evidence, plain.evidence);
+    // A baseline holds a fingerprint of these digests and nothing else.
+    let digests = |t: &riskgrep_core::TargetReport| t.evidence[0].fingerprints.clone();
+    assert!(!digests(&plain).is_empty());
+    assert_eq!(digests(&marked), digests(&plain));
 }
 
-/// Rules that are neither `line_complete`, `unmaskable`, nor `show_group`, each with why the
+/// Rules that are neither `line_complete` nor `unmaskable`, each with why the
 /// view of a file it matches is safe. A new rule fails the test below until
 /// it is marked or listed here.
 const LOCATES_ITS_SECRETS: &[(&str, &str)] = &[
@@ -615,8 +405,7 @@ fn every_rule_says_whether_its_locations_cover_its_secrets() {
                     rule = name.take(1).map(str::to_string).next();
                     covered = false;
                 }
-                covered |= matches!(line.trim(), "line_complete = true" | "unmaskable = true")
-                    || line.trim().starts_with("show_group = ");
+                covered |= matches!(line.trim(), "line_complete = true" | "unmaskable = true");
                 if line == "}" {
                     if let Some(name) = rule.take() {
                         marked.insert(name, covered);

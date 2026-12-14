@@ -123,24 +123,6 @@ pub struct RuleMeta {
     /// values), so [`crate::show`] refuses a file the rule matches.
     #[serde(default)]
     pub unmaskable: bool,
-    /// Meta `show_group`: the rule reads a group of values through a bounded
-    /// window, so [`crate::show`] refuses a file whose masked text still
-    /// holds a value of a whole group.
-    #[serde(default)]
-    pub show_group: Option<ShowGroup>,
-}
-
-/// How the groups of a rule with meta `show_group` are laid out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShowGroup {
-    /// A mapping under a credential name (`yaml_mapping`).
-    YamlMapping,
-    /// An object under a credential name (`json_object`).
-    JsonObject,
-    /// The `data` and `stringData` of a Kubernetes `Secret`
-    /// (`kubernetes_secret`).
-    KubernetesSecret,
 }
 
 struct Raw<'a> {
@@ -275,14 +257,6 @@ impl RuleMeta {
             }
         }
 
-        let show_group = match raw.string("show_group")?.as_deref() {
-            None => None,
-            Some("yaml_mapping") => Some(ShowGroup::YamlMapping),
-            Some("json_object") => Some(ShowGroup::JsonObject),
-            Some("kubernetes_secret") => Some(ShowGroup::KubernetesSecret),
-            Some(other) => return Err(raw.err(format_args!("unknown `show_group` `{other}`"))),
-        };
-
         let mut post = Vec::new();
         if let Some(list) = raw.string("post")? {
             for name in list.split(',').map(str::trim) {
@@ -307,7 +281,6 @@ impl RuleMeta {
             path_allowlist: raw.boolean("path_allowlist")?.unwrap_or(false),
             low_entropy: raw.boolean("low_entropy")?.unwrap_or(false),
             unmaskable: raw.boolean("unmaskable")?.unwrap_or(false),
-            show_group,
         })
     }
 

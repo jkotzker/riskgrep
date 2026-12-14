@@ -12,7 +12,7 @@ use crate::clock;
 use crate::config::{self, Config};
 use crate::container::{self, Cause, Extracted, Extractor, Late, Unread};
 use crate::engine::{Engine, Scan, ScanError};
-use crate::meta::{RuleMeta, ShowGroup};
+use crate::meta::RuleMeta;
 use crate::model::{
     Category, ContainerReport, Evidence, MemberReport, Report, TargetReport, TargetStatus,
 };
@@ -1496,31 +1496,6 @@ impl RiskGrep {
                 .is_some_and(|m| m.unmaskable),
             _ => false,
         }
-    }
-
-    /// The rules with meta `show_group`, by key, and how each lays its
-    /// groups out.
-    pub(crate) fn show_groups(&self) -> Vec<(String, ShowGroup)> {
-        let MetaState::Loaded(sm) = &self.meta else {
-            return Vec::new();
-        };
-        let mut rules: Vec<(String, ShowGroup)> = (sm.meta.iter())
-            .filter_map(|(k, m)| Some((k.clone(), m.show_group?)))
-            .collect();
-        rules.sort_by(|a, b| a.0.cmp(&b.0));
-        rules
-    }
-
-    /// [`Engine::keeps_value`] by this scanner's rules.
-    pub(crate) fn keeps_value(
-        &self,
-        key: &str,
-        content: &[u8],
-        range: std::ops::Range<usize>,
-        split: bool,
-    ) -> bool {
-        self.engine()
-            .is_none_or(|e| e.keeps_value(key, content, range, split))
     }
 
     /// Every rule that scores in this scanner, keyed `namespace:rule` (the

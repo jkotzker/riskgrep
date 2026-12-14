@@ -39,10 +39,10 @@ const FAMILIES: &[(&str, &str, u32)] = &[
     ("generic-api-key", "credential_assignment", 80),
 ];
 
-/// Rules that read a group of values through a bounded window, with the
-/// group's layout (rule meta `show_group`): one match of
+/// Rules that locate only some of the values they match, so `riskgrep show`
+/// refuses a file they match (rule meta `unmaskable`): one match of
 /// `kubernetes-secret-yaml` names one entry of a `data` mapping.
-const SHOW_GROUPS: &[(&str, &str)] = &[("kubernetes-secret-yaml", "kubernetes_secret")];
+const UNMASKABLE: &[&str] = &["kubernetes-secret-yaml"];
 
 /// A local change to one upstream rule: its regex has `find` replaced by
 /// `replace` (exactly once; an upstream regex without `find` is an error, so
@@ -1147,8 +1147,8 @@ fn generate(config: &[u8], tag: &str) -> Result<Generated, String> {
                 meta.push(format!("family = {}", yara_str(fam)));
                 meta.push(format!("family_cap = {cap}"));
             }
-            if let Some((_, group)) = SHOW_GROUPS.iter().find(|(id, _)| *id == r.id) {
-                meta.push(format!("show_group = {}", yara_str(group)));
+            if UNMASKABLE.contains(&r.id.as_str()) {
+                meta.push("unmaskable = true".into());
             }
             let mut strings: Vec<String> = Vec::new();
             if let Some(re) = emitted {
@@ -1371,16 +1371,16 @@ fn upstream_md(
     )
     .unwrap();
 
-    let grouped: Vec<String> = SHOW_GROUPS
+    let unmaskable: Vec<String> = UNMASKABLE
         .iter()
-        .filter(|(id, _)| cfg.rules.iter().any(|r| r.id == *id))
-        .map(|(id, group)| format!("`{id}` (`{group}`)"))
+        .filter(|id| cfg.rules.iter().any(|r| r.id == **id))
+        .map(|id| format!("`{id}`"))
         .collect();
-    if !grouped.is_empty() {
+    if !unmaskable.is_empty() {
         writeln!(
             s,
-            "Marked `show_group`, because a match names only some of the values of a group, so `riskgrep show` refuses a file in which a value of a whole group would stay unmasked: {}.\n",
-            grouped.join(", ")
+            "Marked `unmaskable = true`, because a match names only some of the values it covers, so `riskgrep show` refuses a file the rule matches: {}.\n",
+            unmaskable.join(", ")
         )
         .unwrap();
     }

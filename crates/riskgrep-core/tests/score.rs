@@ -127,7 +127,6 @@ fn score_target_uses_meta_weights_and_tiers() {
         line_complete: false,
         low_entropy: false,
         unmaskable: false,
-        show_group: None,
         path_allowlist: false,
     };
     let meta = HashMap::from([
@@ -180,7 +179,6 @@ fn container_scores_merge_member_evidence_by_rule() {
         line_complete: false,
         low_entropy: false,
         unmaskable: false,
-        show_group: None,
         path_allowlist: false,
     };
     let meta = HashMap::from([
