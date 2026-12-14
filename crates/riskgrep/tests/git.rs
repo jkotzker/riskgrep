@@ -816,11 +816,49 @@ fn a_file_read_in_part_follows_on_partial() {
             .stderr(predicate::str::contains("could not").not())
             .stderr(predicate::str::contains(
                 "To accept every target read in part",
-            ));
+            ))
+            .stderr(predicate::str::contains("time_budget_ms").not());
         r.write(
             ".riskgrep.toml",
             format!("{}[git]\non_partial = \"allow\"\n", synth::PART_LIMITS),
         );
+        r.pre_commit().assert().code(0);
+    }
+}
+
+/// More time reads such a file whole and loses nothing, while `on_partial`
+/// would let a key added to it pass, so the budget is named first.
+#[test]
+fn a_file_out_of_time_is_told_to_raise_the_budget_before_on_partial() {
+    let keys: String = (0..1500)
+        .map(|i| synth::fake_secret("generic_api_key_assignment", i) + "\n")
+        .collect();
+    for (text, not_read) in [
+        (
+            keys,
+            "partial (matches not all checked (limits.time_budget_ms))",
+        ),
+        ("a \u{2014} b\n".to_string(), "not scanned: timeout)"),
+    ] {
+        let r = Repo::new();
+        r.write("data.txt", &text);
+        r.stage("data.txt");
+        r.git(&["commit", "-q", "--no-verify", "-m", "data"]);
+        r.write("data.txt", text + "one harmless line\n");
+        r.stage("data.txt");
+
+        r.write(".riskgrep.toml", "[limits]\ntime_budget_ms = 1\n");
+        let out = r.pre_commit().assert().code(1).get_output().stderr.clone();
+        let err = String::from_utf8(out).unwrap();
+        assert!(err.contains(not_read), "{err}");
+        let raise = "raise time_budget_ms (now 1) under [limits] in .riskgrep.toml";
+        let accept = "findings can then be missed: set on_partial = \"allow\" under [git]";
+        let (raise, accept) = (err.find(raise), err.find(accept));
+        assert!(raise.is_some() && accept.is_some(), "{err}");
+        assert!(raise < accept, "{err}");
+
+        // The advice holds: with more time the same commit passes.
+        r.write(".riskgrep.toml", "[limits]\ntime_budget_ms = 600000\n");
         r.pre_commit().assert().code(0);
     }
 }
