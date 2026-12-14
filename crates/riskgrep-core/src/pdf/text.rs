@@ -16,7 +16,7 @@
 //! hayro skips what it cannot read and says nothing, so this module looks for
 //! that itself ([`super::flag`]).
 
-use super::cover::Cover;
+use super::cover::{Cover, Images};
 use super::helper::{Answer, Document, PageText};
 use super::{content, flag, Refusal, UNMAPPED_MAX_PERCENT};
 use hayro_interpret::font::{Glyph, GlyphRun, PositionedGlyph};
@@ -110,8 +110,8 @@ struct Reader<'a> {
     cache: InterpreterCache<'a>,
     /// Streams known to draw no text and nothing else that could.
     blank: HashSet<ObjectIdentifier>,
-    /// What the images of a form cover, in its own space.
-    images: HashMap<ObjectIdentifier, Cover>,
+    /// The images of a form.
+    images: HashMap<ObjectIdentifier, Images>,
     /// Type 3 fonts whose glyphs were read. Text in a glyph is given to the
     /// first page with the font.
     fonts: HashSet<ObjectIdentifier>,
@@ -248,10 +248,23 @@ struct Active {
     found: Found,
     /// Whether nothing it draws was left out for being drawn by itself.
     whole: bool,
-    /// What its images cover, in its own space, and the way there from the
-    /// page's.
-    images: Cover,
+    /// Its images, if it is a form, and the way to its space from the page's.
+    images: Images,
     within: Affine,
+}
+
+impl Active {
+    /// It draws `images`, which count for the page at once if it is the page.
+    fn draw(&mut self, images: &[Rect], state: &State<'_>, page: &mut Cover) {
+        let matrix = self.within * state.matrix;
+        for image in images {
+            let seen = matrix.transform_rect_bbox(*image).intersect(state.clip);
+            match self.key {
+                None => page.add(seen),
+                Some(_) => self.images.add(seen),
+            }
+        }
+    }
 }
 
 /// The matrix a stream is drawn with, exactly: however small the page is
@@ -275,8 +288,7 @@ struct Reading<'a, 'r> {
     xref: &'a XRef,
     layer: Layer,
     flags: u8,
-    /// What of the page is shown.
-    page: Rect,
+    cover: Cover,
     /// What is being read, the innermost last.
     active: Vec<Active>,
     read: HashMap<ObjectIdentifier, Found>,
@@ -304,12 +316,16 @@ impl<'a> Reader<'a> {
     fn page(&mut self, page: &Page<'a>, max: usize) -> PageText {
         #[cfg(test)]
         tests::before_page();
+        let shown = rect(page.intersected_crop_box());
         let mut run = Reading {
             reader: self,
             xref: page.xref(),
             layer: Layer::new(max),
             flags: 0,
-            page: A4,
+            cover: Cover::new(match shown.is_zero_area() {
+                true => A4,
+                false => shown,
+            }),
             active: Vec::new(),
             read: HashMap::new(),
             keys: HashSet::new(),
@@ -331,20 +347,15 @@ impl<'a> Reader<'a> {
         });
         let (data, flags) = content::of_page(page);
         run.flags |= flags;
-        let shown = rect(page.intersected_crop_box());
-        run.page = match shown.width() > 0.0 && shown.height() > 0.0 {
-            true => shown,
-            false => A4,
-        };
         let whole = Active {
             key: None,
             place: [0; 6],
             found: Found::default(),
             whole: true,
-            images: Cover::new(run.page),
+            images: Images::default(),
             within: Affine::IDENTITY,
         };
-        let (_, whole) = run.stream(whole, data, State::default(), &scope);
+        run.stream(whole, data, State::default(), &scope);
         let (mut values, mut written) = (Vec::new(), false);
         for annotation in content::annotations(page) {
             for stream in content::appearances(&annotation) {
@@ -364,7 +375,7 @@ impl<'a> Reader<'a> {
         if run.missing.load(Relaxed) {
             run.flags |= flag::MISSING;
         }
-        let (mut layer, flags) = (run.layer, run.flags);
+        let (mut layer, flags, cover) = (run.layer, run.flags, run.cover);
         // Where a link leads is not what the page says.
         let no_text = !written && layer.text.trim().is_empty();
         // What was typed into a field or written in a note is mostly drawn too.
@@ -383,7 +394,7 @@ impl<'a> Reader<'a> {
         if layer.unmapped * 100 > layer.glyphs * UNMAPPED_MAX_PERCENT {
             out.flags |= flag::UNMAPPED;
         }
-        if out.flags == 0 && no_text && whole.images.percent() >= IMAGES_MIN_PERCENT {
+        if out.flags == 0 && no_text && cover.percent() >= IMAGES_MIN_PERCENT {
             out.flags = flag::IMAGES;
         }
         out
@@ -452,25 +463,19 @@ impl<'a> Reading<'a, '_> {
         let own = self.resources(dict, self.active.len() + 1);
         let scope = own.as_ref().unwrap_or(outer);
         let within = state.matrix.inverse();
-        let bounds = dict.get::<Bounds>(b"BBox").map_or(EVERYWHERE, rect);
-        // Some forms give bounds far larger than a page.
-        let page = within.transform_rect_bbox(self.page);
-        let near = page.inflate(page.width(), page.height());
         let active = Active {
             key: Some(full),
             place,
             found: Found::default(),
             whole: true,
-            images: Cover::new(bounds.intersect(near)),
+            images: Images::default(),
             within,
         };
         let drawn = state.clone();
-        state.clip = bounds;
+        state.clip = dict.get::<Bounds>(b"BBox").map_or(EVERYWHERE, rect);
         let (blank, active) = self.stream(active, data, state, scope);
-        if !active.images.is_empty() {
-            self.reader.images.insert(id, active.images);
-            self.images_of(id, &drawn);
-        }
+        self.reader.images.insert(id, active.images);
+        self.images_of(id, &drawn);
         // One that uses names of its caller may find others on another page.
         if blank && flags == 0 && !active.found.names {
             self.reader.blank.insert(id);
@@ -486,17 +491,18 @@ impl<'a> Reading<'a, '_> {
         }
     }
 
-    /// The stream being read draws an image.
-    fn image(&mut self, state: &State<'a>) {
-        if let Some(a) = self.active.last_mut() {
-            a.images.image(a.within * state.matrix, state.clip);
+    /// The stream being read draws the images of a form.
+    fn images_of(&mut self, form: ObjectIdentifier, state: &State<'a>) {
+        if let (Some(a), Some(form)) = (self.active.last_mut(), self.reader.images.get(&form)) {
+            a.draw(form.all(), state, &mut self.cover);
         }
     }
 
-    /// It draws a form that was read before, here or on another page.
-    fn images_of(&mut self, form: ObjectIdentifier, state: &State<'a>) {
-        if let (Some(a), Some(form)) = (self.active.last_mut(), self.reader.images.get(&form)) {
-            a.images.form(a.within * state.matrix, state.clip, form);
+    /// It draws an image.
+    fn image(&mut self, state: &State<'a>) {
+        let unit = [Rect::new(0.0, 0.0, 1.0, 1.0)];
+        if let Some(a) = self.active.last_mut() {
+            a.draw(&unit, state, &mut self.cover);
         }
     }
 

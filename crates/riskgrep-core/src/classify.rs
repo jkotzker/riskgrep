@@ -455,19 +455,17 @@ pub fn classify_sized(name: &str, head: &[u8], size: u64) -> FileClass {
     if let Some(format) = compressed_stream(head) {
         return FileClass::Container(ContainerKind::Compressed(format));
     }
-    let class = if let Some(kind) = image_kind(head, size) {
-        FileClass::Image(kind)
-    } else if let Some(e) = encoding::detect(head) {
-        FileClass::EncodedText(e)
-    } else if head.contains(&0) {
+    if let Some(kind) = image_kind(head, size) {
+        return FileClass::Image(kind);
+    }
+    if let Some(e) = encoding::detect(head) {
+        return FileClass::EncodedText(e);
+    }
+    if head.contains(&0) {
         FileClass::UnknownBinary
     } else {
         FileClass::Text
-    };
-    if !class.is_any_text() && is_late_pdf(name, head) {
-        return FileClass::Container(ContainerKind::Pdf);
     }
-    class
 }
 
 /// The first bytes of a file that the header of a PDF must be in. Readers of
@@ -480,15 +478,20 @@ pub(crate) fn pdf_header(head: &[u8]) -> Option<usize> {
     head.windows(5).position(|w| w == b"%PDF-")
 }
 
-/// Whether a file is a PDF by its name and by a header that is not at its
-/// start. Under any other name, what holds a header is mostly a program or a
-/// text about PDFs.
-fn is_late_pdf(name: &str, head: &[u8]) -> bool {
-    ends_with_ignore_case(name, ".pdf") && pdf_header(head).is_some()
+/// `class`, unless a file of it that is called `name` and starts with `head` is
+/// a PDF by its name and by a header that is not at its start. Under any other
+/// name, what holds a header is mostly a program or a text about PDFs.
+pub(crate) fn late_pdf(name: &str, head: &[u8], class: FileClass) -> FileClass {
+    let other =
+        class.is_any_text() || matches!(class, FileClass::Image(_) | FileClass::UnknownBinary);
+    match other && ends_with_ignore_case(name, ".pdf") && pdf_header(head).is_some() {
+        true => FileClass::Container(ContainerKind::Pdf),
+        false => class,
+    }
 }
 
-/// [`settle`] for a file called `name` that starts with `head`: text may be a
-/// PDF too (see [`is_late_pdf`]). It is still scanned as text.
+/// [`settle`], then [`late_pdf`]: of a PDF with an archive at its end, the
+/// archive is read. Text is still scanned as text.
 pub(crate) fn settle_named<S: Source + ?Sized>(
     (name, head): (&str, &[u8]),
     class: FileClass,
@@ -496,10 +499,7 @@ pub(crate) fn settle_named<S: Source + ?Sized>(
     size: u64,
     limits: &Limits,
 ) -> FileClass {
-    match settle(class, src, size, limits) {
-        c if c.is_any_text() && is_late_pdf(name, head) => FileClass::Container(ContainerKind::Pdf),
-        c => c,
-    }
+    late_pdf(name, head, settle(class, src, size, limits))
 }
 
 /// Something bytes can be read from at explicit offsets: an open file or an

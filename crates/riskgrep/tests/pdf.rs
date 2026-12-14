@@ -1053,7 +1053,13 @@ fn pages_that_show_only_images_make_a_document_partial() {
         ("q 0 792 -612 0 612 0 cm /I Do Q", ""),
         ("q 612 0 0 -792 0 792 cm /I Do Q", ""),
         // Just enough, whole and in pieces.
-        ("q 612 0 0 88 0 300 cm /I Do Q", ""),
+        ("q 612 0 0 80 0 300 cm /I Do Q", ""),
+        ("q 200 200 -200 200 300 100 cm /I Do Q", ""),
+        // 410 of the 4,096 cells, the fewest that count.
+        (
+            "q 612 0 0 74.25 0 0 cm /I Do Q q 248.625 0 0 9 0 396 cm /I Do Q",
+            "",
+        ),
         (
             "q 306 0 0 88 0 0 cm /I Do Q q 306 0 0 88 306 0 cm /I Do Q",
             "",
@@ -1087,6 +1093,10 @@ fn pages_that_show_only_images_make_a_document_partial() {
         ("q 0 0 9 9 re W n Q q 612 0 0 792 0 0 cm /I Do Q", ""),
         (
             "0 0 9 9 re f 0 0 612 792 re W n q 612 0 0 792 0 0 cm /I Do Q",
+            "",
+        ),
+        (
+            "q 400 500 200 250 re W n 200 0 0 250 400 500 cm /F Do Q",
             "",
         ),
         // Pages of another shape.
@@ -1129,8 +1139,15 @@ fn pages_with_no_image_to_speak_of_do_not() {
         ("q 90 0 0 40 72 700 cm /I Do Q", ""),
         ("q 90 0 0 40 72 700 cm /F Do Q", ""),
         ("q 612 0 0 9 0 400 cm /I Do Q", ""),
-        ("q 612 0 0 72 0 400 cm /I Do Q", ""),
+        ("q 612 0 0 60 0 400 cm /I Do Q", ""),
+        (
+            "q 612 0 0 74.25 0 0 cm /I Do Q q 239 0 0 9 0 396 cm /I Do Q",
+            "",
+        ),
+        // Turned by 45 degrees.
+        ("q 90 90 -90 90 300 300 cm /I Do Q", ""),
         // More than can be seen: under a clip, in bounds, and off the page.
+        ("q 400 500 50 50 re W n 200 0 0 250 400 500 cm /F Do Q", ""),
         ("q 0 0 50 50 re W n 612 0 0 792 0 0 cm /I Do Q", ""),
         ("q 0 0 50 50 re W n 612 0 0 792 0 0 cm /F Do /N Do Q", ""),
         (
@@ -1195,6 +1212,79 @@ fn an_archive_names_the_documents_that_show_images() {
         said.contains("0.pdf: ") && said.ends_with("; 20 more reasons"),
         "{said}"
     );
+}
+
+/// What a form covers does not depend on where it was drawn first.
+#[test]
+fn a_form_counts_for_what_it_shows_where_it_is_drawn() {
+    let full = "q 612 0 0 792 0 0 cm /F Do Q";
+    for first in [
+        "q 612 0 0 792 5000 5000 cm /F Do Q",
+        "q 0 0 9 9 re W n 61200 0 0 79200 0 0 cm /F Do Q",
+        "q 0.001 0 0 0.001 0 0 cm /F Do Q",
+    ] {
+        let first = format!("{} {first}", TEXT.0);
+        let x = extract(&pictures(&[(&first, ""), (full, "")]));
+        let why = "page 2 shows only images; text in images is not read";
+        assert_eq!(
+            partial(&x),
+            format!("member 2 not scanned ({why})"),
+            "{first}"
+        );
+        // The other way round, it shows nothing of itself.
+        let x = extract(&pictures(&[
+            (full, ""),
+            (&first, ""),
+            (&first[TEXT.0.len()..], ""),
+        ]));
+        let why = why.replace('2', "1");
+        assert_eq!(
+            partial(&x),
+            format!("member 2 not scanned ({why})"),
+            "{first}"
+        );
+    }
+    // One with more images than are kept apart, drawn twice. Those that are do
+    // not cover a tenth.
+    let many: String = (0..400)
+        .map(|i| format!("q 0 .0025 1 0 0 {} cm /F Do Q\n", f64::from(i) / 400.0))
+        .collect();
+    let mut d = PdfDoc::default();
+    let image = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8";
+    let i = d.stream(&format!("{image} /ColorSpace /DeviceGray"), b"x");
+    let own = format!("/Resources << /XObject << /F {i} 0 R >> >>");
+    let f = d.stream(&format!("{FORM} {own}"), many.as_bytes());
+    let named = format!("/XObject << /F {f} 0 R >>");
+    let text = page(&mut d, TEXT.0.as_bytes(), "", "");
+    let scan = page(&mut d, full.as_bytes(), &named, "");
+    let x = extract(&d.finish(&[text, scan.clone(), scan], ""));
+    let why = "2 pages show only images, page 2 the first; text in images is not read";
+    assert_eq!(partial(&x), format!("members 2..3 not scanned ({why})"));
+}
+
+/// Measuring an image takes as long whatever its shape. Compared with images
+/// that touch one cell, so that a slow machine is slow for both.
+#[test]
+fn many_images_of_any_shape_take_the_time_of_small_ones() {
+    let time = |matrix: &str| {
+        let images = format!("q {matrix} cm /I Do Q\n").repeat(30_000);
+        let doc = pictures(&[(&images, ""), TEXT]);
+        let runs = (0..3).map(|_| {
+            let start = Instant::now();
+            assert_eq!(texts(&extract(&doc)).last().unwrap().1, "TOKEN", "{matrix}");
+            start.elapsed()
+        });
+        runs.min().unwrap()
+    };
+    let small = time("1 0 0 1 3 3");
+    for matrix in [
+        "612 792 0.01 -0.01 3 0",
+        "612 0 0 792 0 0",
+        "0.01 0 0 792 3 0",
+    ] {
+        let took = time(matrix);
+        assert!(took < small * 4, "{matrix}: {took:?}, small ones {small:?}");
+    }
 }
 
 /// The address of a link is read, but is not what the page says.
@@ -2010,6 +2100,60 @@ fn a_document_behind_text_has_the_status_it_has_without_it() {
     for t in &t[1..] {
         assert_eq!(with_key(t), ["a.pdf", "a.pdf!/page/2"], "{}", t.target);
     }
+}
+
+/// No file loses what an archive at its end gives, whatever is ahead of it.
+#[test]
+fn an_archive_behind_a_document_is_read() {
+    let archive = synth::zip(&[("in.txt", key(35).into_bytes())]);
+    for doc in [like_text(&[b""], ""), synth::pdf(&["Cover"])] {
+        let data = [b"stray line\n", &doc[..], &archive].concat();
+        assert_eq!(data[..8192.min(doc.len())].contains(&0), doc.len() < 9000);
+        for (named, other) in scan_stored(&stored("a.pdf", &data))
+            .iter()
+            .zip(&scan_stored(&stored("a.dat", &data)))
+        {
+            let found: Vec<String> = with_key(other)
+                .iter()
+                .map(|m| m.replace("a.dat", "a.pdf"))
+                .collect();
+            assert!(
+                found.len() == 1 && found[0].ends_with("in.txt"),
+                "{found:?}"
+            );
+            assert_eq!(with_key(named), found, "{}", named.target);
+            assert_eq!(named.status, other.status, "{}", named.target);
+        }
+    }
+}
+
+/// An image or a binary file of unknown format is one by the same rule, and a
+/// member cut short is not read.
+#[test]
+fn other_data_named_pdf_with_a_header_is_a_document() {
+    let png = [
+        b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR",
+        &b"\0%PDF-1.7 "[..],
+        &[0; 99],
+    ]
+    .concat();
+    let binary = [&b"\0\x01 %PDF-1.7 "[..], &[0; 99]].concat();
+    for data in [png, binary] {
+        let t = scan_all(&[("a.pdf", data.clone()), ("a.bin", data)]);
+        let reason = "pdf structure not readable".into();
+        assert_eq!(t[0].status, TargetStatus::Unscanned { reason });
+        assert!(matches!(t[1].status, TargetStatus::Skipped { .. }));
+    }
+    let doc = [b"\0\n", &synth::pdf(&["Cover"])[..]].concat();
+    let zip = synth::zip(&[("a.pdf", doc)]);
+    let limits = Limits {
+        member_bytes: 600,
+        ..Limits::default()
+    };
+    let ext = container::extractor(ContainerKind::Zip).unwrap();
+    let until = Instant::now() + Duration::from_secs(60);
+    let x = container::extract(ext, &&zip[..], zip.len() as u64, &limits, until);
+    assert_eq!(unscanned(&x), "member 1 not read (limits.member_bytes)");
 }
 
 #[test]

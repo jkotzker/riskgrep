@@ -1465,9 +1465,15 @@ impl Walker<'_> {
                 let named = (base, head);
                 classify::settle_named(named, first.clone(), &bytes[..], len, self.limits)
             }
-            Some(_) => classify::settle_npz(first.clone(), &bytes[..], len, self.limits),
+            // Text cut short is read as text, and a document not at all.
+            Some(_) if first.is_any_text() => first.clone(),
+            Some(_) => {
+                let class = classify::settle_npz(first.clone(), &bytes[..], len, self.limits);
+                classify::late_pdf(base, head, class)
+            }
         };
-        if let (true, &FileClass::Container(kind)) = (first.may_end_as_zip(), &class) {
+        let whole = truncated.is_none();
+        if let (true, &FileClass::Container(kind)) = (whole && first.may_end_as_zip(), &class) {
             let text = first.is_scanned_itself() && !scanned;
             let placed = if text {
                 self.keep(seq, path.clone(), &first, &bytes, None)

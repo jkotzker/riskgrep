@@ -2488,6 +2488,18 @@ fn a_pdf_behind_other_data_is_read_and_text_is_not_held_up_by_it() {
     assert_eq!(d, "deny", "{reason}");
     assert!(reason.contains("report.pdf!/page/2"), "{reason}");
 
+    // Nor does one lose what an archive at its end gives.
+    let zip = synth::zip(&[("in.txt", aws_file().into_bytes())]);
+    for ahead in [&b"stray line\n"[..], &[b'a'; 8500]] {
+        let doc = [b"%PDF-1.4 ", ahead, &synth::pdf(&["Cover"]), &zip].concat();
+        let f = e.write("both.pdf", &[b"\n", &doc[..]].concat());
+        let (d, reason) = e
+            .run_with(hook_exe(), "Read", json!({ "file_path": f }))
+            .decision();
+        assert_eq!(d, "deny", "{reason}");
+        assert!(reason.contains("both.pdf!/in.txt"), "{reason}");
+    }
+
     // A file of another name starts no reader, and a secret in one that cannot
     // be read still decides.
     let (_d, hook) = hook_with_reader("sleep 60");
