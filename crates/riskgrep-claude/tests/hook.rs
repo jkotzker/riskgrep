@@ -1323,6 +1323,8 @@ fn a_file_flagged_only_by_its_name_is_not_offered_the_masked_view() {
 #[test]
 fn a_password_export_is_not_offered_the_masked_view() {
     let e = Env::new();
+    // A view that runs out of time is not offered either.
+    e.long_budget();
     let tools = tempfile::tempdir().unwrap();
     let (hook, _) = hook_beside_riskgrep(tools.path());
     let offered = |name: &str, text: &[u8]| {
