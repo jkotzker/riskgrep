@@ -9,9 +9,9 @@ RiskGrep is a local scanner that scores files from 0 to 100 per sensitive-data c
 
 ## Layout
 
-- `crates/riskgrep-core`: the library (classification, rules bundle, scanning, scoring, cache, configuration, baselines). The built-in rulesets live in `crates/riskgrep-core/rulesets/` and are embedded at build time; their format is in [`crates/riskgrep-core/rulesets/README.md`](crates/riskgrep-core/rulesets/README.md). The `agent` module, behind the `agent` feature, holds the parts of an agent hook that are not specific to one harness: which files a tool call or shell command reads, scanning them, and the decision; `cargo test --workspace` enables the feature, and `cargo test -p riskgrep-core` alone needs `--features agent` to run its tests.
-- `crates/riskgrep`: the `riskgrep` command line and the git `pre-commit` hook.
-- `crates/riskgrep-claude`: the Claude Code `PreToolUse` hook ([`docs/claude-code.md`](docs/claude-code.md)): the mapping of Claude Code's hook input onto `riskgrep_core::agent`, and of its decision back to the hook output.
+- `crates/riskgrep-core`: the library (classification, rules bundle, scanning, scoring, cache, configuration, baselines). The built-in rulesets live in `crates/riskgrep-core/rulesets/` and are embedded at build time; their format is in [`crates/riskgrep-core/rulesets/README.md`](crates/riskgrep-core/rulesets/README.md). The `agent` module, behind the `agent` feature, holds the parts of an agent hook that are not specific to one harness: which files a tool call or shell command reads, scanning them, and the decision; `cargo test --workspace` enables the feature, and `cargo test -p riskgrep-core` alone needs `--features agent` to run its tests. The `pdf` module reads the text of PDFs in a helper program: the scanning side is always built, and the helper's side, the only code that uses the PDF library, is behind the `pdf-reader` feature.
+- `crates/riskgrep`: the `riskgrep` command line, the git `pre-commit` hook, and the helper program `riskgrep-pdf-reader`.
+- `crates/riskgrep-claude`: the Claude Code `PreToolUse` hook ([`docs/claude-code.md`](docs/claude-code.md)): the mapping of Claude Code's hook input onto `riskgrep_core::agent`, and of its decision back to the hook output, and the helper program `riskgrep-claude-pdf-reader`.
 - `xtask`: `cargo xtask eval`, `cargo xtask bench`, `cargo xtask instructions`, and `cargo xtask convert-gitleaks` (not published).
 
 ## Setup

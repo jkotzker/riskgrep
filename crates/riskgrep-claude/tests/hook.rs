@@ -268,14 +268,14 @@ impl Env {
         self.run_with(lone_hook(), tool, tool_input)
     }
 
-    /// A hook time budget that a loaded machine will not use up, for tests
-    /// that need a view to finish.
+    /// Time budgets, for the call and for each file, that a loaded machine
+    /// will not use up, for tests that need a view or a PDF to finish.
     fn long_budget(&self) {
         let cfg = self.home.path().join(".config/riskgrep");
         fs::create_dir_all(&cfg).unwrap();
         fs::write(
             cfg.join("config.toml"),
-            "[claude_code]\ntime_budget_ms = 60000\n",
+            "[limits]\ntime_budget_ms = 60000\n[claude_code]\ntime_budget_ms = 60000\n",
         )
         .unwrap();
     }
@@ -2416,5 +2416,108 @@ fn claude_code_path_allowlist_overrides_the_top_level_setting() {
         } else {
             out.silent();
         }
+    }
+}
+
+/// A copy of the hook whose PDF reader is the shell script `script`.
+fn hook_with_reader(script: &str) -> (tempfile::TempDir, PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    let hook = d.path().join("riskgrep-claude");
+    copy_exe(hook_exe(), &hook);
+    write_exe(
+        &d.path().join("riskgrep-claude-pdf-reader"),
+        &format!("#!/bin/sh\n{script}\n"),
+    );
+    (d, hook)
+}
+
+#[test]
+fn a_secret_in_a_pdf_is_denied_and_names_its_page() {
+    let e = Env::new();
+    e.long_budget();
+    let f = e.write("report.pdf", &synth::pdf(&["Cover", &aws_file()]));
+    let (d, reason) = e
+        .run_with(hook_exe(), "Read", json!({ "file_path": f }))
+        .decision();
+    assert_eq!(d, "deny", "{reason}");
+    assert!(reason.contains("scored secret 95.0"), "{reason}");
+    assert!(reason.contains("report.pdf!/page/2"), "{reason}");
+    let clean = e.write("clean.pdf", &synth::pdf(&["Cover", "Nothing here"]));
+    e.run_with(hook_exe(), "Read", json!({ "file_path": clean }))
+        .silent();
+}
+
+#[test]
+fn slow_pdfs_leave_time_for_the_files_after_them() {
+    let (_d, hook) = hook_with_reader("exec sleep 60");
+    for on_error in ["ask", "allow"] {
+        let e = Env::new();
+        // Each PDF alone may take longer than the whole call.
+        e.user_config(&format!(
+            "[limits]\ntime_budget_ms = 60000\n[claude_code]\ntime_budget_ms = 8000\non_error = \"{on_error}\"\n"
+        ));
+        let mut command = "cat".to_string();
+        for i in 1..=12 {
+            let page = format!("Cover {i}");
+            e.write(&format!("{i}.pdf"), &synth::pdf(&[&page]));
+            command.push_str(&format!(" {i}.pdf"));
+        }
+        e.write("b.txt", aws_file().as_bytes());
+        command.push_str(" b.txt");
+        let (d, reason) = e
+            .run_with(&hook, "Bash", json!({ "command": command }))
+            .decision();
+        assert_eq!(d, "deny", "{on_error}: {reason}");
+        assert!(reason.contains("b.txt scored secret"), "{reason}");
+    }
+}
+
+#[test]
+fn pdfs_are_read_whatever_is_slow_beside_them() {
+    // Not counted in the reader's time: loading it from a busy disk.
+    let reader = env!("CARGO_BIN_EXE_riskgrep-claude-pdf-reader");
+    output(&mut Command::new(reader));
+    let e = Env::new();
+    e.user_config("[claude_code]\ntime_budget_ms = 8000\n");
+    e.write("slow.pdf", &synth::pdf_endless("Cover"));
+    e.write("notes.txt", b"nothing here\n");
+    e.write("key.pdf", &synth::pdf(&["Cover", &aws_file()]));
+    for files in [
+        "key.pdf notes.txt",
+        "key.pdf slow.pdf notes.txt",
+        "slow.pdf notes.txt key.pdf",
+    ] {
+        let command = json!({ "command": format!("cat {files}") });
+        let (d, reason) = e.run_with(hook_exe(), "Bash", command).decision();
+        assert_eq!(d, "deny", "{files}: {reason}");
+        assert!(reason.contains("key.pdf!/page/2"), "{files}: {reason}");
+    }
+}
+
+#[test]
+fn a_pdf_reader_that_fails_concerns_only_its_document() {
+    for (script, why) in [
+        ("kill -SEGV $$", "pdf reader crashed"),
+        ("sleep 60", "pdf reader ran out of time"),
+    ] {
+        let (_d, hook) = hook_with_reader(script);
+        let e = Env::new();
+        e.user_config("[claude_code]\ntime_budget_ms = 10000\n");
+        let pdf = e.write("a.pdf", &synth::pdf(&["Cover"]));
+        let start = std::time::Instant::now();
+        let (d, reason) = e
+            .run_with(&hook, "Read", json!({ "file_path": pdf }))
+            .decision();
+        assert_eq!(d, "ask", "{script}");
+        assert!(reason.contains(why), "{script}: {reason}");
+        assert!(start.elapsed().as_secs() < 10, "{script}");
+        // With failures allowed, the other file still decides.
+        e.user_config("[claude_code]\ntime_budget_ms = 10000\non_error = \"allow\"\n");
+        e.write("b.txt", aws_file().as_bytes());
+        let (d, reason) = e
+            .run_with(&hook, "Bash", json!({ "command": "cat a.pdf b.txt" }))
+            .decision();
+        assert_eq!(d, "deny", "{script}");
+        assert!(reason.contains("b.txt scored secret"), "{script}: {reason}");
     }
 }

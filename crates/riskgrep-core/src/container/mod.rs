@@ -23,6 +23,7 @@ use std::path::Path;
 use std::time::Instant;
 
 pub mod gzip;
+pub mod pdf;
 pub mod sqlite;
 pub mod tar;
 pub mod zip;
@@ -73,6 +74,12 @@ pub trait Extractor: Sync {
     fn beside(&self, _path: &Path) -> Vec<(&'static str, &'static str)> {
         Vec::new()
     }
+    /// Reading one can take all the time there is, whatever its size. It is
+    /// then read after everything else of the archive it is in, and of the
+    /// files that share a deadline with it.
+    fn slow(&self) -> bool {
+        false
+    }
     /// Walk the container in `src` (`size` bytes). An error means its
     /// structure could not be read; problems with single members are
     /// reported through [`Walk::not_read`].
@@ -97,7 +104,8 @@ pub fn extractor(kind: ContainerKind) -> Option<&'static dyn Extractor> {
         ContainerKind::Tar => Some(&tar::TAR),
         ContainerKind::Gzip => Some(&gzip::GZIP),
         ContainerKind::Sqlite => Some(&sqlite::SQLITE),
-        ContainerKind::SevenZ | ContainerKind::Pdf | ContainerKind::Compressed(_) => None,
+        ContainerKind::Pdf => Some(&pdf::PDF),
+        ContainerKind::SevenZ | ContainerKind::Compressed(_) => None,
     }
 }
 
@@ -145,6 +153,18 @@ pub enum Hidden {
     FreePagesNotRead,
     /// Pages or cells of the table could not be read.
     PagesUnreadable,
+    /// Too much of the page's text stands for no character.
+    TextUnmapped,
+    /// Text of the page could not be read.
+    TextNotRead,
+    /// The page refers to content that is not in the document.
+    ContentMissing,
+    /// The page's content after an operator that makes no sense was not read.
+    ContentNotRead,
+    /// Text of the page where no font is set, or none by that name.
+    TextFontUnnamed,
+    /// A form of the page is drawn more often than it was read.
+    TextRepeated,
 }
 
 impl Hidden {
@@ -158,6 +178,14 @@ impl Hidden {
             Hidden::RowsNotRead => "rows not read".into(),
             Hidden::FreePagesNotRead => "free pages not read".into(),
             Hidden::PagesUnreadable => "unreadable pages".into(),
+            Hidden::TextUnmapped => {
+                "text in a font that does not say which characters it holds".into()
+            }
+            Hidden::TextNotRead => "text in a font that could not be loaded".into(),
+            Hidden::ContentMissing => "content it refers to is missing".into(),
+            Hidden::ContentNotRead => "content after a malformed operator".into(),
+            Hidden::TextFontUnnamed => "text in a font that is not given".into(),
+            Hidden::TextRepeated => "a form drawn too many times".into(),
         }
     }
 }
@@ -232,9 +260,13 @@ pub trait Walk {
     fn directory_entry(&mut self, what: Hidden);
     /// The number of members left unoffered after a `Flow::Stop`.
     fn rest(&mut self, n: u64);
+    /// [`Walk::rest`] when the extractor stopped, not the walk, with `cause`.
+    fn rest_because(&mut self, n: u64, cause: Cause);
     /// The deadline has passed: work done before offering members (such as
     /// reading headers) should stop.
     fn expired(&self) -> bool;
+    /// When the deadline passes.
+    fn deadline(&self) -> Instant;
     /// The container's bytes, from its first to its last, are scanned as text
     /// besides being walked: it was found behind text.
     fn scanned_as_text(&self) -> bool;
@@ -415,10 +447,20 @@ pub struct Extracted {
     later: Option<Box<Later>>,
 }
 
+/// The containers that are read late, in the order they are read in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Late {
+    /// Archives found behind other data.
+    Behind,
+    /// Those of a slow format ([`Extractor::slow`]).
+    Slow,
+}
+
 /// Work that only adds to what the members read so far say: opening the
-/// archives found behind other data in a member, and telling which format a
-/// binary member is of. It is put off so that it cannot take the time or the
-/// limits of an ordinary member (see [`Extracted::resume`]).
+/// archives found behind other data in a member and the members of a slow
+/// format ([`Late`]), and telling which format a binary member is of. It is put
+/// off so that it cannot take the time or the limits of an ordinary member (see
+/// [`Extracted::resume`]).
 #[derive(Debug)]
 struct Later {
     lookup: Lookup,
@@ -436,9 +478,19 @@ struct Items {
     binaries: Vec<Binary>,
 }
 
-/// A member that ends as an archive does, behind data of its own.
+impl Items {
+    /// The next container to read of the kind `late`.
+    fn next(&mut self, late: Late) -> Option<Found> {
+        let at = self.archives.iter().position(|f| f.late == late)?;
+        self.archives.remove(at)
+    }
+}
+
+/// A member that ends as an archive does, behind data of its own, or that is a
+/// container of a slow format.
 #[derive(Debug)]
 struct Found {
+    late: Late,
     seq: u64,
     path: String,
     name: String,
@@ -473,16 +525,52 @@ impl Extracted {
         self.later.is_some()
     }
 
-    /// Do what was put off, under what the walk left of the limits and under
-    /// `deadline`: new members are added to `members`.
-    pub(crate) fn resume(&mut self, limits: &Limits, deadline: Instant) {
-        self.do_later(limits, deadline, true);
+    /// Whether containers of this kind are left to read.
+    pub(crate) fn has(&self, late: Late) -> bool {
+        let left = |l: &Later| l.items.archives.iter().any(|f| f.late == late);
+        self.later.as_deref().is_some_and(left)
     }
 
-    /// The part of [`Extracted::resume`] that only takes a time bounded by the
-    /// size of the members read: tell the formats of the binary ones.
+    /// Do what was put off for containers of the kind `late`, under what the
+    /// walk left of the limits and under `deadline`: new members are added to
+    /// `members`, and there may be more for [`Extracted::tell_formats`]. Of the
+    /// slow ones only the next is read, so that the caller can scan it before
+    /// another takes the time for that.
+    pub(crate) fn resume(&mut self, limits: &Limits, deadline: Instant, late: Late) {
+        self.do_later(limits, deadline, Some(late));
+    }
+
+    /// The size of the members of a slow format that are left to read, which
+    /// are held until then.
+    pub(crate) fn slow_bytes(&self) -> u64 {
+        let found = self.later.iter().flat_map(|l| &l.items.archives);
+        let slow = found.filter(|f| f.late == Late::Slow);
+        slow.map(|f| f.bytes.len() as u64).sum()
+    }
+
+    /// Let go of those members: they count as not read, because of `cause`.
+    pub(crate) fn release_slow(&mut self, cause: &Cause) {
+        let Some(later) = &mut self.later else {
+            return;
+        };
+        while let Some(f) = later.items.next(Late::Slow) {
+            self.unread.push(Unread {
+                seq: f.seq,
+                last: f.seq,
+                path: Some(f.path),
+                cause: cause.clone(),
+                partly: false,
+            });
+        }
+        if later.items.archives.is_empty() && later.items.binaries.is_empty() {
+            self.later = None;
+        }
+    }
+
+    /// The part of what was put off that only takes a time bounded by the size
+    /// of the members read: tell the formats of the binary ones.
     pub(crate) fn tell_formats(&mut self, limits: &Limits, deadline: Instant) {
-        self.do_later(limits, deadline, false);
+        self.do_later(limits, deadline, None);
     }
 
     /// The members whose archives are still to be opened, as not read.
@@ -527,7 +615,7 @@ impl Extracted {
 
     /// A panic costs the archive or the binary member that caused it: it
     /// counts as not read, or as read in part if it was scanned as text.
-    fn do_later(&mut self, limits: &Limits, deadline: Instant, archives: bool) {
+    fn do_later(&mut self, limits: &Limits, deadline: Instant, late: Option<Late>) {
         let Some(later) = self.later.take() else {
             return;
         };
@@ -550,15 +638,23 @@ impl Extracted {
             later: later.items,
             out: std::mem::replace(self, Extracted::new(format)),
         };
-        if archives {
-            while let Some(found) = w.later.archives.pop_front() {
+        if let Some(late) = late {
+            while let Some(found) = w.later.next(late) {
                 let (seq, path, text) = (found.seq, found.path.clone(), found.text);
+                if let (Late::Slow, Some(limit)) = (late, w.used_up()) {
+                    // Nothing in it could be kept, and reading it takes time.
+                    w.unread(seq, Some(path), Cause::Limit(limit.into()), text);
+                    continue;
+                }
                 let opened = contained(|| {
                     announce(Stage::Archive, &found.path);
                     w.open_found(found);
                 });
                 if opened.is_none() {
                     w.unread(seq, Some(path), Cause::Scan(PANICKED.into()), text);
+                }
+                if late == Late::Slow {
+                    break;
                 }
             }
         }
@@ -862,7 +958,12 @@ pub fn extract_named(
     deadline: Instant,
 ) -> Extracted {
     let mut x = extract_first(ext, name, src, size, false, limits, deadline);
-    x.resume(limits, deadline);
+    for late in [Late::Behind, Late::Slow] {
+        while x.has(late) {
+            x.resume(limits, deadline, late);
+        }
+    }
+    x.tell_formats(limits, deadline);
     x
 }
 
@@ -925,6 +1026,19 @@ enum Got {
 }
 
 impl Walker<'_> {
+    /// The limit that lets nothing more be read, if there is one.
+    fn used_up(&self) -> Option<&'static str> {
+        if self.expired() {
+            Some("limits.time_budget_ms")
+        } else if self.bytes_left == 0 {
+            Some("limits.container_bytes")
+        } else if self.seq >= u64::from(self.limits.container_members) {
+            Some("limits.container_members")
+        } else {
+            None
+        }
+    }
+
     /// What was found, with what is put off.
     fn end(mut self) -> Extracted {
         if !self.later.archives.is_empty() || !self.later.binaries.is_empty() {
@@ -1157,6 +1271,10 @@ impl Walk for Walker<'_> {
         Instant::now() >= self.deadline
     }
 
+    fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
     fn read_to_end(&self) -> bool {
         self.last.as_ref().is_some_and(|l| l.whole)
     }
@@ -1227,6 +1345,10 @@ impl Walk for Walker<'_> {
                 "limits.container_members".into()
             })
         });
+        self.rest_because(n, cause);
+    }
+
+    fn rest_because(&mut self, n: u64, cause: Cause) {
         if n == 0 {
             return;
         }
@@ -1330,6 +1452,7 @@ impl Walker<'_> {
             let mut prefix = self.prefix.clone();
             prefix.push(escape_name(&meta.name, seq));
             self.later.archives.push_back(Found {
+                late: Late::Behind,
                 seq,
                 path,
                 name: meta.name.clone(),
@@ -1366,6 +1489,24 @@ impl Walker<'_> {
                 let cause = Cause::Limit("limits.container_depth".into());
                 self.unread(seq, Some(path), cause, false);
                 return Placed::NotRead;
+            }
+            if ext.slow() {
+                let mut prefix = self.prefix.clone();
+                prefix.push(escape_name(&meta.name, seq));
+                self.later.archives.push_back(Found {
+                    late: Late::Slow,
+                    seq,
+                    path,
+                    name: meta.name.clone(),
+                    prefix,
+                    depth: self.depth,
+                    kind,
+                    bytes,
+                    text: false,
+                    as_text: false,
+                    hidden: false,
+                });
+                return Placed::Later;
             }
             self.depth += 1;
             self.prefix.push(escape_name(&meta.name, seq));

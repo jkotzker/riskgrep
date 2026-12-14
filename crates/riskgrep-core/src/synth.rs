@@ -2478,3 +2478,183 @@ pub fn financial_file(kind: &str, seed: u64) -> Vec<u8> {
     }
     out.into_bytes()
 }
+
+/// `data` as a zlib stream.
+pub fn zlib(data: &[u8]) -> Vec<u8> {
+    zlib_of(std::iter::once(data))
+}
+
+/// `n` mebibytes of `pattern`, repeated, as one zlib stream, without holding
+/// them. Each mebibyte begins a new repetition.
+pub fn zlib_mebibytes(pattern: &[u8], n: usize) -> Vec<u8> {
+    let block: Vec<u8> = pattern.iter().copied().cycle().take(1 << 20).collect();
+    zlib_of(std::iter::repeat_n(&block[..], n))
+}
+
+fn zlib_of<'a>(parts: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    for part in parts {
+        e.write_all(part).expect("write to memory");
+    }
+    e.finish().expect("write to memory")
+}
+
+/// A PDF written object by object, with a correct cross-reference table.
+/// Objects are numbered from 1 in the order they are added.
+#[derive(Default)]
+pub struct PdfDoc {
+    objects: Vec<Vec<u8>>,
+}
+
+impl PdfDoc {
+    /// Add an object and return its number.
+    pub fn add(&mut self, body: impl Into<Vec<u8>>) -> usize {
+        self.objects.push(body.into());
+        self.objects.len()
+    }
+
+    /// A number for an object given later with [`PdfDoc::set`].
+    pub fn reserve(&mut self) -> usize {
+        self.add(Vec::new())
+    }
+
+    pub fn set(&mut self, n: usize, body: impl Into<Vec<u8>>) {
+        self.objects[n - 1] = body.into();
+    }
+
+    /// Add a stream of `data` as it is, with `entries` in its dictionary.
+    pub fn stream(&mut self, entries: &str, data: &[u8]) -> usize {
+        let mut b = format!("<< /Length {} {entries} >>\nstream\n", data.len()).into_bytes();
+        b.extend_from_slice(data);
+        b.extend_from_slice(b"\nendstream");
+        self.add(b)
+    }
+
+    /// Add a stream of `data`, deflated.
+    pub fn deflated(&mut self, entries: &str, data: &[u8]) -> usize {
+        self.stream(&format!("/Filter /FlateDecode {entries}"), &zlib(data))
+    }
+
+    /// Add Helvetica, one of the fonts every reader has.
+    pub fn helvetica(&mut self) -> usize {
+        self.add(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        )
+    }
+
+    /// Add a page for each dictionary in `pages` (its entries, without the
+    /// parent and the size), and write the file. `trailer` goes in the
+    /// trailer's dictionary.
+    pub fn finish(self, pages: &[String], trailer: &str) -> Vec<u8> {
+        self.finish_with(pages, "", "", trailer)
+    }
+
+    /// [`PdfDoc::finish`] with `kids_besides` after the pages in the page tree,
+    /// and `catalog` in the catalog.
+    pub fn finish_with(
+        mut self,
+        pages: &[String],
+        kids_besides: &str,
+        catalog: &str,
+        trailer: &str,
+    ) -> Vec<u8> {
+        let tree = self.reserve();
+        let kids: Vec<String> = pages
+            .iter()
+            .map(|entries| {
+                let n = self.add(format!(
+                    "<< /Type /Page /Parent {tree} 0 R /MediaBox [0 0 612 792] {entries} >>"
+                ));
+                format!("{n} 0 R")
+            })
+            .collect();
+        self.set(
+            tree,
+            format!(
+                "<< /Type /Pages /Kids [{} {kids_besides}] /Count {} >>",
+                kids.join(" "),
+                kids.len()
+            ),
+        );
+        let root = self.add(format!("<< /Type /Catalog /Pages {tree} 0 R {catalog} >>"));
+        let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in self.objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let (xref, size) = (out.len(), offsets.len() + 1);
+        out.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+        for o in offsets {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        let id = "<00112233445566778899aabbccddeeff>";
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {size} /Root {root} 0 R /ID [{id} {id}] {trailer} >>\n\
+                 startxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        out
+    }
+}
+
+/// A content stream drawing each line of `text` on a line of its own in the
+/// font `/F1`. Lines should be ASCII.
+pub fn pdf_lines(text: &str) -> Vec<u8> {
+    let mut out = b"BT /F1 10 Tf 72 760 Td 12 TL\n".to_vec();
+    for line in text.lines() {
+        out.push(b'(');
+        for &b in line.as_bytes() {
+            if matches!(b, b'(' | b')' | b'\\') {
+                out.push(b'\\');
+            }
+            out.push(b);
+        }
+        out.extend_from_slice(b") Tj T*\n");
+    }
+    out.extend_from_slice(b"ET\n");
+    out
+}
+
+/// A PDF with one page for each of `pages`, drawn as [`pdf_lines`] does in
+/// Helvetica, from deflated content streams.
+pub fn pdf(pages: &[&str]) -> Vec<u8> {
+    let mut d = PdfDoc::default();
+    let font = d.helvetica();
+    let pages: Vec<String> = pages
+        .iter()
+        .map(|text| {
+            let c = d.deflated("", &pdf_lines(text));
+            format!("/Resources << /Font << /F1 {font} 0 R >> >> /Contents {c} 0 R")
+        })
+        .collect();
+    d.finish(&pages, "")
+}
+
+/// A PDF of two pages: one with the line `first`, and one that draws 400 forms
+/// of 32 MiB each, which takes minutes to read.
+pub fn pdf_endless(first: &str) -> Vec<u8> {
+    let mut d = PdfDoc::default();
+    let font = d.helvetica();
+    let twice = zlib(&zlib_mebibytes(b"q Q\n", 32));
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 9 9] /Filter [/FlateDecode /FlateDecode]";
+    let (mut names, mut draws) = (String::new(), String::new());
+    for i in 0..400 {
+        let n = d.stream(form, &twice);
+        names.push_str(&format!("/X{i} {n} 0 R "));
+        draws.push_str(&format!("/X{i} Do "));
+    }
+    let text = d.deflated("", &pdf_lines(first));
+    let draws = d.deflated("", draws.as_bytes());
+    d.finish(
+        &[
+            format!("/Resources << /Font << /F1 {font} 0 R >> >> /Contents {text} 0 R"),
+            format!("/Resources << /XObject << {names} >> >> /Contents {draws} 0 R"),
+        ],
+        "",
+    )
+}
