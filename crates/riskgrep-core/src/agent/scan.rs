@@ -76,9 +76,11 @@ pub fn plan_job(plan: McpPlan, name: &str) -> Result<Option<Job>, Decision> {
 
 /// What the scanning thread sends.
 enum Sent {
-    Progress(Progress),
-    /// When the views of the report just sent must end.
-    Until(Instant),
+    /// [`Progress::Stored`], and when the views must end. Sent together, so
+    /// that the shorter wait never starts without the report.
+    Stored(Report, Instant),
+    /// [`Progress::Viewed`].
+    Viewed(usize, Box<TargetReport>),
     Done(Result<Report, String>),
 }
 
@@ -107,11 +109,13 @@ pub fn scan_within(
             .spawn(move || {
                 let mut until = deadline;
                 let done = scan_telling(cfg, root.as_deref(), &cwd, job, &mut |p| {
-                    if let Progress::Stored(report) = &p {
-                        until = views_end(decides(report), clock::now(), deadline);
-                        let _ = tx.send(Sent::Until(until));
-                    }
-                    let _ = tx.send(Sent::Progress(p));
+                    let _ = tx.send(match p {
+                        Progress::Stored(report) => {
+                            until = views_end(decides(&report), clock::now(), deadline);
+                            Sent::Stored(report, until)
+                        }
+                        Progress::Viewed(at, target) => Sent::Viewed(at, target),
+                    });
                     until
                 });
                 let _ = tx.send(Sent::Done(done));
@@ -141,9 +145,11 @@ fn receive(rx: &Receiver<Sent>, deadline: Instant) -> Result<Report, String> {
     let mut best: Option<Report> = None;
     let failed = loop {
         match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(Sent::Until(t)) => until = t.min(deadline),
-            Ok(Sent::Progress(Progress::Stored(report))) => best = Some(report),
-            Ok(Sent::Progress(Progress::Viewed(at, t))) => {
+            Ok(Sent::Stored(report, end)) => {
+                best = Some(report);
+                until = end.min(deadline);
+            }
+            Ok(Sent::Viewed(at, t)) => {
                 if let Some(target) = best.as_mut().and_then(|r| r.targets.get_mut(at)) {
                     *target = *t;
                 }
@@ -324,14 +330,11 @@ mod tests {
     fn a_view_that_does_not_end_costs_no_finding() {
         let (tx, rx) = mpsc::channel();
         let now = Instant::now();
-        tx.send(Sent::Until(now)).unwrap();
-        tx.send(Sent::Progress(Progress::Stored(stored()))).unwrap();
-        tx.send(Sent::Progress(Progress::Viewed(
-            0,
-            Box::new(target("a", false, 80.0)),
-        )))
-        .unwrap();
-        let r = receive(&rx, now + Duration::from_secs(1000)).unwrap();
+        tx.send(Sent::Stored(stored(), now)).unwrap();
+        tx.send(Sent::Viewed(0, Box::new(target("a", false, 80.0))))
+            .unwrap();
+        let r = receive(&rx, now + Duration::from_secs(60)).unwrap();
+        assert!(now.elapsed() < Duration::from_secs(60), "waited for views");
         assert_eq!(
             r.targets,
             [target("a", false, 80.0), target("b", true, 95.0)]
@@ -344,7 +347,7 @@ mod tests {
     fn a_thread_that_fails_in_a_view_costs_no_finding() {
         let far = Instant::now() + Duration::from_secs(1000);
         let (tx, rx) = mpsc::channel();
-        tx.send(Sent::Progress(Progress::Stored(stored()))).unwrap();
+        tx.send(Sent::Stored(stored(), far)).unwrap();
         drop(tx);
         assert_eq!(receive(&rx, far), Ok(stored()));
         let (tx, rx) = mpsc::channel();
