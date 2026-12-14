@@ -267,6 +267,7 @@ pub fn corpus() -> Vec<Sample> {
     let mut out = Vec::new();
     provider_secrets(&mut out);
     encoded_text(&mut out);
+    typographic_text(&mut out);
     generic_secrets(&mut out);
     biometric(&mut out);
     financial(&mut out);
@@ -470,6 +471,189 @@ fn encoded_text(out: &mut Vec<Sample>) {
         let bytes = encoded(enc, bom, i % 2 == 0, &text);
         let name = format!("{label}-export.reg");
         out.push(sample(Group::Negative, "encoded_text", name, bytes));
+    }
+}
+
+/// Characters that rich text, word processors, and HTML put into a copied
+/// value: invisible ones, typographic forms of `-`, and no-break spaces.
+const INVISIBLE: [char; 6] = [
+    '\u{ad}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}',
+];
+const DASHES: [char; 7] = [
+    '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}', '\u{2212}',
+];
+const NO_BREAK_SPACES: [char; 2] = ['\u{a0}', '\u{202f}'];
+
+/// Provider formats that hold a `-`.
+const DASHED_KINDS: [&str; 4] = [
+    "anthropic_key",
+    "pem_private_key",
+    "slack_bot_token",
+    "openai_key",
+];
+
+/// `s` with `c` inside it, at a position that varies with `i`.
+fn split_by(s: &str, c: char, i: usize) -> String {
+    let at = 1 + (i * 7 + 5) % (s.len() - 1);
+    format!("{}{c}{}", &s[..at], &s[at..])
+}
+
+/// Kind `typographic_text`: values of every category with an invisible
+/// character inside them, with their `-` as each dash, or with no-break
+/// spaces around or between their parts, and ordinary text that holds the
+/// same characters (hard negatives).
+fn typographic_text(out: &mut Vec<Sample>) {
+    const KIND: &str = "typographic_text";
+    let provider = |i: usize, kind: &str, value: String| {
+        let (name, text) = if kind == "pem_private_key" {
+            embed_pem(i, &value)
+        } else {
+            embed_token(i, &value)
+        };
+        // Names the path rules flag would hide what the content rules find.
+        let name = match name.as_str() {
+            ".env" => "app.env".to_string(),
+            "id_rsa" => "key.txt".to_string(),
+            _ => name,
+        };
+        sample(Group::Provider, KIND, name, text)
+    };
+    for (k, kind) in PROVIDER_KINDS.iter().enumerate() {
+        for (j, &c) in INVISIBLE.iter().enumerate() {
+            let i = k * INVISIBLE.len() + j;
+            let s = synth::fake_secret(kind, 4200 + i as u64);
+            out.push(provider(i + k, kind, split_by(&s, c, i)));
+        }
+    }
+    for (k, kind) in DASHED_KINDS.iter().enumerate() {
+        for (j, &c) in DASHES.iter().enumerate() {
+            let i = k * DASHES.len() + j;
+            let s = synth::fake_secret(kind, 4300 + i as u64);
+            out.push(provider(i + k, kind, s.replace('-', &c.to_string())));
+        }
+    }
+    for i in 0..PER_FORMAT {
+        let line = synth::fake_secret("generic_api_key_assignment", 4400 + i as u64);
+        let value = quoted(&line);
+        let inv = INVISIBLE[i % INVISIBLE.len()];
+        let sp = NO_BREAK_SPACES[i % NO_BREAK_SPACES.len()];
+        let text = match i % 3 {
+            0 => format!("api_key = \"{}\"\n", split_by(value, inv, i)),
+            1 => format!("password:{sp}{value}{sp}\n"),
+            _ => format!(
+                "client_sec{inv}ret{sp}={sp}\"{}\"\n",
+                split_by(value, inv, i)
+            ),
+        };
+        out.push(sample(Group::Generic, KIND, "notes.md".into(), text));
+    }
+    for (i, &c) in NO_BREAK_SPACES.iter().chain(&DASHES).enumerate() {
+        let card = synth::fake_card("visa", 4500 + i as u64);
+        let text = format!(
+            "Card number: {}\n",
+            synth::group_card(&card, &c.to_string())
+        );
+        out.push(sample(Group::Financial, KIND, "order.txt".into(), text));
+    }
+    for (i, &dim) in EMBED_DIMS.iter().enumerate() {
+        let floats = synth::printed_floats(dim as usize, FloatStyle::PythonList);
+        let text = if i % 2 == 0 {
+            floats.replace(", 0", &format!(", {}0", '\u{2212}'))
+        } else {
+            floats.replace(' ', &NO_BREAK_SPACES[i / 2 % 2].to_string())
+        };
+        out.push(sample(
+            Group::Biometric,
+            KIND,
+            "values.txt".into(),
+            format!("x = {text}\n"),
+        ));
+    }
+    let mut r = Rng::new(4600);
+    let below = |r: &mut Rng, n: u32| (r.next_f64() * f64::from(n)) as u32;
+    for i in 0..PER_FORMAT {
+        let d = DASHES[i % DASHES.len()];
+        let sp = NO_BREAK_SPACES[i % NO_BREAK_SPACES.len()];
+        let inv = INVISIBLE[i % INVISIBLE.len()];
+        let (name, text) = match i % 10 {
+            0 => (
+                "article.md",
+                format!(
+                    "The token{d}a short string{d}is sent with each request. See pages 10{d}24, \
+                     and the password {d} if any {d} is asked for once.\n"
+                ),
+            ),
+            1 => (
+                "guide.md",
+                format!(
+                    "Mot de passe{sp}: voir ci{d}dessous{sp}; jeton{sp}: aucun.\n\
+                     password{sp}: see the page on single{d}sign{d}on{sp}!\n"
+                ),
+            ),
+            2 => (
+                "page.html",
+                format!(
+                    "<p>An authen{inv}tica{inv}tion to{inv}ken is needed for adminis{inv}tra\
+                     {inv}tion.</p>\n<p>secret: re{inv}trieval{inv}instructions</p>\n"
+                ),
+            ),
+            3 => (
+                "chat.txt",
+                "\u{1f469}\u{200d}\u{1f4bb} token \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\n\
+                 \u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645} password\n"
+                    .to_string(),
+            ),
+            4 => (
+                "setup.md",
+                format!(
+                    "api_key = \"your{d}api{d}key{d}here\"\ntoken:{sp}<your{d}token>\n\
+                     client_secret{sp}={sp}\"{}\"\n",
+                    "x".repeat(24)
+                ),
+            ),
+            5 => (
+                "records.txt",
+                (0..20)
+                    .map(|_| format!("id {}\n", uuid(&mut r).replace('-', &d.to_string())))
+                    .collect(),
+            ),
+            6 => (
+                "table.txt",
+                (0..40)
+                    .map(|n| {
+                        format!(
+                            "2026{d}12{d}{:02}\t{}{sp}{:03}{sp}{:03},50\t{d}{}.{:02}\n",
+                            n % 28 + 1,
+                            below(&mut r, 900) + 1,
+                            below(&mut r, 1000),
+                            below(&mut r, 1000),
+                            below(&mut r, 90),
+                            below(&mut r, 100)
+                        )
+                    })
+                    .collect(),
+            ),
+            7 => {
+                let card = synth::break_check_digit(&synth::fake_card("visa", 4700 + i as u64));
+                let shown = synth::group_card(&card, &sp.to_string());
+                ("ticket.txt", format!("Card reference:{sp}{shown}\n"))
+            }
+            8 => (
+                "style.css",
+                format!(
+                    "/* key:{sp}primary{d}navigation{d}item{d}2 */\n\
+                     .token{d}list{d}item {{ margin: {d}4px; }}\n"
+                ),
+            ),
+            _ => (
+                "lib.rs",
+                format!(
+                    "// auth{d}free paths{inv} only{sp}{d} see the notes\n{}",
+                    synth::source_text(3000, 4800 + i as u64)
+                ),
+            ),
+        };
+        out.push(sample(Group::Negative, KIND, name.into(), text));
     }
 }
 
@@ -1914,6 +2098,22 @@ pub fn shortfalls(c: &[Sample]) -> Vec<String> {
         n(Group::Provider, "encoded_text"),
         PROVIDER_KINDS.len() * ENCODINGS.len(),
     );
+    for (group, min) in [
+        (
+            Group::Provider,
+            PROVIDER_KINDS.len() * INVISIBLE.len() + DASHED_KINDS.len() * DASHES.len(),
+        ),
+        (Group::Generic, PER_FORMAT),
+        (Group::Biometric, EMBED_DIMS.len()),
+        (Group::Financial, NO_BREAK_SPACES.len() + DASHES.len()),
+        (Group::Negative, PER_FORMAT),
+    ] {
+        need(
+            format!("{group:?} typographic_text"),
+            n(group, "typographic_text"),
+            min,
+        );
+    }
     need(
         "generic_api_key".into(),
         n(Group::Generic, "generic_api_key"),

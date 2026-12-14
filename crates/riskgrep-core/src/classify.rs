@@ -57,10 +57,16 @@ impl FileClass {
         matches!(self, FileClass::Text | FileClass::EncodedText(_))
     }
 
-    /// Of no format whose structure says what the rest of the file is, so that
-    /// an archive at its end is looked for (see [`settle`]).
+    /// Scanned by its own content: text, a tensor file's header, or a key
+    /// store. An `.npz` is its members.
+    pub(crate) fn is_scanned_itself(&self) -> bool {
+        self.is_any_text() || matches!(self, FileClass::KnownBinary(k) if *k != Known::Npz)
+    }
+
+    /// Of no archive format, so that an archive at its end is looked for (see
+    /// [`settle`]).
     pub(crate) fn may_end_as_zip(&self) -> bool {
-        self.is_any_text() || matches!(self, FileClass::Image(_) | FileClass::UnknownBinary)
+        self.is_scanned_itself() || matches!(self, FileClass::Image(_) | FileClass::UnknownBinary)
     }
 }
 
@@ -669,8 +675,8 @@ fn npz_member_headers<S: Source + ?Sized>(src: &S, size: u64) -> Content {
 /// says otherwise: a file of no archive format that ends as a zip archive does
 /// is one, with data ahead of it (see [`zip_end`]), and an `.npz` may be a
 /// zip like any other (see [`settle_npz`]). A prefixed `.npz` is always read as
-/// a zip: the tensor path reads nothing ahead of the members. Text found to be
-/// an archive is still text, to be scanned as such besides.
+/// a zip: the tensor path reads nothing ahead of the members. What is ahead of
+/// an archive is still scanned as what it is, if it would be without one.
 pub fn settle<S: Source + ?Sized>(
     class: FileClass,
     src: &S,

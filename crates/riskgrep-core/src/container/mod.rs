@@ -475,6 +475,36 @@ impl Extracted {
     /// Do what was put off, under what the walk left of the limits and under
     /// `deadline`: new members are added to `members`.
     pub(crate) fn resume(&mut self, limits: &Limits, deadline: Instant) {
+        self.do_later(limits, deadline, true);
+    }
+
+    /// The part of [`Extracted::resume`] that only takes a time bounded by the
+    /// size of the members read: tell the formats of the binary ones.
+    pub(crate) fn tell_formats(&mut self, limits: &Limits, deadline: Instant) {
+        self.do_later(limits, deadline, false);
+    }
+
+    /// The members whose archives are still to be opened, as not read.
+    pub(crate) fn waiting(&self) -> impl Iterator<Item = Unread> + '_ {
+        let found = self.later.iter().flat_map(|l| &l.items.archives);
+        found.map(|f| Unread {
+            seq: f.seq,
+            last: f.seq,
+            path: Some(f.path.clone()),
+            cause: Cause::Limit("limits.time_budget_ms".into()),
+            partly: f.text,
+        })
+    }
+
+    /// A container of which nothing was read, for the reason `error`.
+    pub(crate) fn failed(format: &'static str, error: String) -> Extracted {
+        Extracted {
+            error: Some(error),
+            ..Extracted::new(format)
+        }
+    }
+
+    fn do_later(&mut self, limits: &Limits, deadline: Instant, archives: bool) {
         let Some(later) = self.later.take() else {
             return;
         };
@@ -497,13 +527,15 @@ impl Extracted {
             later: later.items,
             out: std::mem::replace(self, Extracted::new(format)),
         };
-        while let Some(found) = w.later.archives.pop_front() {
-            w.open_found(found);
+        if archives {
+            while let Some(found) = w.later.archives.pop_front() {
+                w.open_found(found);
+            }
         }
         for binary in std::mem::take(&mut w.later.binaries) {
             w.tell_format(binary);
         }
-        *self = w.out;
+        *self = w.end();
     }
 
     fn new(format: &'static str) -> Extracted {
@@ -850,18 +882,7 @@ fn extract_with(
     if let Err(ContainerError(e)) = ext.extract(src, size, &mut w) {
         w.out.error = Some(e);
     }
-    if !w.later.archives.is_empty() || !w.later.binaries.is_empty() {
-        w.out.later = Some(Box::new(Later {
-            lookup: w.lookup,
-            bytes_left: w.bytes_left,
-            consumed: w.consumed,
-            produced: w.produced,
-            seq: w.seq,
-            stop: w.stop.take(),
-            items: w.later,
-        }));
-    }
-    w.out
+    w.end()
 }
 
 /// What reading a member's stream produced.
@@ -871,6 +892,22 @@ enum Got {
 }
 
 impl Walker<'_> {
+    /// What was found, with what is put off.
+    fn end(mut self) -> Extracted {
+        if !self.later.archives.is_empty() || !self.later.binaries.is_empty() {
+            self.out.later = Some(Box::new(Later {
+                lookup: self.lookup,
+                bytes_left: self.bytes_left,
+                consumed: self.consumed,
+                produced: self.produced,
+                seq: self.seq,
+                stop: self.stop,
+                items: self.later,
+            }));
+        }
+        self.out
+    }
+
     fn path(&self, name: &str, seq: u64) -> String {
         self.join(escape_name(name, seq))
     }
@@ -1251,7 +1288,7 @@ impl Walker<'_> {
             Some(_) => classify::settle_npz(first.clone(), &bytes[..], len, self.limits),
         };
         if let (true, &FileClass::Container(kind)) = (first.may_end_as_zip(), &class) {
-            let text = first.is_any_text() && !scanned;
+            let text = first.is_scanned_itself() && !scanned;
             let placed = if text {
                 self.keep(seq, path.clone(), &first, &bytes, None)
             } else {
@@ -1268,12 +1305,12 @@ impl Walker<'_> {
                 kind,
                 bytes,
                 text,
-                as_text: first.is_any_text(),
+                as_text: first.is_scanned_itself(),
                 hidden: false,
             });
             return placed;
         }
-        if let (true, true, Some(cut)) = (scanned, first.is_any_text(), &truncated) {
+        if let (true, true, Some(cut)) = (scanned, first.is_scanned_itself(), &truncated) {
             // The archive at its end is past the cut, and the rest is scanned.
             self.unread(seq, Some(path), cut.clone(), false);
             return Placed::NotRead;
