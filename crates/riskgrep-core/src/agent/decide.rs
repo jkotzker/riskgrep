@@ -284,7 +284,8 @@ pub fn decide(
 }
 
 /// Whether `report` gives a decision whatever the content not read yet
-/// holds, so [`decide`] with `on_partial` left out.
+/// holds, so [`decide`] with `on_partial` left out, and `on_error` too: a file
+/// of which nothing is read may still be read.
 pub fn findings_decide(
     report: &Report,
     unresolved: bool,
@@ -293,6 +294,7 @@ pub fn findings_decide(
 ) -> bool {
     let cfg = ClaudeCodeConfig {
         on_partial: OnPartial::Allow,
+        on_error: Action::Allow,
         ..cfg.clone()
     };
     decide(report, unresolved, &cfg, lines) != Decision::NoOpinion
@@ -575,6 +577,24 @@ mod tests {
             Decision::Ask(_) => "ask",
             Decision::Deny(_) => "deny",
         }
+    }
+
+    /// A file of which nothing is read yet may still be read, so what
+    /// `on_error` makes of it is no decision to leave time for.
+    #[test]
+    fn a_file_not_read_yet_decides_nothing() {
+        let cfg = Config::default().claude_code;
+        let mut t = secret_at(&[]);
+        t.evidence.clear();
+        t.scores.clear();
+        t.status = TargetStatus::Unscanned {
+            reason: "timeout".into(),
+        };
+        let one = report(vec![t.clone()]);
+        assert_ne!(decide(&one, false, &cfg, None), Decision::NoOpinion);
+        assert!(!findings_decide(&one, false, &cfg, None));
+        let both = report(vec![t, secret_at(&[(1, 1)])]);
+        assert!(findings_decide(&both, false, &cfg, None));
     }
 
     /// The view of a text not scanned leaves part of it unjudged, which

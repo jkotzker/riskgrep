@@ -256,6 +256,36 @@ fn archives_that_wait_are_opened_again() {
     }
 }
 
+/// Text whose scan is final is not kept while its archive waits.
+#[test]
+fn text_is_dropped_once_its_scan_is_final() {
+    let d = tempfile::tempdir().unwrap();
+    let mut g = scanner();
+    g.load_engine();
+    let engine = g.engine().unwrap();
+    let mut yara = new_scanner(engine, &g.cfg);
+    for (ahead, waits) in [(PLAIN, false), (DASH, true)] {
+        let file = d.path().join("a.txt");
+        fs::write(&file, behind(ahead, &[("k.ini", text(&key(20)))])).unwrap();
+        let job = Job::File {
+            target: "a.txt".into(),
+            input: file,
+            explicit: true,
+        };
+        let Step::Scan(p) = g.prepare(job, true) else {
+            panic!("the text is to be scanned");
+        };
+        let mut started = g.start(engine, &mut yara, *p);
+        assert_eq!(!started.p.content.bytes.is_empty(), waits);
+        for work in REST {
+            g.go_on(engine, &mut yara, &mut started, work, None);
+        }
+        assert!(started.p.content.bytes.is_empty());
+        let raw = g.settle(started);
+        assert_eq!(raw.status, TargetStatus::Scanned);
+    }
+}
+
 /// What ends up read whole is the same whether or not files share a deadline.
 #[test]
 fn a_call_with_time_reports_what_a_scan_does() {

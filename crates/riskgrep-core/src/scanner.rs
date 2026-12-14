@@ -65,8 +65,8 @@ struct ScoringMeta {
     keys: HashMap<String, String>,
 }
 
-/// No view is scanned, and no archive behind other data read, for longer, whatever the time budget; keeps deadline
-/// arithmetic far from overflow.
+/// No view is scanned, and no archive behind other data read, for longer,
+/// whatever the time budget; keeps deadline arithmetic far from overflow.
 const REST_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 
 enum MetaState {
@@ -355,7 +355,7 @@ struct Walked {
 
 /// What scanning a target's own content found, besides any container's
 /// members.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct OwnScan {
     /// Set when the scan did not finish: why, and nothing below is set.
     failed: Option<String>,
@@ -407,13 +407,21 @@ impl Text {
     }
 }
 
+/// The scan of a target's own content.
+enum Own {
+    Text(Text),
+    /// Final, so that [`Pending::content`] is dropped and takes no memory
+    /// while an archive behind it waits.
+    Done(OwnScan),
+}
+
 /// A target whose scan has begun. [`RiskGrep::start`] scans its content and
 /// the members of an ordinary container as stored. What is left to do is
 /// [`Work`] that never takes away from what that found.
 struct Started {
     p: Pending,
     /// The target's own content, unless it is a container and nothing else.
-    own: Option<Text>,
+    own: Option<Own>,
     /// One for each member of the container read so far, in order.
     members: Vec<Text>,
     /// What is left of the target's time budget.
@@ -438,7 +446,10 @@ const REST: [Work; 3] = [Work::Views, Work::Archives, Work::Views];
 impl Started {
     fn has(&self, work: Work) -> bool {
         match work {
-            Work::Views => self.own.iter().chain(&self.members).any(Text::waits),
+            Work::Views => {
+                let own = matches!(&self.own, Some(Own::Text(t)) if t.waits());
+                own || self.members.iter().any(Text::waits)
+            }
             Work::Archives => {
                 let pending = |w: &Walked| w.extracted.is_pending();
                 self.p.behind.is_some() || self.p.container.as_deref().is_some_and(pending)
@@ -448,6 +459,26 @@ impl Started {
 
     fn waits(&self) -> bool {
         self.has(Work::Views) || self.has(Work::Archives)
+    }
+
+    /// Settle the target's own content, if nothing is left to do for it.
+    fn settle_own(&mut self) {
+        self.own = match self.own.take() {
+            Some(Own::Text(text)) if !text.waits() => {
+                let own = own_scan(&self.p, text.into_scan());
+                self.p.content = Content::default();
+                Some(Own::Done(own))
+            }
+            own => own,
+        };
+    }
+
+    /// What the target's own content has given until now.
+    fn own_scan(&self) -> Option<OwnScan> {
+        self.own.as_ref().map(|own| match own {
+            Own::Text(text) => own_scan(&self.p, text.scan()),
+            Own::Done(own) => own.clone(),
+        })
     }
 }
 
@@ -1716,13 +1747,13 @@ impl RiskGrep {
         };
         let mut s = Started {
             own: content.then(|| {
-                Text::of(text_view::Stored::of(
+                Own::Text(Text::of(text_view::Stored::of(
                     engine,
                     scanner,
                     &p.path_ext,
                     &p.content.bytes,
                     p.text || p.content.decoded.is_some(),
-                ))
+                )))
             }),
             p,
             members: Vec::new(),
@@ -1734,6 +1765,7 @@ impl RiskGrep {
                 w.extracted.tell_formats(&self.cfg.limits, begun + left);
             }
         }
+        s.settle_own();
         let spent = clock::now().saturating_duration_since(begun);
         s.left = left.saturating_sub(spent);
         s
@@ -1799,7 +1831,10 @@ impl RiskGrep {
                     other => other,
                 };
                 let p = &s.p;
-                s.own = s.own.take().map(|t| view(t, &p.path_ext, &p.content));
+                s.own = match s.own.take() {
+                    Some(Own::Text(t)) => Some(Own::Text(view(t, &p.path_ext, &p.content))),
+                    own => own,
+                };
                 if let Some(w) = &p.container {
                     s.members = std::mem::take(&mut s.members)
                         .into_iter()
@@ -1807,6 +1842,7 @@ impl RiskGrep {
                         .map(|(t, m)| view(t, &member_path(p, m), &m.content))
                         .collect();
                 }
+                s.settle_own();
                 scanner.set_timeout(limits.time_budget);
             }
             Work::Archives => {
@@ -1829,8 +1865,12 @@ impl RiskGrep {
 
     /// The result of a started target. Whatever of its work is not done counts
     /// as not read, for lack of time.
-    fn settle(&self, s: Started) -> Raw {
-        let own = s.own.map(Text::into_scan);
+    fn settle(&self, mut s: Started) -> Raw {
+        let own = match s.own.take() {
+            Some(Own::Text(text)) => Some(own_scan(&s.p, text.into_scan())),
+            Some(Own::Done(own)) => Some(own),
+            None => None,
+        };
         let members = s.members.into_iter().map(Text::into_scan).collect();
         self.settle_scans(&s.p, own, members)
     }
@@ -1838,7 +1878,7 @@ impl RiskGrep {
     /// [`RiskGrep::settle`] for a target that is gone on with later.
     fn settle_now(&self, s: &Started) -> Raw {
         let members = s.members.iter().map(Text::scan).collect();
-        self.settle_scans(&s.p, s.own.as_ref().map(Text::scan), members)
+        self.settle_scans(&s.p, s.own_scan(), members)
     }
 
     /// The result of a target whose own content gave `own` and whose members,
@@ -1846,10 +1886,9 @@ impl RiskGrep {
     fn settle_scans(
         &self,
         p: &Pending,
-        own: Option<Result<Scan, Cause>>,
+        own: Option<OwnScan>,
         members: Vec<Result<Scan, Cause>>,
     ) -> Raw {
-        let own = own.map(|scan| own_scan(p, scan));
         if let Some(w) = &p.container {
             return self.settle_container(p, &w.extracted, own, members);
         }
