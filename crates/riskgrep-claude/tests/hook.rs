@@ -219,14 +219,14 @@ impl Env {
         self.run_with(lone_hook(), tool, tool_input)
     }
 
-    /// A hook time budget that a loaded machine will not use up, for tests
-    /// that need a view to finish.
+    /// Time budgets, for the call and for each file, that a loaded machine
+    /// will not use up, for tests that need a view or a PDF to finish.
     fn long_budget(&self) {
         let cfg = self.home.path().join(".config/riskgrep");
         fs::create_dir_all(&cfg).unwrap();
         fs::write(
             cfg.join("config.toml"),
-            "[claude_code]\ntime_budget_ms = 60000\n",
+            "[limits]\ntime_budget_ms = 60000\n[claude_code]\ntime_budget_ms = 60000\n",
         )
         .unwrap();
     }
@@ -2270,7 +2270,7 @@ fn a_secret_in_a_pdf_is_denied_and_names_its_page() {
     let (d, reason) = e
         .run_with(hook_exe(), "Read", json!({ "file_path": f }))
         .decision();
-    assert_eq!(d, "deny");
+    assert_eq!(d, "deny", "{reason}");
     assert!(reason.contains("scored secret 95.0"), "{reason}");
     assert!(reason.contains("report.pdf!/page/2"), "{reason}");
     let clean = e.write("clean.pdf", &synth::pdf(&["Cover", "Nothing here"]));
@@ -2305,6 +2305,9 @@ fn slow_pdfs_leave_time_for_the_files_after_them() {
 
 #[test]
 fn pdfs_are_read_whatever_is_slow_beside_them() {
+    // Not counted in the reader's time: loading it from a busy disk.
+    let reader = env!("CARGO_BIN_EXE_riskgrep-claude-pdf-reader");
+    output(&mut Command::new(reader));
     let e = Env::new();
     e.user_config("[claude_code]\ntime_budget_ms = 8000\n");
     e.write("slow.pdf", &synth::pdf_endless("Cover"));
