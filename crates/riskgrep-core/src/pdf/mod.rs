@@ -37,7 +37,7 @@ mod text;
 /// Bumped whenever the text read from some document changes, so that cached
 /// evidence of the old text is not used. A new version of the library may change
 /// it too.
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 
 /// The helper's first bytes. They name the release, so that a helper left over
 /// from another one is never used.
@@ -84,6 +84,9 @@ pub mod flag {
     pub const UNNAMED: u8 = 32;
     /// A form drawn again after the limit on reading such forms again.
     pub const CAPPED: u8 = 64;
+    /// No text, but images that cover much of the page. Never with another
+    /// flag.
+    pub const IMAGES: u8 = 128;
 }
 
 /// The share of a page's glyphs, in percent, that may stand for no character
@@ -200,7 +203,7 @@ mod tests {
     /// version of one of the library's crates needs a new one. Change both
     /// here, never the library alone.
     const CHECKED: (u8, &str) = (
-        2,
+        3,
         "ccitt 0.6.0, cmap 0.1.2, font 0.6.0, interpret 0.10.0, jbig2 0.5.0, \
          jpeg2000 0.6.0, postscript 0.2.0, syntax 0.10.0",
     );

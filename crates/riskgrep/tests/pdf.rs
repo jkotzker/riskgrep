@@ -5,7 +5,7 @@
 
 use riskgrep_core::classify::Limits;
 use riskgrep_core::config::Config;
-use riskgrep_core::container::pdf::PDF;
+use riskgrep_core::container::pdf::{NO_TEXT, PDF};
 use riskgrep_core::container::{self, Cause, ContainerKind, Extracted};
 use riskgrep_core::model::{TargetReport, TargetStatus};
 use riskgrep_core::pdf::helper::{self, Answer, Document, PageText};
@@ -983,6 +983,80 @@ fn a_document_without_text_is_unscanned() {
     assert_eq!(unscanned(&x), why);
     let x = extract(&PdfDoc::default().finish(&[], ""));
     assert_eq!(unscanned(&x), "pdf has no readable page");
+}
+
+/// A document with a page for each of `pages`: what it draws, with Helvetica as
+/// `/F1`, an image as `/I`, a form that draws the image on the unit square as
+/// `/F`, and a pattern that does as `/P`.
+fn pictures(pages: &[&str]) -> Vec<u8> {
+    let mut d = PdfDoc::default();
+    let image = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8";
+    let i = d.stream(&format!("{image} /ColorSpace /DeviceGray"), b"x");
+    let own = format!("/Resources << /XObject << /I {i} 0 R >> >>");
+    let f = d.stream(&format!("{FORM} {own}"), b"/I Do");
+    let tile = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1";
+    let size = "/BBox [0 0 1 1] /XStep 1 /YStep 1";
+    let p = d.stream(&format!("{tile} {size} {own}"), b"/I Do");
+    let named = format!("/XObject << /I {i} 0 R /F {f} 0 R >> /Pattern << /P {p} 0 R >>");
+    let pages: Vec<String> = pages
+        .iter()
+        .map(|c| page(&mut d, c.as_bytes(), &named, ""))
+        .collect();
+    d.finish(&pages, "")
+}
+
+/// Text in images is not read, so a page that shows nothing else is not passed
+/// over in a document that has text.
+#[test]
+fn pages_that_show_only_images_make_a_document_partial() {
+    const TEXT: &str = "BT /F1 12 Tf 72 700 Td (TOKEN) Tj ET";
+    const SCAN: &str = "q 612 0 0 792 0 0 cm /I Do Q";
+    for shown in [
+        SCAN,
+        // In a form, in strips, turned, inline, and with lines and shapes.
+        "q 612 0 0 792 0 0 cm /F Do Q",
+        "q 612 0 0 200 0 0 cm /I Do Q q 612 0 0 200 0 200 cm /I Do Q",
+        "q 612 0 0 200 0 0 cm /F Do Q q 612 0 0 200 0 200 cm /F Do Q",
+        "q 0 792 -612 0 612 0 cm /I Do Q",
+        "q 612 0 0 792 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /G ID x EI Q",
+        "0 0 612 792 re W n 9 9 m 90 90 l S q 612 0 0 792 0 0 cm /I Do Q 5 5 20 20 re f",
+    ] {
+        let x = extract(&pictures(&[shown, TEXT, shown, "", shown]));
+        assert_eq!(
+            texts(&x),
+            [("page/2".to_string(), "TOKEN".to_string())],
+            "{shown}"
+        );
+        let why = "3 pages show only images, page 1 the first; text in images is not read";
+        assert_eq!(
+            partial(&x),
+            format!("members 2..4 not scanned ({why})"),
+            "{shown}"
+        );
+    }
+    let x = extract(&pictures(&[TEXT, SCAN]));
+    let why = "page 2 shows only images; text in images is not read";
+    assert_eq!(partial(&x), format!("member 2 not scanned ({why})"));
+
+    // Nothing that could hold text is passed over on these.
+    for other in [
+        "",
+        "9 9 m 90 90 l S 5 5 500 700 re f",
+        // A logo, also where it is drawn on many pages, and an ornament.
+        "q 90 0 0 40 72 700 cm /I Do Q",
+        "q 90 0 0 40 72 700 cm /F Do Q",
+        "q 612 0 0 300 0 400 cm /I Do Q",
+        // An image behind text, or with a text layer.
+        "q 612 0 0 792 0 0 cm /I Do Q BT /F1 12 Tf 3 Tr 72 700 Td (TOKEN) Tj ET",
+        // Known limits.
+        "/Pattern cs /P scn 0 0 612 792 re f",
+    ] {
+        let x = extract(&pictures(&[TEXT, other, other]));
+        assert_eq!(x.status(), TargetStatus::Scanned, "{other}");
+    }
+
+    // Without any text, the document is what it was.
+    assert_eq!(unscanned(&extract(&pictures(&[SCAN, "", SCAN]))), NO_TEXT);
 }
 
 #[test]

@@ -47,6 +47,11 @@ const END: &[u8] = b"RiskGrepEndOfStream";
 const AGAIN_MAX: usize = 1 << 20;
 const AGAIN_COST: usize = 16;
 
+/// The share of a page, in percent, that its images must cover for a page
+/// without text to count as one that shows images. Less is a logo or an
+/// ornament.
+const IMAGES_MIN_PERCENT: f64 = 50.0;
+
 /// Forms drawn inside each other that are read in place. Deeper ones are read
 /// by themselves.
 const DEPTH_MAX: usize = 64;
@@ -96,6 +101,8 @@ struct Reader<'a> {
     cache: InterpreterCache<'a>,
     /// Streams known to draw no text and nothing else that could.
     blank: HashSet<ObjectIdentifier>,
+    /// The area that the images of a form cover, in the form's own units.
+    images: HashMap<ObjectIdentifier, f64>,
     /// Type 3 fonts whose glyphs were read. Text in a glyph is given to the
     /// first page with the font.
     fonts: HashSet<ObjectIdentifier>,
@@ -230,6 +237,8 @@ struct Active {
     found: Found,
     /// Whether nothing it draws was left out for being drawn by itself.
     whole: bool,
+    /// The area that its images cover, in the page's units.
+    images: f64,
 }
 
 /// The matrix a stream is drawn with, exactly: however small the page is
@@ -311,8 +320,9 @@ impl<'a> Reader<'a> {
             place: [0; 6],
             found: Found::default(),
             whole: true,
+            images: 0.0,
         };
-        run.stream(whole, data, State::default(), &scope);
+        let (_, whole) = run.stream(whole, data, State::default(), &scope);
         let mut values = Vec::new();
         for annotation in content::annotations(page) {
             for stream in content::appearances(&annotation) {
@@ -346,6 +356,15 @@ impl<'a> Reader<'a> {
         if layer.unmapped * 100 > layer.glyphs * UNMAPPED_MAX_PERCENT {
             out.flags |= flag::UNMAPPED;
         }
+        let page = page.intersected_crop_box();
+        let area = (page.width() * page.height()).abs();
+        if out.flags == 0
+            && out.text.trim().is_empty()
+            && whole.images * 100.0 >= area * IMAGES_MIN_PERCENT
+            && whole.images > 0.0
+        {
+            out.flags = flag::IMAGES;
+        }
         out
     }
 }
@@ -356,12 +375,15 @@ impl<'a> Reading<'a, '_> {
     /// they are read again where that matters.
     fn draw(&mut self, stream: Stream<'a>, mut state: State<'a>, outer: &Rc<Scope<'a>>) {
         let id = stream.obj_id();
-        if self.reader.blank.contains(&id) {
-            return;
-        }
         let dict = stream.dict();
         if let Some(matrix) = dict.get::<[f64; 6]>(b"Matrix") {
             state.transform(Affine::new(matrix));
+        }
+        // Taken from what is known of it, where it is not read again.
+        let scale = state.matrix.determinant().abs();
+        let images = self.reader.images.get(&id).map_or(0.0, |a| a * scale);
+        if self.reader.blank.contains(&id) {
+            return self.image(images);
         }
         let font = state.font.as_ref().map_or(0, |f| f.at);
         let full = (id, font, outer.names());
@@ -391,7 +413,7 @@ impl<'a> Reading<'a, '_> {
             // Where it was the last to show text, that would only come twice.
             // After other text, what follows may go on from its end.
             if known || self.placed.get(&(key, place)) == Some(&self.shown) {
-                return;
+                return self.image(images);
             }
         }
         let same = |a: &Active| a.key.is_some_and(|k| k.0 == id);
@@ -416,8 +438,13 @@ impl<'a> Reading<'a, '_> {
             place,
             found: Found::default(),
             whole: true,
+            images: 0.0,
         };
         let (blank, active) = self.stream(active, data, state, scope);
+        if active.images > 0.0 {
+            self.reader.images.insert(id, active.images / scale);
+            self.image(active.images);
+        }
         // One that uses names of its caller may find others on another page.
         if blank && flags == 0 && !active.found.names {
             self.reader.blank.insert(id);
@@ -430,6 +457,13 @@ impl<'a> Reading<'a, '_> {
         if active.whole {
             self.keys.insert(key);
             self.placed.insert((key, place), self.shown);
+        }
+    }
+
+    /// The stream being read draws images that cover `area`.
+    fn image(&mut self, area: f64) {
+        if let Some(a) = self.active.last_mut() {
+            a.images += area;
         }
     }
 
@@ -490,18 +524,21 @@ impl<'a> Reading<'a, '_> {
     }
 
     /// Draw what `name` stands for in `named`, if that can draw text. Returns
-    /// whether it can, or is missing.
+    /// whether it can, or is missing. An image covers `unit`.
     fn named(
         &mut self,
         named: &Dict<'a>,
         name: &Name<'_>,
+        unit: f64,
         read: impl FnOnce(&mut Self, Stream<'a>),
     ) -> bool {
         match content::follow(named, name, self.xref) {
             Some(Object::Stream(s)) => {
                 let kind = s.dict().get::<Name<'_>>(b"Subtype");
                 let image = kind.is_some_and(|k| k.as_ref() == b"Image");
-                if !image {
+                if image {
+                    self.image(unit);
+                } else {
                     read(self, s);
                 }
                 !image
@@ -661,10 +698,12 @@ impl<'a> Reading<'a, '_> {
                     if in_text {
                         self.settle(&mut state);
                     }
-                    more |= self.named(&resources.x_objects, x.0, |run, form| {
+                    let unit = state.matrix.determinant().abs();
+                    more |= self.named(&resources.x_objects, x.0, unit, |run, form| {
                         run.draw(form, state.clone(), scope);
                     });
                 }
+                Op::InlineImage(_) => self.image(state.matrix.determinant().abs()),
                 Op::NonStrokeColorNamed(n) => {
                     if let Some(name) = n.1.filter(|n| names.insert((b'p', n.to_vec()))) {
                         more |= self.pattern(name, &state, scope);
@@ -689,7 +728,7 @@ impl<'a> Reading<'a, '_> {
 
     fn pattern(&mut self, name: &Name<'_>, state: &State<'a>, scope: &Rc<Scope<'a>>) -> bool {
         self.found(scope.owner, |f| f.names = true);
-        self.named(&scope.resources.patterns, name, |run, pattern| {
+        self.named(&scope.resources.patterns, name, 0.0, |run, pattern| {
             run.wait(pattern, state.around(), scope);
         })
     }
