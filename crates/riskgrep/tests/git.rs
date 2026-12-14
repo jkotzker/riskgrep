@@ -885,6 +885,52 @@ fn a_finding_in_the_part_read_still_blocks_with_on_partial_allow() {
     }
 }
 
+/// An archive that is read in part makes the file `partial`, which
+/// `on_partial` decides. The text ahead of it was read whole, so a secret
+/// committed there before blocks nothing new, as without the archive; one in
+/// the archive, or in a text that was not read whole, always counts.
+#[test]
+fn an_archive_read_in_part_leaves_old_findings_of_the_text_out() {
+    let key = |seed| format!("id = \"{}\"\n", synth::fake_secret("aws_access_key", seed));
+    let text = key(61) + &"# an ordinary line of text\n".repeat(400);
+    let file = |added: &str, members: &[(&str, Vec<u8>)]| {
+        let mut members = members.to_vec();
+        members.push(("x.bin", b"\0\x01\x02".repeat(9)));
+        [text.as_bytes(), added.as_bytes(), &synth::zip(&members)].concat()
+    };
+    let plain = [("a.txt", b"a plain line\n".to_vec())];
+    let found = [("a.ini", key(62).into_bytes())];
+    let allow = "[git]\non_partial = \"allow\"\n";
+    let sampled = format!("[limits]\ntext_max = 4096\nsample = 1024\n{allow}");
+    for (what, config, members, added, code, says) in [
+        ("default", "", &plain, "a new line\n", 1, "member 2"),
+        ("allowed", allow, &plain, "a new line\n", 0, ""),
+        ("new key", allow, &plain, &*key(63), 1, "secret "),
+        (
+            "in the archive",
+            allow,
+            &found,
+            "a new line\n",
+            1,
+            "secret ",
+        ),
+        ("sampled", &*sampled, &plain, "a new line\n", 1, "secret "),
+    ] {
+        let r = Repo::new();
+        r.write("install.run", file("", members));
+        r.stage("install.run");
+        r.git(&["commit", "-q", "--no-verify", "-m", "old"]);
+        r.write("install.run", file(added, members));
+        r.stage("install.run");
+        r.write(".riskgrep.toml", config);
+        let out = r.pre_commit().output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{what}: {err}");
+        assert!(err.contains(says), "{what}: {err}");
+        assert_eq!(err.contains("secret "), says == "secret ", "{what}: {err}");
+    }
+}
+
 #[test]
 fn a_safetensors_file_past_its_cap_follows_on_partial() {
     // 100 MiB takes an unoptimized build longer than the default budget.

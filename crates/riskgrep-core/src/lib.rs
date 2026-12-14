@@ -8,6 +8,7 @@ pub mod config;
 pub mod container;
 pub mod encoding;
 pub mod engine;
+mod formats;
 pub mod lines;
 pub mod mcp;
 pub mod meta;

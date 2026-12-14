@@ -2038,6 +2038,50 @@ fn a_file_read_in_part_follows_on_partial() {
     }
 }
 
+/// The lines of a text read whole are known whatever is not read of the
+/// archive behind it, which `on_partial` decides. A finding in the archive, or
+/// in a text not read whole, gets no allowance.
+#[test]
+fn an_archive_read_in_part_leaves_the_lines_of_the_text_known() {
+    let e = Env::new();
+    let text = numbered(1200, &[(600, aws_line(71))]);
+    let file = |first: (&str, Vec<u8>)| {
+        let unknown = ("x.bin", b"\0\x01\x02".repeat(9));
+        [text.as_bytes(), &synth::zip(&[first, unknown])].concat()
+    };
+    let f = e.write("a.run", &file(("a.txt", b"a plain line\n".to_vec())));
+    let budget = "[claude_code]\ntime_budget_ms = 600000\n";
+    let allow = format!("{budget}on_partial = \"allow\"\n");
+    let d = |f: &Path, o, l| read_decision(&e, f, o, l);
+
+    e.user_config(budget);
+    let (far, reason) = d(&f, Some(1), Some(20));
+    assert_eq!(far, "ask", "{reason}");
+    assert!(reason.contains("member 2"), "{reason}");
+    assert!(!reason.contains(" scored "), "{reason}");
+    let (near, reason) = d(&f, Some(590), Some(20));
+    assert_eq!(near, "deny");
+    assert!(reason.contains(" on line 600."), "{reason}");
+    assert_eq!(d(&f, None, None).0, "deny");
+
+    e.user_config(&allow);
+    assert_eq!(d(&f, Some(1), Some(20)).0, "none");
+    assert_eq!(d(&f, Some(590), Some(20)).0, "deny");
+    assert_eq!(d(&f, None, None).0, "deny");
+
+    let g = e.write("b.run", &file(("a.ini", aws_line(72).into_bytes())));
+    assert_eq!(d(&g, Some(1), Some(20)).0, "deny", "in the archive");
+
+    // Read at both ends, the last of which holds the line.
+    e.user_config(&format!(
+        "[limits]\ntext_max = 4096\nsample = 1024\n{allow}"
+    ));
+    let text = numbered(1200, &[(2, aws_line(73))]);
+    let archive = synth::zip(&[("x.bin", b"\0\x01\x02".repeat(9))]);
+    let h = e.write("c.run", &[text.as_bytes(), &archive].concat());
+    assert_eq!(d(&h, Some(500), Some(20)).0, "deny", "sampled");
+}
+
 #[test]
 fn a_finding_in_the_part_read_keeps_its_decision() {
     let e = Env::new();
@@ -2105,7 +2149,7 @@ fn an_archive_of_only_unknown_binaries_follows_on_skipped() {
     e.user_config("[claude_code]\non_skipped = \"ask\"\n");
     let (d, reason) = read_decision(&e, &f, None, None);
     assert_eq!(d, "ask", "{reason}");
-    assert!(reason.contains("unknown format"), "{reason}");
+    assert!(reason.contains("another binary file"), "{reason}");
 }
 
 /// A file name with control characters is written escaped in the decision

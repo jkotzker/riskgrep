@@ -76,7 +76,7 @@ pub fn plan_job(plan: McpPlan, name: &str) -> Result<Option<Job>, Decision> {
 
 /// What the scanning thread sends.
 enum Sent {
-    /// [`Progress::Stored`], and when the views must end. Sent together, so
+    /// [`Progress::Stored`], and when the rest must end. Sent together, so
     /// that the shorter wait never starts without the report.
     Stored(Report, Instant),
     /// [`Progress::Viewed`].
@@ -88,9 +88,10 @@ enum Sent {
 /// is the reason to give with the integration's `on_error` action.
 ///
 /// Every file is scanned as stored before the normalized view of any text
-/// is, and the views never cost a finding: when they do not end in time, the
-/// report has what was found until then, with the files whose view is missing
-/// `partial`. `decides` says whether the findings of a report already give a
+/// is, and before any archive behind other data is read, so neither costs a
+/// finding: when they do not end in time, the report has what was found until
+/// then, with the files that miss one `partial`, or `unscanned` when nothing
+/// of them was scanned. `decides` says whether the findings of a report already give a
 /// decision to explain (see [`views_end`]).
 pub fn scan_within(
     cfg: Config,
@@ -111,15 +112,17 @@ pub fn scan_within(
                 let mut tell = |p| {
                     let _ = tx.send(match p {
                         Progress::Stored(report) => {
-                            until = views_end(decides(&report), clock::now(), deadline);
-                            Sent::Stored(report, until)
+                            let now = clock::now();
+                            let end = views_end(decides(&report), now, deadline);
+                            until = checks_end(now, end);
+                            Sent::Stored(report, end)
                         }
                         Progress::Viewed(at, target) => Sent::Viewed(at, target),
                     });
                     until
                 };
                 let call = Call {
-                    until: stored_end(clock::now(), deadline),
+                    until: checks_end(clock::now(), deadline),
                     tell: &mut tell,
                 };
                 let done = scan_telling(cfg, root.as_deref(), &cwd, job, call);
@@ -132,17 +135,18 @@ pub fn scan_within(
     receive(&rx, deadline)
 }
 
-/// When the last match of a stored text must be checked, for a call that
-/// starts at `now`: a twentieth of its time is left to report the findings
-/// and decide on them.
-fn stored_end(now: Instant, deadline: Instant) -> Instant {
+/// When the last match must be checked by work that starts at `now` and is
+/// waited for until `deadline`: a twentieth of its time is left to report the
+/// findings and decide on them.
+fn checks_end(now: Instant, deadline: Instant) -> Instant {
     deadline - deadline.saturating_duration_since(now) / 20
 }
 
-/// When the views must end, once the stored texts are scanned at `now`. When
-/// those already give a decision (`decided`), there is still work to do on it
-/// before `deadline`, such as trying the masked view it may offer, so half of
-/// the time left stays free for that.
+/// When the views, and the archives behind other data, must end, once the
+/// stored texts are scanned at `now`. When those already give a decision
+/// (`decided`), there is still work to do on it before `deadline`, such as
+/// trying the masked view it may offer, so half of the time left stays free
+/// for that.
 fn views_end(decided: bool, now: Instant, deadline: Instant) -> Instant {
     if decided {
         now + deadline.saturating_duration_since(now) / 2
@@ -396,5 +400,14 @@ mod tests {
         assert_eq!(views_end(true, now, secs(10)), secs(5));
         assert_eq!(views_end(false, now, secs(10)), secs(10));
         assert_eq!(views_end(true, secs(3), secs(2)), secs(3));
+    }
+
+    /// What the last checks found is still reported before the wait ends.
+    #[test]
+    fn checks_end_before_the_wait_for_them_does() {
+        let now = Instant::now();
+        let secs = |n| now + Duration::from_secs(n);
+        assert_eq!(checks_end(now, secs(20)), secs(19));
+        assert_eq!(checks_end(secs(3), secs(2)), secs(2));
     }
 }
