@@ -127,7 +127,7 @@ walk_files = 20000
 
 `limits.walk_files` is the most files one directory walk visits (default 10,000); a directory with more is reported unscanned, and the Claude Code hook applies the same limit to the files a `Grep` would search, to directory walks, and to the names a `Glob` or a directory-listing MCP tool would reveal.
 
-Zip archives (and jar, docx, xlsx, and wheel files, self-extracting archives, and zip applications), tar archives, and gzip files (`.tar.gz`, `.tgz`, and `.gz`) are opened and their members scanned like files; findings name the member as `archive.zip!/path/in/archive`, `archive.tar.gz!/path/in/archive`, or `app.log.gz!/app.log`. The members of one archive, nested archives included, share these limits, shown with their defaults:
+Zip archives (and jar, docx, xlsx, wheel, and 1Password `.1pux` files, self-extracting archives, and zip applications), tar archives, and gzip files (`.tar.gz`, `.tgz`, and `.gz`) are opened and their members scanned like files; findings name the member as `archive.zip!/path/in/archive`, `archive.tar.gz!/path/in/archive`, or `app.log.gz!/app.log`. The members of one archive, nested archives included, share these limits, shown with their defaults:
 
 ```toml
 [limits]

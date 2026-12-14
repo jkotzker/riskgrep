@@ -617,6 +617,10 @@ pub const CREDENTIAL_FILE_KINDS: &[&str] = &[
     "otpauth_migration",
     "bitwarden_json",
     "onepassword_json",
+    "onepassword_json_password_item",
+    "onepassword_json_concealed",
+    "onepassword_json_history",
+    "onepassword_json_reordered",
     "lastpass_csv",
     "chrome_csv",
     "apple_csv",
@@ -669,6 +673,7 @@ pub const CREDENTIAL_FILE_KINDS: &[&str] = &[
     "apple_csv_bom_crlf",
     "bitwarden_csv_bom_crlf",
     "onepassword_1pif_no_password",
+    "onepassword_json_no_password",
     "firefox_csv_header_only",
     "keepass_xml_no_password",
     "keepass_csv_header_only",
@@ -710,6 +715,102 @@ fn logins(r: &mut Rng, n: usize) -> Vec<Login> {
             password: r.pick(PASSWORD_CHARS, 18),
         })
         .collect()
+}
+
+/// The `export.data` member of a 1Password `.1pux` export, after the layout
+/// of <https://support.1password.com/1pux-format/>: accounts, then vaults,
+/// then items with `details` and `overview`. `kind` says where the three
+/// items hold their secrets: `onepassword_json` in the two designated
+/// `loginFields`; `_concealed` in a concealed section field; `_history` in
+/// `passwordHistory`; `_password_item` in a `password` member (the format page
+/// does not say where a Password item keeps its value); `_reordered` as
+/// `onepassword_json`, with each account's vaults ahead of its `attrs`;
+/// `_no_password` nowhere (secure notes).
+fn onepassword_export(out: &mut String, r: &mut Rng, kind: &str) {
+    let (account, vault) = (uuid_text(r), uuid_text(r));
+    let attrs = format!(
+        "\"attrs\":{{\"accountName\":\"Example\",\"name\":\"Example User\",\
+         \"avatar\":\"\",\"email\":\"user@example.test\",\"uuid\":\"{account}\",\
+         \"domain\":\"https://my.example.test/\"}}"
+    );
+    let reordered = kind == "onepassword_json_reordered";
+    out.push_str("{\"accounts\":[{");
+    if !reordered {
+        out.push_str(&attrs);
+        out.push(',');
+    }
+    write!(
+        out,
+        "\"vaults\":[{{\"attrs\":{{\"uuid\":\"{vault}\",\
+         \"desc\":\"\",\"avatar\":\"\",\"name\":\"Personal\",\"type\":\"P\"}},\"items\":["
+    )
+    .unwrap();
+    let list = logins(r, 3);
+    for (i, l) in list.iter().enumerate() {
+        let sep = if i + 1 < list.len() { "," } else { "" };
+        let id = uuid_text(r);
+        let (user, password) = (&l.user, &l.password);
+        let section = |value: &str| {
+            format!(
+                "\"sections\":[{{\"title\":\"Extra\",\"name\":\"extra\",\"fields\":[\
+                 {{\"title\":\"Key\",\"id\":\"key\",\"value\":{{\"concealed\":\"{value}\"}}}}]}}]"
+            )
+        };
+        let login = |name: &str, value: &str, field: &str| {
+            format!(
+                "{{\"value\":\"{value}\",\"id\":\"\",\"name\":\"{name}\",\
+                 \"fieldType\":\"{field}\",\"designation\":\"{name}\"}}"
+            )
+        };
+        let mut logins = String::new();
+        let mut note = String::new();
+        let mut sections = "\"sections\":[]".to_string();
+        let mut history = String::new();
+        let mut extra = String::new();
+        let category = match kind {
+            "onepassword_json_password_item" => {
+                extra = format!(",\"password\":\"{password}\"");
+                "005"
+            }
+            "onepassword_json_concealed" => {
+                sections = section(password);
+                "112"
+            }
+            "onepassword_json_history" => {
+                history = format!("{{\"value\":\"{password}\",\"time\":1500000000}}");
+                "005"
+            }
+            "onepassword_json_no_password" => {
+                note = "Remember to water the plants.".into();
+                sections = section("");
+                "003"
+            }
+            _ => {
+                logins = format!(
+                    "{},{}",
+                    login("username", user, "T"),
+                    login("password", password, "P")
+                );
+                "001"
+            }
+        };
+        write!(
+            out,
+            "{{\"uuid\":\"{id}\",\"favIndex\":0,\"createdAt\":1600000000,\"updatedAt\":1600000000,\
+             \"trashed\":false,\"categoryUuid\":\"{category}\",\"details\":{{\"loginFields\":[{logins}],\
+             \"notesPlain\":\"{note}\",{sections},\"passwordHistory\":[{history}]{extra}}},\
+             \"overview\":{{\"subtitle\":\"{user}\",\"urls\":[{{\"label\":\"\",\"url\":\"{}\"}}],\
+             \"title\":\"{}\",\"url\":\"{}\"}}}}{sep}",
+            l.url, l.name, l.url
+        )
+        .unwrap();
+    }
+    out.push_str("]}]");
+    if reordered {
+        out.push(',');
+        out.push_str(&attrs);
+    }
+    out.push_str("}]}\n");
 }
 
 fn uuid_text(r: &mut Rng) -> String {
@@ -930,34 +1031,12 @@ pub fn credential_file(kind: &str, seed: u64) -> Vec<u8> {
             }
             out.push_str("  ]\n}\n");
         }
-        "onepassword_json" => {
-            let (account, vault) = (uuid_text(&mut r), uuid_text(&mut r));
-            write!(
-                out,
-                "{{\"accounts\":[{{\"attrs\":{{\"accountName\":\"Example\",\"name\":\"Example User\",\
-                 \"avatar\":\"\",\"email\":\"user@example.test\",\"uuid\":\"{account}\",\
-                 \"domain\":\"https://my.example.test/\"}},\"vaults\":[{{\"attrs\":{{\"uuid\":\"{vault}\",\
-                 \"desc\":\"\",\"avatar\":\"\",\"name\":\"Personal\",\"type\":\"P\"}},\"items\":["
-            )
-            .unwrap();
-            let list = logins(&mut r, 3);
-            for (i, l) in list.iter().enumerate() {
-                let sep = if i + 1 < list.len() { "," } else { "" };
-                let id = uuid_text(&mut r);
-                write!(
-                    out,
-                    "{{\"uuid\":\"{id}\",\"favIndex\":0,\"createdAt\":1600000000,\"updatedAt\":1600000000,\
-                     \"trashed\":false,\"categoryUuid\":\"001\",\"details\":{{\"loginFields\":[\
-                     {{\"value\":\"{}\",\"id\":\"\",\"name\":\"username\",\"fieldType\":\"T\",\"designation\":\"username\"}},\
-                     {{\"value\":\"{}\",\"id\":\"\",\"name\":\"password\",\"fieldType\":\"P\",\"designation\":\"password\"}}],\
-                     \"notesPlain\":\"\",\"sections\":[],\"passwordHistory\":[]}},\"overview\":{{\"subtitle\":\"{}\",\
-                     \"urls\":[{{\"label\":\"\",\"url\":\"{}\"}}],\"title\":\"{}\",\"url\":\"{}\"}}}}{sep}",
-                    l.user, l.password, l.user, l.url, l.name, l.url
-                )
-                .unwrap();
-            }
-            out.push_str("]}]}]}\n");
-        }
+        "onepassword_json"
+        | "onepassword_json_password_item"
+        | "onepassword_json_concealed"
+        | "onepassword_json_history"
+        | "onepassword_json_reordered"
+        | "onepassword_json_no_password" => onepassword_export(&mut out, &mut r, kind),
         "lastpass_csv" => {
             let head = csv_row(&[
                 "url", "username", "password", "totp", "extra", "name", "grouping", "fav",

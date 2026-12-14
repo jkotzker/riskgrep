@@ -2,8 +2,8 @@
 // bundle file names) so the binary files are scored rather than skipped. The
 // contents are encrypted, so the weight is in the ask band, below the deny
 // threshold: a whole vault leaving the machine can still be attacked offline.
-// 1Password `.1pux` exports and its SQLite database are not covered here
-// (zip and SQLite files are not read).
+// A 1Password `.1pux` export is not encrypted: its `export.data` member is a
+// plaintext export (the 1Password rules in credentials.yar).
 
 // KeePass: signature 9AA2D903, then B54BFB67 (KDBX 2.x to 4.x) or B54BFB65
 // (KDB 1.x).

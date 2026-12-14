@@ -115,14 +115,19 @@ rule bitwarden_json_export {
     $hdr in (0..200) and $items and $login and $pw
 }
 
-// source: 1Password export.data, the JSON member of a 1PUX export, once
-// unzipped:  https://support.1password.com/1pux-format/
-// (accounts, then vaults, then items whose loginFields carry a field with
-// the designation "password")
+// source: 1Password export.data, the JSON member of a 1PUX export (a zip with
+// export.attributes, export.data, and a files folder):
+//   https://support.1password.com/1pux-format/
+// (accounts, then vaults, then items). This rule is the documented layout
+// with a login field that has the designation "password", whatever the file
+// is called; the next one covers the other places a password can be. An
+// export that holds none is not an export of credentials.
 rule onepassword_json_export {
   meta:
     category = "secret"
     weight = 95
+    family = "onepassword_export"
+    family_cap = 95
   strings:
     $hdr = /\{[ \t\r\n]*"accounts"[ \t\r\n]*:[ \t\r\n]*\[[ \t\r\n]*\{[ \t\r\n]*"attrs"/
     $vaults = /"vaults"[ \t\r\n]*:/
@@ -130,6 +135,38 @@ rule onepassword_json_export {
     $pw = /"designation"[ \t\r\n]*:[ \t\r\n]*"password"/
   condition:
     $hdr in (0..64) and $vaults and $login and $pw
+}
+
+// The same export with a password anywhere else: a concealed value in a
+// section field or an entry of passwordHistory, both on that page, or a
+// non-empty `password` member (the page does not say where an item of the
+// Password kind keeps its value). Also the `export.data` member of a `.1pux`
+// archive with its JSON keys in any order, login field included: the archive
+// name and the member name together identify it, neither alone.
+// No pattern of this rule is named `$hdr`, `$re`, or `$hit`, so it reports no
+// location, on purpose: `riskgrep show` masks what a rule locates, and
+// refuses a file with a match it cannot locate, which is better than a view
+// that prints the passwords.
+rule onepassword_export_values {
+  meta:
+    category = "secret"
+    weight = 95
+    family = "onepassword_export"
+    family_cap = 95
+  strings:
+    $layout = /\{[ \t\r\n]*"accounts"[ \t\r\n]*:[ \t\r\n]*\[[ \t\r\n]*\{[ \t\r\n]*"attrs"/
+    $vaults = /"vaults"[ \t\r\n]*:/
+    $login = /"loginFields"[ \t\r\n]*:/
+    $pw = /"designation"[ \t\r\n]*:[ \t\r\n]*"password"/
+    $member = /"password"[ \t\r\n]*:[ \t\r\n]*"[^"]/
+    $concealed = /"concealed"[ \t\r\n]*:[ \t\r\n]*"[^"]/
+    $history = /"passwordHistory"[ \t\r\n]*:[ \t\r\n]*\[[ \t\r\n]*\{/
+  condition:
+    $vaults and (
+      ($layout in (0..64) and ($member or $concealed or $history)) or
+      (path iendswith ".1pux!/export.data" and not $layout in (0..64) and
+        (($login and $pw) or $member or $concealed or $history))
+    )
 }
 
 // ---- more plaintext password-manager exports -----------------------------------

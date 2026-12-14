@@ -119,6 +119,7 @@ pub const CREDENTIAL_FILE_KINDS: &[&str] = &[
     "password_safe",
     "opvault",
     "onepassword_1pif",
+    "onepassword_1pux",
     "firefox_csv",
     "keepass_xml",
     "keepass_csv",
@@ -688,6 +689,20 @@ fn credential_files(out: &mut Vec<Sample>) {
             "export.data",
             file("onepassword_json", i),
         );
+        // A `.1pux` archive, with the secrets in each place an export holds
+        // them; the last is read by its archive and member names.
+        let member = [
+            "onepassword_json",
+            "onepassword_json_password_item",
+            "onepassword_json_concealed",
+            "onepassword_json_history",
+            "onepassword_json_reordered",
+        ][i % 5];
+        push(
+            "onepassword_1pux",
+            "account.1pux",
+            synth::zip(&[("export.data", file(member, i))]),
+        );
         let dir = if i % 2 == 0 { "" } else { "backup/" };
         push(
             "lastpass_csv",
@@ -820,6 +835,7 @@ fn credential_files(out: &mut Vec<Sample>) {
         ("otpauth_encoded_example_secret", "README.md"),
         ("otpauth_encoded_no_secret", "qr.html"),
         ("onepassword_1pif_no_password", "export.1pif"),
+        ("onepassword_json_no_password", "export.data"),
         ("firefox_csv_header_only", "logins.csv"),
         ("keepass_xml_no_password", "Database.xml"),
         ("keepass_csv_header_only", "Database.csv"),

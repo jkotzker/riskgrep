@@ -109,6 +109,23 @@ fn keyed_text(key: &str) -> String {
 }
 
 #[test]
+fn blocks_a_1password_export() {
+    let r = Repo::new();
+    let export = synth::zip(&[(
+        "export.data",
+        synth::credential_file("onepassword_json_concealed", 1),
+    )]);
+    r.write("account.1pux", export);
+    r.stage("account.1pux");
+    r.pre_commit()
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "riskgrep: account.1pux: secret 95.0 (onepassword_export_values in export.data)",
+        ));
+}
+
+#[test]
 fn blocks_new_secret() {
     let r = Repo::new();
     let k = key(1);
