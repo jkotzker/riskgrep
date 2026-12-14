@@ -728,6 +728,31 @@ pub(crate) struct ZipEnd {
     pub base: u64,
 }
 
+/// Where the first zip archive in `b`, which starts as text, starts: at the
+/// first signature of one of its records, none of which text holds, or where
+/// the directory of the archive at its end says that a member starts.
+pub(crate) fn archive_start(b: &[u8]) -> Option<usize> {
+    let signature =
+        |w: &[u8]| w.starts_with(b"PK") && matches!(w[2..], [1, 2] | [3, 4] | [5, 6] | [7, 8]);
+    let record = b.windows(4).position(signature);
+    let listed = zip_end(b, b.len() as u64).map(|end| {
+        let mut first = end.directory;
+        let mut at = end.directory;
+        while let Some(h) = b
+            .get(at as usize..)
+            .filter(|h| h.len() >= ZIP_HEADER as usize)
+        {
+            if !h.starts_with(b"PK\x01\x02") {
+                break;
+            }
+            first = first.min(end.base.saturating_add(le(h, 42, 4)));
+            at += ZIP_HEADER + le(h, 28, 2) + le(h, 30, 2) + le(h, 32, 2);
+        }
+        first as usize
+    });
+    record.into_iter().chain(listed).min()
+}
+
 /// The little-endian integer in the `n` bytes of `b` at `i`.
 fn le(b: &[u8], i: usize, n: usize) -> u64 {
     b[i..i + n]
@@ -740,6 +765,7 @@ fn le(b: &[u8], i: usize, n: usize) -> u64 {
 fn zip_directory<S: Source + ?Sized>(src: &S, end: &[u8], at: u64) -> Option<ZipEnd> {
     // Its first header, whole, within a directory of `len` bytes that ends
     // where the end records start or before.
+    let entries = le(end, 10, 2);
     let is_directory = |start: u64, len: u64, stop: u64| {
         len >= ZIP_HEADER
             && start.checked_add(len).is_some_and(|e| e <= stop)
@@ -751,15 +777,22 @@ fn zip_directory<S: Source + ?Sized>(src: &S, end: &[u8], at: u64) -> Option<Zip
     let points = |len: u64, offset: u64, stop: u64| {
         // Offsets count from the start of the file when the one stated is the
         // directory's, or leads nowhere.
-        [stop.checked_sub(len), Some(offset)]
-            .into_iter()
-            .flatten()
-            .find(|&start| is_directory(start, len, stop))
-            .map(|directory| ZipEnd {
-                at,
-                directory,
-                base: directory.saturating_sub(offset),
-            })
+        // Tools go by the offset, so a length that is too short for what is
+        // there is passed over, unless the record states no entries.
+        let room = stop.saturating_sub(offset);
+        [
+            (stop.checked_sub(len), len),
+            (Some(offset), len),
+            (Some(offset), room),
+        ]
+        .into_iter()
+        .filter(|&(_, l)| l == len || entries > 0)
+        .find_map(|(start, l)| start.filter(|&s| is_directory(s, l, stop)))
+        .map(|directory| ZipEnd {
+            at,
+            directory,
+            base: directory.saturating_sub(offset),
+        })
     };
     let (len, offset) = (le(end, 12, 4), le(end, 16, 4));
     if let Some(found) = points(len, offset, at) {

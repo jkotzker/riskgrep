@@ -622,6 +622,77 @@ fn archives_behind_a_binary_stub_are_found_in_every_layout() {
     );
 }
 
+/// The kinds of binary file that are scanned by what they hold themselves.
+fn known_files() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("a.npy", synth::npy("<f4", &[4, 512])),
+        (
+            "a.safetensors",
+            synth::safetensors(&[("speaker_embedding", "F32", &[4, 512])]),
+        ),
+        ("a.der", [&[0x30, 0x82, 0x01, 0x00][..], &[7; 256]].concat()),
+        (
+            "a.kdbx",
+            [&b"\x03\xD9\xA2\x9A\x67\xFB\x4B\xB5"[..], &[0; 120]].concat(),
+        ),
+    ]
+}
+
+/// A tensor file, a key store, or a vault says nothing about what follows its
+/// own content, so an archive behind one is read as it is behind text, and
+/// what the file is by itself is still found.
+#[test]
+fn an_archive_behind_a_known_binary_file_is_read() {
+    for (name, file) in known_files() {
+        let alone = scan(name, &file);
+        let zip = Zip::default().build(&[("a.ini", key(82))]);
+        let with = [&file[..], &zip].concat();
+        let blob = scan_blob(name, &format!("behind {name}"), &with);
+        let archive = synth::zip(&[(name, with.clone()), ("b.txt", text(100))]);
+        for (t, at) in [
+            (scan(name, &with), "a.ini".to_string()),
+            (blob, "a.ini".to_string()),
+            (scan("outer.zip", &archive), format!("{name}!/a.ini")),
+        ] {
+            assert_eq!(t.status, TargetStatus::Scanned, "{name}");
+            let in_member = |e: &&riskgrep_core::Evidence| e.member.as_deref() == Some(&at);
+            assert!(t.evidence.iter().any(|e| in_member(&e)), "{name}");
+            for e in &alone.evidence {
+                assert!(t.evidence.iter().any(|w| w.rule == e.rule), "{name}");
+            }
+            for (category, score) in &alone.scores {
+                assert!(t.scores[category] >= *score, "{name}");
+            }
+        }
+    }
+}
+
+/// An end record that states too small a directory, as no encoder writes, is
+/// still the one that tools read.
+#[test]
+fn two_archives_are_both_read_when_the_last_record_is_damaged() {
+    for (name, ahead) in [("a.txt", text(9000)), ("a.bin", vec![0, 1, 2, 3])] {
+        let mut b = ahead;
+        for (member, seed) in [("one.ini", 83), ("two.ini", 84)] {
+            let z = Zip {
+                base: b.len(),
+                ..Zip::default()
+            };
+            b.extend(z.build(&[(member, key(seed))]));
+        }
+        let size = b.len() - 10;
+        for short in [1, 20, 46] {
+            let mut b = b.clone();
+            b[size] -= short;
+            let t = scan(name, &b);
+            for member in ["prefix!!!/one.ini", "two.ini"] {
+                let found = |e: &riskgrep_core::Evidence| e.member.as_deref() == Some(member);
+                assert!(t.evidence.iter().any(found), "{name}, {short}: {member}");
+            }
+        }
+    }
+}
+
 /// A comment is counted as read only when it is the one that was read.
 #[test]
 fn the_comment_of_another_end_record_is_not_counted_as_read() {

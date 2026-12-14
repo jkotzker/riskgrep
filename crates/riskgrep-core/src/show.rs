@@ -9,7 +9,9 @@
 //! line feeds after its marker, so line numbers stay aligned with the file.
 //! The masked text is then scanned again, and a match found outside the
 //! markers is masked too, for at most [`ROUNDS`] rounds. The view is
-//! returned only once a rescan finds nothing outside a marker.
+//! returned only once a rescan finds nothing outside a marker. Text with an
+//! archive behind it is shown up to where the archive starts, with a line that
+//! says how many bytes are left out.
 //!
 //! Everything that prevents that guarantee is a [`Refusal`]: the file is
 //! larger than `[show] max_bytes`, a scan errors, times out, or reads only
@@ -72,7 +74,7 @@ pub enum Shown {
         /// Markers in the whole view (not only in the selected lines).
         masks: usize,
         /// Lines in the whole view (a last line without a line feed
-        /// counts), the file's own line count.
+        /// counts), the file's own line count as far as the view goes.
         lines: u64,
     },
     /// A structural summary of a file that is not text, one fact per line.
@@ -541,11 +543,22 @@ fn masked(
         return refuse_other(status_reason(t));
     }
     let path_rules = path_rules(rg, real)?;
-    let spans = spans_of(rg, &t.evidence, &path_rules, bytes.len())?;
+    let mut spans = spans_of(rg, &t.evidence, &path_rules, bytes.len())?;
+    // Where an archive starts, the text ends: what masks its stored bytes
+    // leaves a compressed member whole.
+    let end = crate::classify::archive_start(bytes).unwrap_or(bytes.len());
+    let left_out = bytes.len() - end;
+    let bytes = &bytes[..end];
+    spans.retain(|s| s.start < end);
+    for s in &mut spans {
+        s.end = s.end.min(end);
+    }
     if spans.is_empty() {
-        return refuse(
-            "no rule matched the content, so there is nothing to mask; read the file directly",
-        );
+        return refuse(if left_out == 0 {
+            "no rule matched the content, so there is nothing to mask; read the file directly"
+        } else {
+            "no rule matched the text ahead of the archive in the file, so there is nothing to mask"
+        });
     }
     let mut pieces = match class {
         FileClass::EncodedText(e) => {
@@ -588,10 +601,16 @@ fn masked(
             let masks = marks.len();
             let lines =
                 newlines(&text) as u64 + u64::from(!text.is_empty() && !text.ends_with(b"\n"));
-            let text = match opts.lines {
+            let mut text = match opts.lines {
                 Some((a, b)) => select_lines(&text, a, b).to_vec(),
                 None => text,
             };
+            if left_out > 0 && opts.lines.is_none_or(|(a, b)| a <= lines && lines <= b) {
+                if !text.is_empty() && !text.ends_with(b"\n") {
+                    text.push(b'\n');
+                }
+                text.extend(format!("<{left_out} bytes of an archive left out>\n").bytes());
+            }
             return Ok(Shown::Masked { text, masks, lines });
         }
         pieces = remask(&pieces, outside, opts.marker);
