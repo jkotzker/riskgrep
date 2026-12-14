@@ -161,13 +161,21 @@ pub(crate) enum Missing {
     Panic,
 }
 
-/// Whether the lines of a target's findings are those of the whole text: it
-/// was read whole, even if time ran out for its view or for some matches.
-pub(crate) fn lines_known(status: &TargetStatus) -> bool {
+/// Whether the lines of a text's findings are those of the whole text, given
+/// what of it was not read: it was read whole, even if time ran out for its
+/// view or for some matches.
+pub(crate) fn lines_known(not_read: Option<&str>) -> bool {
+    not_read.is_none_or(|n| n.starts_with(NOT_SCANNED) || n.starts_with(UNCHECKED))
+}
+
+/// [`lines_known`] for the findings a target's own text gave, outside the
+/// members of any archive behind it. `beside_archive` is what its container
+/// says of the text ([`ContainerReport::text_lines_known`]).
+///
+/// [`ContainerReport::text_lines_known`]: crate::model::ContainerReport::text_lines_known
+pub(crate) fn target_lines_known(status: &TargetStatus, beside_archive: bool) -> bool {
     match status {
-        TargetStatus::Partial { not_read } => {
-            not_read.starts_with(NOT_SCANNED) || not_read.starts_with(UNCHECKED)
-        }
+        TargetStatus::Partial { not_read } => beside_archive || lines_known(Some(not_read)),
         _ => *status == TargetStatus::Scanned,
     }
 }

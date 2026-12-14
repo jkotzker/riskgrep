@@ -4,7 +4,7 @@
 use crate::agent::show::{masked_view_command, shell_word};
 use crate::config::{Action, ClaudeCodeConfig, OnPartial};
 use crate::model::{escape_controls, meets_threshold, round1};
-use crate::text_view::lines_known;
+use crate::text_view::target_lines_known;
 use crate::{Category, Report, TargetReport, TargetStatus};
 
 /// The lines a call asks to read: 1-based and inclusive, `last` `None` for
@@ -83,12 +83,14 @@ fn is_notebook(target: &str) -> bool {
 
 /// The merged line ranges (1-based, inclusive) of `t`'s evidence in
 /// `cats`, or `None` when they cannot bound what a partial read would show:
-/// the target was not read whole, is not text, is a notebook, or some of
-/// that evidence is an archive member's, comes from a rule not marked
-/// line-complete (whose matches may span lines or go unlocated), has no
-/// location, an unknown line (0), or structural facts.
+/// the target is not text, is a notebook, or its text was not read whole (an
+/// archive behind it may be read in part), or some of that evidence is an
+/// archive member's, comes from a rule not marked line-complete (whose
+/// matches may span lines or go unlocated), has no location, an unknown line
+/// (0), or structural facts.
 fn flagged_lines(t: &TargetReport, cats: &[&Category]) -> Option<Vec<(u32, u32)>> {
-    if !lines_known(&t.status) || !t.text || is_notebook(&t.target) {
+    let known = t.container.as_ref().is_some_and(|c| c.text_lines_known);
+    if !target_lines_known(&t.status, known) || !t.text || is_notebook(&t.target) {
         return None;
     }
     let mut ranges = Vec::new();
@@ -621,6 +623,31 @@ mod tests {
         assert_eq!(deny_or_none(&t, read(100, Some(120))), "deny");
     }
 
+    /// What is not read of an archive behind a text is for `on_partial`; the
+    /// lines of the text count as known only when the report says so, and a
+    /// finding in the archive has none.
+    #[test]
+    fn an_archive_read_in_part_leaves_the_flagged_lines_known() {
+        let status = TargetStatus::Partial {
+            not_read: "member 2 not read (binary of unknown format)".into(),
+        };
+        let mut t = zip_target(&[], status);
+        t.text = true;
+        t.evidence = secret_at(&[(10, 10)]).evidence;
+        assert_eq!(deny_or_none(&t, read(100, Some(120))), "deny");
+        t.container.as_mut().unwrap().text_lines_known = true;
+        assert_eq!(deny_or_none(&t, read(100, Some(120))), "ask");
+        assert_eq!(deny_or_none(&t, read(1, Some(20))), "deny");
+        assert_eq!(deny_or_none(&t, None), "deny");
+        let mut inside = t.clone();
+        let mut e = ev("aws_access_token", "secret", &[(4, 4)]);
+        e.member = Some("a.ini".into());
+        inside.evidence.push(e);
+        assert_eq!(deny_or_none(&inside, read(100, Some(120))), "deny");
+        t.text = false;
+        assert_eq!(deny_or_none(&t, read(100, Some(120))), "deny");
+    }
+
     #[test]
     fn reason_lists_lines_and_the_safe_paths() {
         let cfg = Config::default().claude_code;
@@ -1013,6 +1040,7 @@ mod tests {
             path_allowlisted: 0,
             skipped_kinds: BTreeMap::new(),
             opened_formats: BTreeMap::new(),
+            text_lines_known: false,
             listed: members
                 .iter()
                 .map(|(m, score)| MemberReport {

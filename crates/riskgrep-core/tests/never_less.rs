@@ -432,6 +432,86 @@ fn git_lines_select_text_evidence_and_keep_the_members() {
     assert!(t.evidence.iter().any(|e| e.member.is_none()));
 }
 
+/// A member of no known format: the archive it is in is never read whole.
+fn unknown_member() -> (&'static str, Vec<u8>) {
+    ("x.bin", b"\0\x01\x02".repeat(9))
+}
+
+/// What is not read of an archive says nothing about the lines of the text
+/// ahead of it, which was read whole.
+#[test]
+fn git_lines_select_text_evidence_ahead_of_an_archive_read_in_part() {
+    let text = [&key(33)[..], &text(9000)].concat();
+    let two = [plain(), vec![("b.txt", b"another plain line\n".to_vec())]].concat();
+    for (what, archive) in [
+        ("member", synth::zip(&[plain().remove(0), unknown_member()])),
+        (
+            "structure",
+            Zip {
+                damaged: true,
+                ..Zip::default()
+            }
+            .build(&plain()),
+        ),
+        ("limit", synth::zip(&two)),
+    ] {
+        let b = [&text[..], &archive].concat();
+        let mut cfg = Config::default();
+        if what == "limit" {
+            cfg.limits.container_members = 1;
+        }
+        let mut g = scanner(cfg);
+        let t = g.scan_blob(
+            "install.run",
+            what.as_bytes(),
+            &b,
+            Some(&[1..=1, 100..=200]),
+        );
+        assert!(
+            matches!(t.status, TargetStatus::Partial { .. }),
+            "{what}: {:?}",
+            t.status
+        );
+        assert!(t.evidence.is_empty(), "{what}: the finding is on line 2");
+        let t = g.scan_blob(
+            "install.run",
+            what.as_bytes(),
+            &b,
+            Some(&[2..=2, 100..=200]),
+        );
+        assert!(secret(&t) >= 95.0, "{what}");
+    }
+}
+
+/// The lines of a member are not the file's, and those of a text read only at
+/// its ends are not known, so neither is left out for the lines asked for.
+#[test]
+fn git_lines_leave_out_nothing_whose_lines_are_unknown() {
+    let far = &[100..=150, 160..=200][..];
+    let b = [
+        &key(34)[..],
+        &text(9000),
+        &synth::zip(&[("a.ini", key(35)), unknown_member()]),
+    ]
+    .concat();
+    let t = scanner(Config::default()).scan_blob("install.run", b"in-member", &b, Some(far));
+    assert!(secret(&t) >= 95.0, "{:?}", t.status);
+    assert!(t.evidence.iter().all(|e| e.member.is_some()));
+
+    let mut cfg = Config::default();
+    cfg.limits.text_max = 4096;
+    cfg.limits.sample = 1024;
+    for archive in [plain(), vec![plain().remove(0), unknown_member()]] {
+        let b = [&key(36)[..], &text(9000), &synth::zip(&archive)].concat();
+        let t = scanner(cfg.clone()).scan_blob("install.run", b"sampled", &b, Some(far));
+        let TargetStatus::Partial { not_read } = &t.status else {
+            panic!("{:?}", t.status)
+        };
+        assert!(not_read.starts_with("bytes "), "{not_read}");
+        assert!(t.evidence.iter().any(|e| e.member.is_none()), "{not_read}");
+    }
+}
+
 /// Every container answers from the cache as it did when it was read,
 /// whatever its members are: [`scan`] and [`scan_blob`] compare the two.
 #[test]

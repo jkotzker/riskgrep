@@ -242,6 +242,11 @@ pub struct ContainerReport {
     /// Members with evidence, then members not read whole, at most
     /// [`crate::container::LISTED_MAX`].
     pub listed: Vec<MemberReport>,
+    /// The archive is behind a text that is the target's own content, and the
+    /// lines of the text's findings are known, whatever is not read of the
+    /// archive: the text was read whole.
+    #[serde(skip)]
+    pub text_lines_known: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

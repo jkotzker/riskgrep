@@ -417,6 +417,7 @@ mod tests {
             skipped_kinds: BTreeMap::new(),
             opened_formats: BTreeMap::new(),
             listed: vec![],
+            text_lines_known: false,
         });
         let r = Report::from_targets("0", "b", vec![c]);
         assert_eq!(exit_code(&r, &th(80.0), BLOCK_PARTIAL), 2);

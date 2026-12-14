@@ -290,7 +290,9 @@ fn a_panic_in_a_text_keeps_the_archive_behind_it() {
     assert!(!r.targets[0].text);
     assert!(r.targets[0].evidence.iter().all(|e| e.member.is_some()));
     found(&r.targets[1]);
-    in_part(&g.scan_blob("text-panics.rs", b"late-9", &data, None), 1);
+    for lines in [None, Some(&[500..=600, 700..=800][..])] {
+        in_part(&g.scan_blob("text-panics.rs", b"late-9", &data, lines), 1);
+    }
     disarm("text-panics.rs");
     let again = g.scan_paths(&files[..1]);
     found(&again.targets[0]);
