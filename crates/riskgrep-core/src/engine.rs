@@ -205,10 +205,15 @@ impl Engine {
         self.scan_content_until(scanner, path_for_rules, content, &|| false)
     }
 
-    /// Like [`Engine::scan_content_checked`], but also stops with
-    /// [`ScanError::Timeout`] once `expired` says so. The scanner's own
-    /// timeout ends with the search for matches; `expired` is asked before
-    /// each matching rule and each match that the post-processors take on.
+    /// Like [`Engine::scan_content_checked`], but takes on no more matches
+    /// once `expired` says so: the result then has what was found until then
+    /// and [`UNCHECKED`] as its `not_read`. The scanner's own timeout ends
+    /// with the search for matches; `expired` is asked before each matching
+    /// rule and each match that the post-processors take on.
+    ///
+    /// The rules with the fewest matches are checked first, so that a rule for
+    /// one format, with its few matches, is done before one that matches every
+    /// line has spent the time.
     pub(crate) fn scan_content_until(
         &self,
         scanner: &mut yara_x::Scanner,
@@ -233,6 +238,7 @@ impl Engine {
         let mut content_digest =
             || *whole_digest.get_or_insert_with(|| *blake3::hash(content).as_bytes());
         let mut path_allowlisted = false;
+        let mut rules = Vec::new();
         // Private rules too: a path allowlist is usually private, so that
         // only the rules excluding it see its result.
         for rule in results.matching_rules().include_private(true) {
@@ -244,8 +250,19 @@ impl Engine {
             if rule.is_private() {
                 continue;
             }
-            if expired() {
-                return Err(ScanError::Timeout);
+            let matches: usize = rule
+                .patterns()
+                .filter(|p| is_anchor(p.identifier()))
+                .map(|p| p.matches().count())
+                .sum();
+            rules.push((matches, key, rule));
+        }
+        rules.sort_by_key(|(matches, ..)| *matches);
+        let mut unchecked = false;
+        for (_, key, rule) in rules {
+            unchecked = unchecked || expired();
+            if unchecked {
+                break;
             }
             let chain = self.chain(&key).map_err(ScanError::Yara)?;
             let meta = &self.bundle.meta[&key];
@@ -321,14 +338,15 @@ impl Engine {
                 // Index in `kept` by range: a range found again only adds its
                 // shapes, so `kept` stays one entry per distinct range.
                 let mut kept_at: HashMap<(usize, usize), usize> = HashMap::new();
-                for (seed, start_at) in seeds {
+                'matches: for (seed, start_at) in seeds {
                     // (range, shapes so far, next processor): a split range
                     // continues through the rest of the chain on its own.
                     let mut work: Vec<(Range<usize>, Vec<ShapeFacts>, usize)> =
                         vec![(seed, Vec::new(), start_at)];
                     while let Some((mut range, mut shapes, from)) = work.pop() {
                         if expired() {
-                            return Err(ScanError::Timeout);
+                            unchecked = true;
+                            break 'matches;
                         }
                         let mut alive = true;
                         for (i, post) in chain.iter().enumerate().skip(from) {
@@ -438,6 +456,9 @@ impl Engine {
             found.push((key, ev));
         }
         found.sort_by(|a, b| a.0.cmp(&b.0));
+        if unchecked {
+            not_read.get_or_insert_with(|| UNCHECKED.to_string());
+        }
         Ok(Scan {
             evidence: found.into_iter().map(|(_, e)| e).collect(),
             not_read,
@@ -446,12 +467,17 @@ impl Engine {
     }
 }
 
+/// What [`Scan::not_read`] says when time ran out before every match was
+/// checked.
+pub(crate) const UNCHECKED: &str = "matches not all checked";
+
 /// The result of scanning content with [`Engine::scan_content_checked`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scan {
     pub evidence: Vec<Evidence>,
-    /// Set when a post-processor could not inspect part of the content: the
-    /// first note it gave. The evidence is then a verdict on the rest only.
+    /// Set when a post-processor could not inspect part of the content (the
+    /// first note it gave), or when time ran out before every match was
+    /// checked. The evidence is then a verdict on the rest only.
     pub not_read: Option<String>,
     /// A rule marked `path_allowlist` matched: the rules that exclude it did
     /// not apply to this path (see [`crate::meta::RuleMeta::path_allowlist`]).

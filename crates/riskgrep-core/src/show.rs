@@ -13,7 +13,7 @@
 //!
 //! Everything that prevents that guarantee is a [`Refusal`]: the file is
 //! larger than `[show] max_bytes`, a scan errors, times out, or reads only
-//! part of the content, or a rule matched the content without a location
+//! part of the content, a step panics, or a rule matched the content without a location
 //! (path rules, which describe the file's name, are not content). A text
 //! file no rule matched in its content is refused too: there is nothing to
 //! mask, and the command is not a way to read ordinary files. A refusal
@@ -27,7 +27,7 @@
 use crate::classify::{FileClass, Known, Limits};
 use crate::config::{Config, ShowConfig};
 use crate::model::{round1, Evidence, ShapeFacts, TargetReport, TargetStatus};
-use crate::scanner::RiskGrep;
+use crate::scanner::{announce, contained, RiskGrep, Stage, AFTER_READ, PANICKED};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -410,10 +410,27 @@ pub fn show_file(
         return Err(too_large());
     }
     drop(file);
+    contained(|| show_read(cfg, path, &real, bytes, opts, cache_dir))
+        .unwrap_or_else(|| refuse_other(format!("could not scan ({PANICKED})")))
+}
+
+/// [`show_file`] for `bytes`, the content read from `real`. Nothing of it is
+/// returned unless every step ends, so a panic in one is a refusal.
+fn show_read(
+    cfg: &ShowConfig,
+    path: &Path,
+    real: &Path,
+    bytes: Vec<u8>,
+    opts: &ShowOptions,
+    cache_dir: Option<PathBuf>,
+) -> Result<Shown, Refusal> {
     let name = real
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    if let Some(hook) = AFTER_READ.get() {
+        hook(real);
+    }
     let head = &bytes[..bytes.len().min(Limits::default().sniff)];
     let class = crate::classify::settle_npz(
         crate::scanner::classify(&name, head, bytes.len() as u64),
@@ -432,7 +449,7 @@ pub fn show_file(
         masked(
             &mut rg,
             &target,
-            &real,
+            real,
             &bytes,
             &class,
             opts,
@@ -446,7 +463,7 @@ pub fn show_file(
                 f();
             }
         });
-        summary(&mut rg, &real, &class)
+        summary(&mut rg, real, &class)
     }
 }
 
@@ -547,6 +564,7 @@ fn masked(
             "no rule matched the content, so there is nothing to mask; read the file directly",
         );
     }
+    announce(Stage::Mask, target);
     let mut pieces = match class {
         FileClass::EncodedText(e) => {
             let bom = usize::from(e.bom).min(bytes.len());

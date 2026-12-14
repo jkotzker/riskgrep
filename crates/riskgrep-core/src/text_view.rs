@@ -11,8 +11,10 @@
 //! finding of the stored text and adds what only the view gives.
 
 use crate::clock;
-use crate::engine::{Engine, Scan, ScanError};
+use crate::engine::{Engine, Scan, ScanError, UNCHECKED};
 use crate::model::{Evidence, Location, TargetStatus};
+use crate::scanner::{announce, Stage, PANICKED};
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 /// The character at the start of `b`, when the view changes it: its length
@@ -151,12 +153,29 @@ impl View {
 pub(crate) const NOT_SCANNED: &str =
     "text without its invisible and typographic characters not scanned";
 
-/// Whether a target's `status` is `partial` only because its view was not
-/// scanned: the text as stored was read whole, so the lines of its findings
-/// are known.
-pub(crate) fn only_view_missing(status: &TargetStatus) -> bool {
-    matches!(status, TargetStatus::Partial { not_read } if not_read.starts_with(NOT_SCANNED))
+/// Why a view was not scanned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Missing {
+    Timeout,
+    Failed,
+    Panic,
 }
+
+/// Whether the lines of a target's findings are those of the whole text: it
+/// was read whole, even if time ran out for its view or for some matches.
+pub(crate) fn lines_known(status: &TargetStatus) -> bool {
+    match status {
+        TargetStatus::Partial { not_read } => {
+            not_read.starts_with(NOT_SCANNED) || not_read.starts_with(UNCHECKED)
+        }
+        _ => *status == TargetStatus::Scanned,
+    }
+}
+
+/// Matches of a stored text that are checked whatever the time. The search
+/// for matches may itself end past the budget, and this many, checked in some
+/// hundredths of a second, are more than almost any file has.
+const ALWAYS_CHECKED: usize = 1000;
 
 /// The scan of a text as stored. Its view, if it has one, is scanned in a
 /// second step, [`Stored::with_view`], so that whatever shares a time budget
@@ -169,17 +188,28 @@ pub(crate) struct Stored {
 }
 
 impl Stored {
-    /// [`Engine::scan_content_checked`]. Only text (`is_text`) has a view.
+    /// [`Engine::scan_content_until`]: matches are checked until `until`,
+    /// the end of the time `limit` names, and the first
+    /// [`ALWAYS_CHECKED`] in any case. Only text (`is_text`) has a view.
     pub(crate) fn of(
         engine: &Engine,
         scanner: &mut yara_x::Scanner<'_>,
         path: &str,
         content: &[u8],
         is_text: bool,
+        (until, limit): (Instant, &str),
     ) -> Result<Stored, ScanError> {
         let started = clock::now();
         clock::scan_begins(path, false);
-        let scan = engine.scan_content_checked(scanner, path, content)?;
+        let checked = Cell::new(0);
+        let expired = || {
+            checked.set(checked.get() + 1);
+            checked.get() > ALWAYS_CHECKED && clock::now() > until
+        };
+        let mut scan = engine.scan_content_until(scanner, path, content, &expired)?;
+        if scan.not_read.as_deref() == Some(UNCHECKED) {
+            scan.not_read = Some(format!("{UNCHECKED} ({limit})"));
+        }
         Ok(Stored {
             scan,
             took: clock::now().saturating_duration_since(started),
@@ -192,24 +222,25 @@ impl Stored {
         self.waits
     }
 
-    /// The findings of the stored text, for use until the view is scanned.
-    pub(crate) fn without_view(&self) -> Scan {
+    /// The findings of the stored text, whose view, if any, is `missing`.
+    pub(crate) fn without_view(&self, missing: Missing) -> Scan {
         let mut scan = self.scan.clone();
         if self.waits {
-            not_scanned(&mut scan, &ScanError::Timeout);
+            not_scanned(&mut scan, missing);
         }
         scan
     }
 
-    /// The findings of the stored text and of its view, in what is left
-    /// until `until`; `path` and `content` are those given to
-    /// [`Stored::of`]. Evidence offsets are in `content`. The view never
-    /// takes a finding of the stored text away: with too little time left
-    /// for it ([`time_left`]), or should it run out of time or fail, the
-    /// result keeps those findings and says in `not_read` that the view was
-    /// not scanned. Changes the scanner's timeout.
+    /// The findings of the stored text and of its view, scanned before
+    /// `until`; `path` and `content` are those given to [`Stored::of`].
+    /// Evidence offsets are in `content`. The view never takes a finding of
+    /// the stored text away: with too little time left for it
+    /// ([`time_left`]), or should it run out of time or fail, the result
+    /// keeps those findings and says in `not_read` that the view was not
+    /// scanned. `self` stays as it is, for use should this panic. Changes the
+    /// scanner's timeout.
     pub(crate) fn with_view(
-        mut self,
+        &self,
         engine: &Engine,
         scanner: &mut yara_x::Scanner<'_>,
         path: &str,
@@ -217,52 +248,65 @@ impl Stored {
         until: Instant,
     ) -> Scan {
         if !self.waits {
-            return self.scan;
+            return self.scan.clone();
         }
         let left = until.saturating_duration_since(clock::now());
-        let Some(left) = time_left(left, self.took) else {
-            not_scanned(&mut self.scan, &ScanError::Timeout);
-            return self.scan;
+        let (Some(left), Some(view)) = (time_left(left, self.took), View::of(content)) else {
+            return self.without_view(Missing::Timeout);
         };
-        let Some(view) = View::of(content) else {
-            return self.scan;
-        };
-        scanner.set_timeout(left);
+        scanner.set_timeout(left + BEAT);
+        announce(Stage::View, path);
         clock::scan_begins(path, true);
-        let normalized =
-            engine.scan_content_until(scanner, path, &view.text, &|| clock::now() > until);
-        merge(self.scan, normalized, &view)
+        let expired = || clock::now() > until;
+        match engine.scan_content_until(scanner, path, &view.text, &expired) {
+            Ok(normalized) => merge(self.scan.clone(), normalized, &view),
+            Err(ScanError::Timeout) => self.without_view(Missing::Timeout),
+            Err(ScanError::Yara(_)) => self.without_view(Missing::Failed),
+        }
     }
 }
 
+/// YARA-X measures its limit in beats of one clock for the whole process, a
+/// second apart, so that a limit of two seconds ends one to two after the scan
+/// began. A view, which never begins on a beat, is given one more. What it
+/// finds past its time is not used, so one that is stopped ends at most this
+/// late.
+const BEAT: Duration = Duration::from_secs(1);
+
 /// The time for the scan of a view with `left` to spare whose stored text
-/// took `took`, or `None` when that is more. The view takes about as long,
-/// and YARA-X rounds its limit up to a whole second, so a scan begun with
-/// less would run past the budget.
+/// took `took`, or `None` when that is more: the view takes about as long, so
+/// a scan begun with less would run past the budget for nothing.
 fn time_left(left: Duration, took: Duration) -> Option<Duration> {
     (!left.is_zero() && left >= took).then_some(left)
 }
 
-/// Note in `stored` that its view was not scanned, for `why`.
-fn not_scanned(stored: &mut Scan, why: &ScanError) {
-    let why = match why {
-        ScanError::Timeout => "timeout",
-        ScanError::Yara(_) => "scan error",
-    };
-    stored
-        .not_read
-        .get_or_insert_with(|| format!("{NOT_SCANNED}: {why}"));
+/// One note for what `first` and `second` say went unread: the first of them,
+/// but a panic is never left unsaid, since it is a defect and not a limit.
+pub(crate) fn note_with(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(a), Some(b)) if b.contains(PANICKED) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    }
 }
 
-/// The findings of the stored text and of its view, each once.
-fn merge(mut stored: Scan, normalized: Result<Scan, ScanError>, view: &View) -> Scan {
-    let normalized = match normalized {
-        Ok(s) => s,
-        Err(e) => {
-            not_scanned(&mut stored, &e);
-            return stored;
-        }
+/// Note in `stored` that its view is `missing`.
+fn not_scanned(stored: &mut Scan, missing: Missing) {
+    let why = match missing {
+        Missing::Timeout => "timeout",
+        Missing::Failed => "scan error",
+        Missing::Panic => PANICKED,
     };
+    let note = format!("{NOT_SCANNED}: {why}");
+    stored.not_read = note_with(stored.not_read.take(), Some(note));
+}
+
+/// The findings of the stored text and of its view, each once. A view whose
+/// matches were not all checked counts as not scanned, and what it gave is
+/// kept.
+fn merge(mut stored: Scan, normalized: Scan, view: &View) -> Scan {
+    if normalized.not_read.as_deref() == Some(UNCHECKED) {
+        not_scanned(&mut stored, Missing::Timeout);
+    }
     for mut ev in normalized.evidence {
         // A rule that lowers the score counts only what it matches in the
         // stored text, so that the view never lowers that text's score.
@@ -558,20 +602,46 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_scan_of_the_view_keeps_the_findings_and_says_so() {
-        let view = View::of("a\u{ad}b".as_bytes()).unwrap();
-        for (e, why) in [
-            (ScanError::Timeout, "timeout"),
-            (ScanError::Yara("x".into()), "scan error"),
+    fn a_missing_view_keeps_the_findings_and_says_so() {
+        let stored = |not_read| Stored {
+            scan: scan_of(vec![evidence("r", 80.0, &[(0, 1)], 1)], not_read),
+            took: Duration::ZERO,
+            waits: true,
+        };
+        for (missing, why) in [
+            (Missing::Timeout, "timeout"),
+            (Missing::Failed, "scan error"),
+            (Missing::Panic, "scan failed unexpectedly"),
         ] {
-            let stored = scan_of(vec![evidence("r", 80.0, &[(0, 1)], 1)], None);
-            let got = merge(stored.clone(), Err(e.clone()), &view);
-            assert_eq!(got.evidence, stored.evidence);
-            assert!(got.not_read.unwrap().ends_with(why));
-            // A note of the stored text's own scan stays.
-            let noted = scan_of(Vec::new(), Some("first"));
-            assert_eq!(merge(noted, Err(e), &view).not_read.unwrap(), "first");
+            let got = stored(None).without_view(missing);
+            assert_eq!(got.evidence, stored(None).scan.evidence);
+            assert_eq!(got.not_read, Some(format!("{NOT_SCANNED}: {why}")));
+            // A note of the stored text's own scan stays, and a panic is
+            // said as well.
+            let noted = stored(Some("first")).without_view(missing);
+            let panic = format!("first; {NOT_SCANNED}: {why}");
+            let both = missing == Missing::Panic;
+            assert_eq!(noted.not_read.unwrap(), if both { &panic } else { "first" });
         }
+        let lone = Stored {
+            waits: false,
+            ..stored(None)
+        };
+        assert_eq!(lone.without_view(Missing::Timeout), lone.scan);
+    }
+
+    /// What the view gave before time ran out counts, and the view is still
+    /// reported as not scanned.
+    #[test]
+    fn a_view_checked_in_part_adds_what_it_gave() {
+        let view = View::of("a\u{ad}bc".as_bytes()).unwrap();
+        let got = merge(
+            scan_of(Vec::new(), None),
+            scan_of(vec![evidence("r", 80.0, &[(0, 2)], 1)], Some(UNCHECKED)),
+            &view,
+        );
+        assert_eq!(got.evidence.len(), 1);
+        assert_eq!(got.not_read, Some(format!("{NOT_SCANNED}: timeout")));
     }
 
     #[test]
@@ -585,7 +655,7 @@ mod tests {
             ],
             Some("note"),
         );
-        let got = merge(stored, Ok(normalized), &view);
+        let got = merge(stored, normalized, &view);
         let rules: Vec<&str> = got.evidence.iter().map(|e| e.rule.as_str()).collect();
         assert_eq!(rules, ["r", "new"]);
         // Placed on the text as stored: `a`, the soft hyphen, and `b`.
@@ -598,7 +668,7 @@ mod tests {
         let view = View::of("a\u{ad}bcdef".as_bytes()).unwrap();
         let stored = scan_of(vec![evidence("low", -50.0, &[(0, 1)], 1)], None);
         let normalized = scan_of(vec![evidence("low", -50.0, &[(0, 1), (3, 5)], 2)], None);
-        let got = merge(stored.clone(), Ok(normalized), &view);
+        let got = merge(stored.clone(), normalized, &view);
         assert_eq!(got.evidence, stored.evidence);
     }
 
