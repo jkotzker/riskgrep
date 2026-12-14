@@ -6,7 +6,7 @@ use crate::agent::WORKER_STACK;
 use crate::clock;
 use crate::config::{Action, Config};
 use crate::mcp::McpPlan;
-use crate::scanner::Progress;
+use crate::scanner::{Call, Progress};
 use crate::{Report, RiskGrep, TargetReport, TargetStatus};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -109,16 +109,23 @@ pub fn scan_within(
             .stack_size(WORKER_STACK)
             .spawn(move || {
                 let mut until = deadline;
-                let done = scan_telling(cfg, root.as_deref(), &cwd, job, &mut |p| {
+                let mut tell = |p| {
                     let _ = tx.send(match p {
                         Progress::Stored(report) => {
-                            until = views_end(decides(&report), clock::now(), deadline);
-                            Sent::Stored(report, until)
+                            let now = clock::now();
+                            let end = views_end(decides(&report), now, deadline);
+                            until = checks_end(now, end);
+                            Sent::Stored(report, end)
                         }
                         Progress::Viewed(at, target) => Sent::Viewed(at, target),
                     });
                     until
-                });
+                };
+                let call = Call {
+                    until: checks_end(clock::now(), deadline),
+                    tell: &mut tell,
+                };
+                let done = scan_telling(cfg, root.as_deref(), &cwd, job, call);
                 let _ = tx.send(Sent::Done(done));
             })
     };
@@ -128,11 +135,18 @@ pub fn scan_within(
     receive(&rx, deadline)
 }
 
+/// When the last match must be checked by work that starts at `now` and is
+/// waited for until `deadline`: a twentieth of its time is left to report the
+/// findings and decide on them.
+fn checks_end(now: Instant, deadline: Instant) -> Instant {
+    deadline - deadline.saturating_duration_since(now) / 20
+}
+
 /// When the views, and the archives behind other data, must end, once the
-/// stored texts are scanned at `now`. When
-/// those already give a decision (`decided`), there is still work to do on it
-/// before `deadline`, such as trying the masked view it may offer, so half of
-/// the time left stays free for that.
+/// stored texts are scanned at `now`. When those already give a decision
+/// (`decided`), there is still work to do on it before `deadline`, such as
+/// trying the masked view it may offer, so half of the time left stays free
+/// for that.
 fn views_end(decided: bool, now: Instant, deadline: Instant) -> Instant {
     if decided {
         now + deadline.saturating_duration_since(now) / 2
@@ -207,16 +221,21 @@ fn scan_names(
 /// `unscanned` target (`walk limit`) for the root it stopped in.
 pub fn scan(cfg: Config, root: Option<&Path>, cwd: &Path, job: Job) -> Result<Report, String> {
     let far = clock::now() + Duration::from_secs(24 * 60 * 60);
-    scan_telling(cfg, root, cwd, job, &mut |_| far)
+    let call = Call {
+        until: far,
+        tell: &mut |_| far,
+    };
+    scan_telling(cfg, root, cwd, job, call)
 }
 
-/// [`scan`], telling `tell` about its progress ([`RiskGrep::scan_call`]).
+/// [`scan`] for files that share the deadline of `call`
+/// ([`RiskGrep::scan_call`]).
 pub(crate) fn scan_telling(
     cfg: Config,
     root: Option<&Path>,
     cwd: &Path,
     job: Job,
-    tell: &mut dyn FnMut(Progress) -> Instant,
+    call: Call,
 ) -> Result<Report, String> {
     let limit = cfg.limits.walk_files;
     let mut limit_hit = None;
@@ -257,12 +276,17 @@ pub(crate) fn scan_telling(
     }
     let mut rg =
         RiskGrep::new(cfg, root).map_err(|e| format!("could not start scanner ({})", e.0))?;
-    let report = rg.scan_call(&files, &mut |p| {
-        tell(match p {
+    let mut tell = |p| {
+        (call.tell)(match p {
             Progress::Stored(r) => Progress::Stored(with_limit(r, limit_hit.clone())),
             viewed => viewed,
         })
-    });
+    };
+    let call = Call {
+        until: call.until,
+        tell: &mut tell,
+    };
+    let report = rg.scan_call(&files, call);
     // Close the evidence cache normally (the SQLite close checkpoints
     // the WAL), then skip the rules and scanner destructors: the process
     // exits right after the decision and the OS reclaims their memory.
@@ -376,5 +400,14 @@ mod tests {
         assert_eq!(views_end(true, now, secs(10)), secs(5));
         assert_eq!(views_end(false, now, secs(10)), secs(10));
         assert_eq!(views_end(true, secs(3), secs(2)), secs(3));
+    }
+
+    /// What the last checks found is still reported before the wait ends.
+    #[test]
+    fn checks_end_before_the_wait_for_them_does() {
+        let now = Instant::now();
+        let secs = |n| now + Duration::from_secs(n);
+        assert_eq!(checks_end(now, secs(20)), secs(19));
+        assert_eq!(checks_end(secs(3), secs(2)), secs(2));
     }
 }

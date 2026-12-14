@@ -15,6 +15,7 @@
 
 use crate::classify::{self, Content, FileClass, Limits, Source};
 use crate::model::TargetStatus;
+use crate::scanner::{announce, contained, Stage, PANICKED};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Read;
@@ -504,6 +505,28 @@ impl Extracted {
         }
     }
 
+    /// Keep the first `members` alone, and nothing that was put off. Those
+    /// after them count as not read, because of a panic.
+    pub(crate) fn fail(&mut self, members: usize) {
+        for m in self.members.drain(members.min(self.members.len())..) {
+            self.unread.push(Unread {
+                seq: m.seq,
+                last: m.seq,
+                path: Some(m.path),
+                cause: Cause::Scan(PANICKED.into()),
+                partly: false,
+            });
+        }
+        self.later = None;
+        let panicked = Some(PANICKED.to_string());
+        self.error = match self.error.take() {
+            Some(e) if !e.contains(PANICKED) => Some(format!("{e}; {PANICKED}")),
+            e => e.or(panicked),
+        };
+    }
+
+    /// A panic costs the archive or the binary member that caused it: it
+    /// counts as not read, or as read in part if it was scanned as text.
     fn do_later(&mut self, limits: &Limits, deadline: Instant, archives: bool) {
         let Some(later) = self.later.take() else {
             return;
@@ -529,11 +552,21 @@ impl Extracted {
         };
         if archives {
             while let Some(found) = w.later.archives.pop_front() {
-                w.open_found(found);
+                let (seq, path, text) = (found.seq, found.path.clone(), found.text);
+                let opened = contained(|| {
+                    announce(Stage::Archive, &found.path);
+                    w.open_found(found);
+                });
+                if opened.is_none() {
+                    w.unread(seq, Some(path), Cause::Scan(PANICKED.into()), text);
+                }
             }
         }
         for binary in std::mem::take(&mut w.later.binaries) {
-            w.tell_format(binary);
+            if contained(|| w.tell_format(&binary)).is_none() {
+                let cause = Cause::Scan(PANICKED.into());
+                w.unread(binary.seq, Some(binary.path), cause, false);
+            }
         }
         *self = w.end();
     }
@@ -1408,17 +1441,16 @@ impl Walker<'_> {
     /// alone does not make it a format whose content is known not to matter:
     /// see `formats`. The checks take a time bounded by the member's size, so
     /// they are made past the deadline too.
-    fn tell_format(&mut self, binary: Binary) {
+    fn tell_format(&mut self, binary: &Binary) {
         if binary.hidden {
             return;
         }
-        let Binary { seq, path, .. } = binary;
         match crate::formats::recognise(&binary.bytes) {
             Some(kind) => {
                 self.out.skipped += 1;
                 bump(&mut self.out.skipped_kinds, kind);
             }
-            None => self.skip_unknown(seq, path, Cause::UnknownBinary),
+            None => self.skip_unknown(binary.seq, binary.path.clone(), Cause::UnknownBinary),
         }
     }
 

@@ -319,6 +319,12 @@ pub fn baseline(a: BaselineArgs) -> Result<i32, CliError> {
             report.summary.unscanned
         );
     }
+    if report.summary.partial > 0 {
+        eprintln!(
+            "riskgrep: {} target(s) were not read or checked whole: findings in the rest of them are not in the baseline",
+            report.summary.partial
+        );
+    }
     if root.is_none() {
         eprintln!("riskgrep: not in a git repository: scans apply a baseline only inside one");
     }

@@ -6,7 +6,7 @@ use crate::bundle::compile_uncached;
 use crate::classify::Limits;
 use crate::clock::with_cost;
 use crate::config::Config;
-use crate::engine::{Engine, ScanError};
+use crate::engine::{Engine, Scan, UNCHECKED};
 use crate::model::{Category, TargetReport, TargetStatus};
 use crate::ruleset::builtin_rulesets;
 use crate::scanner::RiskGrep;
@@ -70,8 +70,8 @@ fn zip_of(members: &[(String, String)]) -> Vec<u8> {
     z.finish().unwrap().into_inner()
 }
 
-/// Nine members of 95 seconds each: there is time for every stored text, and
-/// for one view.
+/// Nine members of 95 seconds each: there is time for every stored text. The
+/// views have a budget of their own, and three of 330 seconds fit in it.
 #[test]
 fn members_are_all_read_before_any_view() {
     let mut members: Vec<(String, String)> =
@@ -80,14 +80,30 @@ fn members_are_all_read_before_any_view() {
     let bytes = zip_of(&members);
     let mut g = scanner();
     let (t, scans) = with_cost(
-        |_, _| secs(95),
+        |_, view| secs(if view { 330 } else { 95 }),
         || g.scan_blob("a.zip", b"members", &bytes, None),
     );
     assert!(secret(&t) >= 80.0, "the last member's key is found");
     assert!(scans[..9].iter().all(|s| !s.1), "stored texts come first");
+    assert_eq!(scans.len(), 9 + 3);
     let c = t.container.as_ref().unwrap();
-    assert_eq!((c.scanned, c.read_in_part, c.not_read), (2, 7, 0));
+    assert_eq!((c.scanned, c.read_in_part, c.not_read), (4, 5, 0));
     assert!(matches!(t.status, TargetStatus::Partial { .. }));
+}
+
+/// A target may take its whole budget for its stored text and as much again
+/// for its view.
+#[test]
+fn a_view_has_a_budget_of_its_own() {
+    let text = split_key(27);
+    let mut g = scanner();
+    let (t, scans) = with_cost(
+        |_, _| secs(900),
+        || g.scan_blob("a.txt", b"own", text.as_bytes(), None),
+    );
+    assert_eq!(scans.len(), 2);
+    assert_eq!(t.status, TargetStatus::Scanned);
+    assert!(secret(&t) >= 80.0);
 }
 
 /// What only a view gives is found in a member when there is time for it.
@@ -108,7 +124,7 @@ fn members_views_are_scanned_in_the_time_left() {
     assert_eq!(scans.len(), 4);
 }
 
-/// A view that would run past its target's budget stops, and the findings
+/// A view that would run past its budget stops, and the findings
 /// of the stored text stay.
 #[test]
 fn a_view_far_dearer_than_its_text_is_stopped() {
@@ -130,7 +146,10 @@ fn post_processing_is_stopped_between_matches() {
     let rulesets = builtin_rulesets();
     let core = rulesets.iter().find(|r| r.id == "secrets_core").unwrap();
     let engine = Engine::new(compile_uncached(&[core]).unwrap()).unwrap();
-    let text: String = (40..60).map(key).collect();
+    let mut text: String = (0..20)
+        .map(|i| fake_secret("generic_api_key_assignment", i) + "\n")
+        .collect();
+    text.push_str(&key(40));
     let asked = Cell::new(0);
     let scan = |limit: usize| {
         asked.set(0);
@@ -140,11 +159,106 @@ fn post_processing_is_stopped_between_matches() {
             asked.get() > limit
         })
     };
-    assert!(scan(usize::MAX).is_ok());
+    let count = |s: &Scan| s.evidence.iter().map(|e| e.count).sum::<u32>();
+    let whole = scan(usize::MAX).unwrap();
+    assert_eq!((count(&whole), &whole.not_read), (21, &None));
     let all = asked.get();
-    assert!(all > 20, "asked for each of 20 matches");
-    assert!(matches!(scan(all - 1), Err(ScanError::Timeout)));
-    assert!(scan(all).is_ok());
+    assert!(all > 21, "asked for each of 21 matches");
+    assert_eq!(scan(all).unwrap(), whole);
+    let cut = scan(all - 1).unwrap();
+    assert_eq!(cut.not_read.as_deref(), Some(UNCHECKED));
+    assert_eq!(count(&cut), 20, "what was found before stays");
+    // The one match of the rule for a single format comes before the many of
+    // the generic one, though it stands last in the text.
+    let first = (1..all).map(|n| scan(n).unwrap()).find(|s| count(s) > 0);
+    assert_eq!(first.unwrap().evidence[0].rule, "aws_access_token");
+}
+
+/// Text with one key among `n` values that a rule for any key matches.
+fn many(n: u64) -> String {
+    let mut text: String = (0..n)
+        .map(|i| fake_secret("generic_api_key_assignment", i) + "\n")
+        .collect();
+    text.insert_str(0, &key(60));
+    text
+}
+
+fn found(t: &TargetReport, rule: &str) -> u32 {
+    t.evidence
+        .iter()
+        .find(|e| e.rule == rule)
+        .map_or(0, |e| e.count)
+}
+
+/// A stored text whose matches cannot all be checked in time keeps what was
+/// found, says why it is `partial`, and keeps its lines.
+#[test]
+fn matches_past_the_budget_are_left_and_said_so() {
+    let text = many(1500);
+    let mut g = scanner();
+    let mut scan = |only: Option<std::ops::RangeInclusive<u32>>| {
+        let only = only.as_ref().map(std::slice::from_ref);
+        with_cost(
+            |_, _| secs(2000),
+            || g.scan_blob("a.txt", b"many", text.as_bytes(), only),
+        )
+        .0
+    };
+    let t = scan(None);
+    assert_eq!(
+        t.status,
+        TargetStatus::Partial {
+            not_read: "matches not all checked (limits.time_budget_ms)".into()
+        }
+    );
+    assert_eq!(found(&t, "aws_access_token"), 1);
+    let generic = found(&t, "generic_api_key");
+    assert!((900..1000).contains(&generic), "{generic} of 1500");
+    assert_eq!(found(&scan(Some(2..=2)), "aws_access_token"), 0);
+}
+
+/// Past the budget too, the matches of an ordinary file are all checked: the
+/// search for them may itself end a little late.
+#[test]
+fn a_file_with_few_matches_is_never_cut() {
+    let text = many(900);
+    let mut g = scanner();
+    let mut scan = |cost: fn(&str, bool) -> Duration| {
+        with_cost(cost, || g.scan_blob("a.txt", b"few", text.as_bytes(), None)).0
+    };
+    let late = scan(|_, _| secs(2000));
+    assert_eq!(late.status, TargetStatus::Scanned);
+    assert!(found(&late, "generic_api_key") > 850);
+    assert_eq!(late.evidence, scan(|_, _| secs(0)).evidence);
+}
+
+/// In a call that shares a deadline, that deadline also ends the checks.
+#[cfg(feature = "agent")]
+#[test]
+fn matches_past_a_calls_deadline_are_left_and_said_so() {
+    use crate::agent::scan::{scan_telling, Job};
+    use crate::clock;
+    use crate::scanner::Call;
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("many.txt");
+    std::fs::write(&file, many(1500)).unwrap();
+    let (report, _) = with_cost(
+        |_, _| secs(50),
+        || {
+            let until = clock::now() + secs(40);
+            let call = Call {
+                until,
+                tell: &mut |_| until,
+            };
+            scan_telling(config(), None, d.path(), Job::Files(vec![file]), call).unwrap()
+        },
+    );
+    let t = &report.targets[0];
+    assert_eq!(
+        t.unseen_part(),
+        Some("matches not all checked (the call's time budget)")
+    );
+    assert_eq!(found(t, "aws_access_token"), 1);
 }
 
 /// The stored text of a blob was read whole, so its lines are known whatever
@@ -156,7 +270,7 @@ fn a_blob_keeps_its_line_filter_without_its_view() {
     let mut scan = |line: u32| {
         let only = line..=line;
         let (t, scans) = with_cost(
-            |_, _| secs(600),
+            |_, view| secs(if view { 2000 } else { 600 }),
             || {
                 g.scan_blob(
                     "a.txt",
@@ -166,7 +280,7 @@ fn a_blob_keeps_its_line_filter_without_its_view() {
                 )
             },
         );
-        assert_eq!(scans.len(), 1, "no time for the view");
+        assert_eq!(scans.len(), 2);
         assert!(matches!(t.status, TargetStatus::Partial { .. }));
         t
     };
@@ -185,7 +299,7 @@ fn a_blob_keeps_its_line_filter_without_its_view() {
 fn files_of_one_call_are_all_read_before_any_view() {
     use crate::agent::scan::{scan_telling, Job};
     use crate::clock;
-    use crate::scanner::Progress;
+    use crate::scanner::{Call, Progress};
     let d = tempfile::tempdir().unwrap();
     let mut files: Vec<PathBuf> = (0..8).map(|i| d.path().join(format!("m{i}.md"))).collect();
     for f in &files {
@@ -199,7 +313,7 @@ fn files_of_one_call_are_all_read_before_any_view() {
     let (report, scans) = with_cost(
         |_, _| secs(10),
         || {
-            scan_telling(config(), None, d.path(), Job::Files(files), &mut |p| {
+            let mut tell = |p| {
                 match p {
                     Progress::Stored(r) => {
                         early = Some(r);
@@ -208,8 +322,12 @@ fn files_of_one_call_are_all_read_before_any_view() {
                     Progress::Viewed(at, t) => viewed.push((at, secret(&t) >= 80.0)),
                 }
                 until
-            })
-            .unwrap()
+            };
+            let call = Call {
+                until: clock::now() + secs(1000),
+                tell: &mut tell,
+            };
+            scan_telling(config(), None, d.path(), Job::Files(files), call).unwrap()
         },
     );
     let early = early.expect("a report of the stored texts");

@@ -108,7 +108,16 @@ fn call(files: &[(&str, Vec<u8>)], left: Duration) -> (Report, Report, Vec<Strin
         }
         until
     };
-    let (last, scans) = with_cost(|_, _| secs(10), || g.scan_files(&paths, Some(&mut tell)));
+    let (last, scans) = with_cost(
+        |_, _| secs(10),
+        || {
+            let call = Call {
+                until: clock::now() + secs(1000),
+                tell: &mut tell,
+            };
+            g.scan_files(&paths, Some(call))
+        },
+    );
     (early.expect("a first report"), last, named(&scans))
 }
 
@@ -217,15 +226,16 @@ fn a_call_deadline_bounds_the_time_for_an_archive() {
             None => g.scan_paths(&[file]),
             Some(left) => {
                 let mut until = clock::now();
-                g.scan_files(
-                    &[file],
-                    Some(&mut |p| {
+                let call = Call {
+                    until: until + secs(10_000),
+                    tell: &mut |p| {
                         if let Progress::Stored(_) = p {
                             until = clock::now() + left;
                         }
                         until
-                    }),
-                )
+                    },
+                };
+                g.scan_files(&[file], Some(call))
             }
         })
         .1
@@ -234,6 +244,94 @@ fn a_call_deadline_bounds_the_time_for_an_archive() {
     assert_eq!(run(None), 2, "the archive has time of its own");
     assert_eq!(run(Some(secs(100))), 2);
     assert_eq!(run(Some(secs(0))), 1);
+}
+
+/// A key among more values than are checked whatever the time.
+fn many(seed: u64) -> String {
+    let value = |i| fake_secret("generic_api_key_assignment", i) + "\n";
+    key(seed) + &(0..1500).map(value).collect::<String>()
+}
+
+/// The keys found in the file itself and in members of it.
+fn keys(t: &TargetReport) -> (u32, u32) {
+    let of = |member: bool| {
+        let found = t.evidence.iter().filter(|e| e.rule == "aws_access_token");
+        let found = found.filter(|e| e.member.is_some() == member);
+        found.map(|e| e.count).sum()
+    };
+    (of(false), of(true))
+}
+
+/// When time runs out for the matches of a text, what was found stays and the
+/// archive behind it is still read. The lines of the text stay known.
+#[test]
+fn matches_left_unchecked_do_not_hide_the_archive_behind() {
+    let data = behind(&many(30), &[("k.ini", text(&key(31)))]);
+    let cost = |p: &str, _: bool| secs(if p.contains("!/") { 10 } else { 2000 });
+    let mut g = scanner();
+    let mut scan = |only: Option<RangeInclusive<u32>>| {
+        let only = only.as_ref().map(std::slice::from_ref);
+        with_cost(cost, || g.scan_blob("a.txt", b"many", &data, only)).0
+    };
+    let t = scan(None);
+    assert_eq!(
+        t.unseen_part(),
+        Some("matches not all checked (limits.time_budget_ms)")
+    );
+    assert_eq!(keys(&t), (1, 1));
+    assert_eq!(keys(&scan(Some(1..=1))), (0, 1));
+}
+
+/// The same for the matches of a member of such an archive, in a scan of one
+/// file and in a call, whose deadline ends the checks.
+#[test]
+fn matches_of_a_late_member_are_left_and_said_so() {
+    let data = behind(&key(32), &[("m.txt", text(&many(33)))]);
+    let cost = |p: &str, _: bool| secs(if p.contains("!/") { 2000 } else { 10 });
+    let why =
+        |limit: &str| format!("member 1 read only in part (matches not all checked ({limit}))");
+    let d = tempfile::tempdir().unwrap();
+    let file = [d.path().join("a.txt")];
+    fs::write(&file[0], &data).unwrap();
+    let alone = with_cost(cost, || scanner().scan_paths(&file)).0;
+    let call = with_cost(cost, || {
+        let until = clock::now() + secs(100);
+        let call = Call {
+            until,
+            tell: &mut |_| until,
+        };
+        scanner().scan_files(&file, Some(call))
+    });
+    let limits = ["limits.time_budget_ms", "the call's time budget"];
+    for (r, limit) in [alone, call.0].iter().zip(limits) {
+        assert_eq!(r.targets[0].unseen_part(), Some(&why(limit)[..]));
+        assert_eq!(keys(&r.targets[0]), (1, 1));
+    }
+}
+
+/// Views take nothing of the time for what is stored, an archive behind a
+/// text included, and those of its members share one budget with the text's.
+#[test]
+fn views_have_one_budget_beside_the_archives() {
+    let members = [("a.txt", text(&split_key(34))), ("b.txt", text(DASH))];
+    let data = behind(DASH, &members);
+    let mut g = scanner();
+    let mut scan = |cost: fn(&str, bool) -> Duration| {
+        let (t, scans) = with_cost(cost, || g.scan_blob("t.txt", b"views", &data, None));
+        (t, named(&scans))
+    };
+    let order = ["t.txt", "t.txt+", "t.txt!/a.txt", "t.txt!/b.txt"];
+    let (t, scans) = scan(|_, _| secs(330));
+    assert_eq!(scans[..4], order);
+    assert_eq!(scans[4..], ["t.txt!/a.txt+", "t.txt!/b.txt+"]);
+    assert_eq!(
+        (t.status.clone(), keys(&t)),
+        (TargetStatus::Scanned, (0, 1))
+    );
+    let (t, scans) = scan(|_, view| secs(if view { 600 } else { 330 }));
+    assert_eq!(scans[..4], order);
+    assert_eq!(scans[4..], ["t.txt!/a.txt+"], "400 s are left for views");
+    assert!(partial(&t));
 }
 
 /// Files whose archives wait are not all kept in memory, and are read all the
@@ -275,13 +373,13 @@ fn text_is_dropped_once_its_scan_is_final() {
         let Step::Scan(p) = g.prepare(job, true) else {
             panic!("the text is to be scanned");
         };
-        let mut started = g.start(engine, &mut yara, *p);
+        let mut started = g.start(engine, &mut yara, *p, None);
         assert_eq!(!started.p.content.bytes.is_empty(), waits);
         for work in REST {
-            g.go_on(engine, &mut yara, &mut started, work, None);
+            g.work(engine, &mut yara, &mut started, work, None);
         }
         assert!(started.p.content.bytes.is_empty());
-        let raw = g.settle(started);
+        let raw = g.settle(&started);
         assert_eq!(raw.status, TargetStatus::Scanned);
     }
 }
@@ -297,6 +395,10 @@ fn a_call_with_time_reports_what_a_scan_does() {
     }
     let alone = scanner().scan_paths(&paths);
     let far = clock::now() + secs(1000);
-    let call = scanner().scan_files(&paths, Some(&mut |_| far));
+    let call = Call {
+        until: far,
+        tell: &mut |_| far,
+    };
+    let call = scanner().scan_files(&paths, Some(call));
     assert_eq!(alone, call);
 }

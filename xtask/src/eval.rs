@@ -11,6 +11,7 @@
 //! Output carries rule ids, paths, lines, and scores only, never file content.
 
 use riskgrep_core::config::Config;
+use riskgrep_core::scanner::PANICKED;
 use riskgrep_core::synth::{self, FloatStyle, Rng};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2301,6 +2302,9 @@ pub struct Target {
     pub status: String,
     #[serde(default)]
     pub reason: Option<String>,
+    /// What a `partial` target did not have read.
+    #[serde(default)]
+    pub not_read: Option<String>,
     #[serde(default)]
     pub scores: BTreeMap<String, f64>,
     #[serde(default)]
@@ -2544,7 +2548,23 @@ fn scan(ctx: &Ctx, cwd: &Path, args: &[String], save: &Path) -> Result<ScanRepor
         ));
     }
     fs::write(save, &out.stdout).map_err(|e| format!("{}: {e}", save.display()))?;
-    serde_json::from_slice(&out.stdout).map_err(|e| format!("riskgrep report: {e}"))
+    let report =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("riskgrep report: {e}"))?;
+    no_panics(&report)?;
+    Ok(report)
+}
+
+/// An error when the scan of some target panicked, or that of its normalized
+/// view or of a member's. `riskgrep` reports that as one more unscanned or
+/// partial file, but it is a defect in the build under test.
+fn no_panics(report: &ScanReport) -> Result<(), String> {
+    match report.targets.iter().find(|t| {
+        let notes = [&t.reason, &t.not_read];
+        notes.into_iter().flatten().any(|n| n.contains(PANICKED))
+    }) {
+        Some(t) => Err(format!("riskgrep scan of {}: {PANICKED}", t.target)),
+        None => Ok(()),
+    }
 }
 
 /// `rule@line` list of the hits behind a category score.
@@ -3362,9 +3382,32 @@ mod tests {
             target: "src/a.py".into(),
             status: "scanned".into(),
             reason: None,
+            not_read: None,
             scores: BTreeMap::from([(SECRET.into(), 95.0)]),
             evidence,
         }
+    }
+
+    #[test]
+    fn a_target_whose_scan_panicked_fails_the_evaluation() {
+        let report = |reason: &str| -> ScanReport {
+            serde_json::from_value(serde_json::json!({"targets": [
+                {"target": "a.txt", "status": "scanned"},
+                {"target": "b.txt", "status": "unscanned", "reason": reason},
+            ]}))
+            .unwrap()
+        };
+        assert!(no_panics(&report("timeout")).is_ok());
+        let e = no_panics(&report("scan failed unexpectedly")).unwrap_err();
+        assert!(e.contains("b.txt"), "{e}");
+        let partial: ScanReport = serde_json::from_value(serde_json::json!({"targets": [
+            {"target": "c.txt", "status": "partial", "not_read": "timeout"},
+            {"target": "d.zip", "status": "partial",
+             "not_read": "member 2 read in part (view not scanned: scan failed unexpectedly)"},
+        ]}))
+        .unwrap();
+        let e = no_panics(&partial).unwrap_err();
+        assert!(e.contains("d.zip"), "{e}");
     }
 
     #[test]

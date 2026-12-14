@@ -9,11 +9,12 @@
 //! ever contains file content.
 
 use crate::eval::workspace_root;
+use riskgrep_core::scanner::PANICKED;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: cargo xtask bench [--write-baseline] [--runs N]";
@@ -289,6 +290,23 @@ impl Bench {
         Ok(())
     }
 
+    /// Runs `case` once, unmeasured, and fails when its scan did not end as
+    /// it should (see [`check_output`]).
+    pub(crate) fn check_case(&self, case: &CaseSpec) -> Result<(), String> {
+        if case.wipe {
+            self.wipe()?;
+        }
+        let mut c = Command::new(&case.program);
+        c.args(&case.args).current_dir(&case.cwd);
+        match &case.input {
+            Some(i) => c.stdin(fs::File::open(i).map_err(|e| format!("{}: {e}", i.display()))?),
+            None => c.stdin(Stdio::null()),
+        };
+        self.env(&mut c);
+        let out = c.output().map_err(|e| format!("{}: {e}", case.name))?;
+        check_output(case.name, &out)
+    }
+
     /// Runs one case and returns the p95 in milliseconds.
     fn measure(
         &self,
@@ -352,6 +370,20 @@ impl Bench {
         }
         Ok(p95_ms(&times))
     }
+}
+
+/// An error when a case's run failed, or when its scan panicked: that can
+/// leave the exit status at 0, and the work left out would be measured as a
+/// faster run.
+fn check_output(name: &str, out: &Output) -> Result<(), String> {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(format!("{name}: {} ({})", out.status, stderr.trim()));
+    }
+    if stderr.contains(PANICKED) || String::from_utf8_lossy(&out.stdout).contains(PANICKED) {
+        return Err(format!("{name}: {PANICKED}"));
+    }
+    Ok(())
 }
 
 fn hook_input(tool_cwd: &Path, file: &Path) -> String {
@@ -618,6 +650,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let wipe = b.wipe_command();
     let mut measured: BTreeMap<&str, f64> = BTreeMap::new();
     for c in &cases {
+        b.check_case(c)?;
         let p95 = b.measure(
             c.name,
             &c.cwd,
@@ -686,6 +719,25 @@ pub fn run(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_case_whose_scan_panicked_is_not_measured() {
+        use std::os::unix::process::ExitStatusExt;
+        let out = |code: i32, stdout: &str, stderr: &str| Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        };
+        let scanned = "<stdin>  secret 0.0\n";
+        assert!(check_output("c", &out(0, scanned, "")).is_ok());
+        assert!(check_output("c", &out(2, scanned, "")).is_err());
+        let panicked = "<stdin>  unscanned: scan failed unexpectedly\n";
+        assert!(check_output("c", &out(0, panicked, "")).is_err());
+        let hook = r#"{"permissionDecisionReason":"RiskGrep: scan failed unexpectedly"}"#;
+        assert!(check_output("c", &out(0, hook, "")).is_err());
+        let commit = "riskgrep: a.rs: not scanned (scan failed unexpectedly)\n";
+        assert!(check_output("c", &out(0, "", commit)).is_err());
+    }
 
     #[test]
     fn cases_match_targets() {

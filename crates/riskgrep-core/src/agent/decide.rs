@@ -4,7 +4,7 @@
 use crate::agent::show::{masked_view_command, shell_word};
 use crate::config::{Action, ClaudeCodeConfig, OnPartial};
 use crate::model::{escape_controls, meets_threshold, round1};
-use crate::text_view::only_view_missing;
+use crate::text_view::lines_known;
 use crate::{Category, Report, TargetReport, TargetStatus};
 
 /// The lines a call asks to read: 1-based and inclusive, `last` `None` for
@@ -88,8 +88,7 @@ fn is_notebook(target: &str) -> bool {
 /// line-complete (whose matches may span lines or go unlocated), has no
 /// location, an unknown line (0), or structural facts.
 fn flagged_lines(t: &TargetReport, cats: &[&Category]) -> Option<Vec<(u32, u32)>> {
-    let whole = t.status == TargetStatus::Scanned || only_view_missing(&t.status);
-    if !whole || !t.text || is_notebook(&t.target) {
+    if !lines_known(&t.status) || !t.text || is_notebook(&t.target) {
         return None;
     }
     let mut ranges = Vec::new();
@@ -597,22 +596,25 @@ mod tests {
         assert!(findings_decide(&both, false, &cfg, None));
     }
 
-    /// The view of a text not scanned leaves part of it unjudged, which
-    /// `on_partial` decides, but the lines of what the stored text holds are
-    /// known. Any other `partial` target's are not.
+    /// Time that ran out for the view of a text, or for some of its matches,
+    /// leaves part of it unjudged, which `on_partial` decides, but the lines
+    /// of what was found are known. Any other `partial` target's are not.
     #[test]
-    fn a_missing_view_leaves_the_flagged_lines_known() {
+    fn time_running_out_leaves_the_flagged_lines_known() {
         let mut t = secret_at(&[(10, 10)]);
         t.read_failed = true;
-        t.status = TargetStatus::Partial {
-            not_read: format!("{}: timeout", crate::text_view::NOT_SCANNED),
-        };
-        assert_eq!(deny_or_none(&t, read(100, Some(120))), "ask");
-        assert_eq!(deny_or_none(&t, read(1, Some(20))), "deny");
-        assert_eq!(deny_or_none(&t, None), "deny");
-        let cfg = Config::default().claude_code;
-        let decided = |lines| findings_decide(&report(vec![t.clone()]), false, &cfg, lines);
-        assert!(decided(None) && !decided(read(100, Some(120))));
+        for not_read in [
+            format!("{}: timeout", crate::text_view::NOT_SCANNED),
+            format!("{} (limits.time_budget_ms)", crate::engine::UNCHECKED),
+        ] {
+            t.status = TargetStatus::Partial { not_read };
+            assert_eq!(deny_or_none(&t, read(100, Some(120))), "ask");
+            assert_eq!(deny_or_none(&t, read(1, Some(20))), "deny");
+            assert_eq!(deny_or_none(&t, None), "deny");
+            let cfg = Config::default().claude_code;
+            let decided = |lines| findings_decide(&report(vec![t.clone()]), false, &cfg, lines);
+            assert!(decided(None) && !decided(read(100, Some(120))));
+        }
         t.status = TargetStatus::Partial {
             not_read: "npz member 0 could not be read".into(),
         };

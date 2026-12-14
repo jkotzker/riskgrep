@@ -180,6 +180,20 @@ fn binary_members_are_told_after_the_time_is_spent() {
     assert_eq!(x.skipped_kinds.get("png"), Some(&1));
 }
 
+/// Members left out after a panic stay in the counts, as not read.
+#[test]
+fn members_dropped_after_a_panic_count_as_not_read() {
+    let entries = ["a.txt", "b.txt", "c.txt"].map(|n| Entry::Data(n, text("hello\n")));
+    let mut x = run(&entries, &Limits::default());
+    x.fail(1);
+    assert_eq!(paths(&x), ["a.txt"]);
+    assert_eq!((x.total, unread_counts(&x.unread).0), (3, 2));
+    let TargetStatus::Partial { not_read } = x.status() else {
+        panic!("{:?}", x.status());
+    };
+    assert!(not_read.starts_with("members 2..3 not scanned (scan failed unexpectedly)"));
+}
+
 #[test]
 fn scanned_reads_every_member_and_skips_unscannable_ones() {
     let x = run(
