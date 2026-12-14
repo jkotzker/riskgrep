@@ -472,6 +472,12 @@ pub fn classify_sized(name: &str, head: &[u8], size: u64) -> FileClass {
 /// in-memory buffer (a git blob, raw text, a container member).
 pub trait Source {
     fn range(&self, offset: u64, len: u64) -> io::Result<Vec<u8>>;
+
+    /// What [`Source::range`] gives, without a copy, from a source that can
+    /// lend it.
+    fn lent(&self, _offset: u64, _len: u64) -> Option<&[u8]> {
+        None
+    }
 }
 
 impl Source for File {
@@ -486,17 +492,23 @@ impl<T: Source + ?Sized> Source for &T {
     fn range(&self, offset: u64, len: u64) -> io::Result<Vec<u8>> {
         (**self).range(offset, len)
     }
+
+    fn lent(&self, offset: u64, len: u64) -> Option<&[u8]> {
+        (**self).lent(offset, len)
+    }
 }
 
 impl Source for [u8] {
     fn range(&self, offset: u64, len: u64) -> io::Result<Vec<u8>> {
-        let start = usize::try_from(offset).map_err(io::Error::other)?;
-        let len = usize::try_from(len).map_err(io::Error::other)?;
-        start
-            .checked_add(len)
-            .and_then(|end| self.get(start..end))
+        self.lent(offset, len)
             .map(<[u8]>::to_vec)
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+    }
+
+    fn lent(&self, offset: u64, len: u64) -> Option<&[u8]> {
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(usize::try_from(len).ok()?)?;
+        self.get(start..end)
     }
 }
 
@@ -705,9 +717,16 @@ pub(crate) fn zip_end<S: Source + ?Sized>(src: &S, size: u64) -> Option<ZipEnd> 
     if n < ZIP_END as u64 + ZIP_HEADER {
         return None;
     }
-    let tail = src.range(size - n, n).ok()?;
+    let read;
+    let tail = match src.lent(size - n, n) {
+        Some(tail) => tail,
+        None => {
+            read = src.range(size - n, n).ok()?;
+            &read[..]
+        }
+    };
     // Text holds no such byte, so this is all it costs.
-    if !tail.contains(&5) {
+    if !holds(tail, 5) {
         return None;
     }
     let at = |i: usize| size - n + i as u64;
@@ -715,6 +734,15 @@ pub(crate) fn zip_end<S: Source + ?Sized>(src: &S, size: u64) -> Option<ZipEnd> 
         .rev()
         .filter(|&i| tail[i..].starts_with(b"PK\x05\x06"))
         .find_map(|i| zip_directory(src, &tail[i..i + ZIP_END], at(i)))
+}
+
+/// `b.contains(&byte)` in about a quarter of the instructions, since the end of
+/// every file and archive member is searched. A block has no early exit and is
+/// folded to a byte, so that it compiles to vector instructions.
+fn holds(b: &[u8], byte: u8) -> bool {
+    let (blocks, rest) = b.as_chunks::<64>();
+    let any = |block: &[u8; 64]| block.iter().fold(0, |a, &x| a | u8::from(x == byte)) != 0;
+    blocks.iter().any(any) || rest.contains(&byte)
 }
 
 /// An end record that leads to a directory.
@@ -957,5 +985,34 @@ fn read_from<S: Source + ?Sized>(
         FileClass::Container(_) | FileClass::Image(_) | FileClass::UnknownBinary => {
             Ok(Content::whole(Vec::new(), None))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_byte_is_found_wherever_it_is() {
+        for len in 0..200 {
+            let mut b = vec![b'a'; len];
+            assert!(!holds(&b, 5), "{len}");
+            for i in 0..len {
+                b[i] = 5;
+                assert!(holds(&b, 5), "{i} of {len}");
+                b[i] = b'a';
+            }
+        }
+    }
+
+    #[test]
+    fn a_buffer_lends_what_it_copies() {
+        let b: &[u8] = b"0123456789";
+        for (offset, len) in [(0, 10), (3, 4), (10, 0), (0, 11), (11, 0), (2, u64::MAX)] {
+            let copied = b.range(offset, len).ok();
+            assert_eq!(b.lent(offset, len), copied.as_deref(), "{offset} {len}");
+            assert_eq!((&b).lent(offset, len), copied.as_deref());
+        }
+        assert_eq!(b.lent(3, 4), Some(&b"3456"[..]));
     }
 }
