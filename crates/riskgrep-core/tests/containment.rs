@@ -23,6 +23,8 @@ enum At {
     Score,
     /// From the second time on.
     ScoreAgain,
+    /// The third time only.
+    ScoreThird,
     Mask,
 }
 
@@ -47,11 +49,14 @@ fn arm(at: At, name: &'static str) {
         trip(at, name);
         if at == At::Score {
             let mut scored = SCORED.lock().unwrap();
-            if scored.iter().any(|s| s == name) {
-                drop(scored);
+            let times = scored.iter().filter(|s| *s == name).count();
+            scored.push(name.to_string());
+            drop(scored);
+            if times > 0 {
                 trip(At::ScoreAgain, name);
-            } else {
-                scored.push(name.to_string());
+            }
+            if times == 2 {
+                trip(At::ScoreThird, name);
             }
         }
     });
@@ -318,6 +323,28 @@ fn a_panic_in_scoring_a_late_archive_keeps_the_first_result() {
     in_part(&r.targets[0], 1);
     found(&r.targets[1]);
     assert_eq!(keys(&r.targets[1]), 2);
+}
+
+/// Documents are read in a pass of their own, after the archives behind other
+/// data: a panic there costs nothing that those gave.
+#[cfg(feature = "agent")]
+#[test]
+fn a_panic_after_the_documents_keeps_what_late_archives_gave() {
+    use riskgrep_core::agent::scan::{scan, Job};
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("third-score.rs");
+    let late = [
+        ("k.rs", aws_line(421).into_bytes()),
+        ("in.pdf", synth::pdf(&["text"])),
+    ];
+    fs::write(&file, ahead_of(420, &late)).unwrap();
+    arm(At::ScoreThird, "third-score.rs");
+    let cfg = Config {
+        no_cache: true,
+        ..Config::default()
+    };
+    let r = scan(cfg, None, d.path(), Job::Files(vec![file])).unwrap();
+    in_part(&r.targets[0], 2);
 }
 
 /// Without any text of its own, the file has nothing left to report when its

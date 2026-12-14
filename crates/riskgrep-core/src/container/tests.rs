@@ -178,6 +178,12 @@ fn binary_members_are_told_after_the_time_is_spent() {
     x.resume(&limits, Instant::now(), Late::Behind);
     assert_eq!(x.status(), TargetStatus::Scanned);
     assert_eq!(x.skipped_kinds.get("png"), Some(&1));
+    // Reading it all at once tells them too.
+    let bytes = build(&entries);
+    let until = Instant::now() + Duration::from_secs(60);
+    let x = extract(&Test, &&bytes[..], bytes.len() as u64, &limits, until);
+    assert!(!x.is_pending());
+    assert_eq!(x.skipped_kinds.get("png"), Some(&1));
 }
 
 /// Members left out after a panic stay in the counts, as not read.
@@ -808,4 +814,64 @@ fn a_structure_that_fails_after_only_unknown_members_is_unscanned() {
         status(true, &unread, 0, &none, Some("tar header unreadable")),
         TargetStatus::Partial { .. }
     ));
+}
+
+/// A container of a slow format, with one member.
+struct Slow;
+
+impl Extractor for Slow {
+    fn id(&self) -> &'static str {
+        "slow"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn slow(&self) -> bool {
+        true
+    }
+
+    fn extract(&self, _: &dyn Source, _: u64, walk: &mut dyn Walk) -> Result<(), ContainerError> {
+        walk.region(Region::Stored("page"), &mut &b"text"[..]);
+        Ok(())
+    }
+}
+
+/// The caller scans what one gave before it asks for the next, and none is
+/// started on once the time is over.
+#[test]
+fn slow_members_are_read_one_at_a_time_while_there_is_time() {
+    let lookup = |kind| match kind {
+        ContainerKind::Pdf => Some(&Slow as &'static dyn Extractor),
+        _ => None,
+    };
+    let names = ["a.pdf", "b.pdf", "c.pdf", "d.pdf"];
+    let mut entries: Vec<Entry> = names.map(|n| Entry::Data(n, b"%PDF-1.7".to_vec())).into();
+    entries.push(Entry::Data("z.txt", b"notes".to_vec()));
+    let bytes = build(&entries);
+    let (limits, now) = (Limits::default(), Instant::now());
+    let later = now + Duration::from_secs(60);
+    let src = (&&bytes[..] as &dyn Source, bytes.len() as u64);
+    let mut x = extract_with(&Test, lookup, "", src, false, &limits, later);
+    let paths = |x: &Extracted| -> Vec<String> {
+        let paths = x.members.iter().map(|m| m.path.clone());
+        paths.collect()
+    };
+    assert_eq!(paths(&x), ["z.txt"]);
+    assert!(x.has(Late::Slow) && !x.has(Late::Behind));
+    x.resume(&limits, later, Late::Slow);
+    assert_eq!(paths(&x), ["z.txt", "a.pdf!/page"]);
+    x.resume(&limits, later, Late::Slow);
+    assert_eq!(paths(&x), ["z.txt", "a.pdf!/page", "b.pdf!/page"]);
+    x.resume(&limits, now, Late::Slow);
+    assert!(!x.is_pending());
+    assert_eq!(x.opened, 2);
+    let why = "members 3..4 not read (limits.time_budget_ms)";
+    assert_eq!(
+        x.status(),
+        TargetStatus::Partial {
+            not_read: why.into()
+        }
+    );
 }
