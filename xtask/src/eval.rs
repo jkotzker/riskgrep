@@ -11,6 +11,7 @@
 //! Output carries rule ids, paths, lines, and scores only, never file content.
 
 use riskgrep_core::config::Config;
+use riskgrep_core::scanner::PANICKED;
 use riskgrep_core::synth::{self, FloatStyle, Rng};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2344,7 +2345,23 @@ fn scan(ctx: &Ctx, cwd: &Path, args: &[String], save: &Path) -> Result<ScanRepor
         ));
     }
     fs::write(save, &out.stdout).map_err(|e| format!("{}: {e}", save.display()))?;
-    serde_json::from_slice(&out.stdout).map_err(|e| format!("riskgrep report: {e}"))
+    let report =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("riskgrep report: {e}"))?;
+    no_panics(&report)?;
+    Ok(report)
+}
+
+/// An error when the scan of some target panicked. `riskgrep` reports that
+/// as one more unscanned file, but it is a defect in the build under test.
+fn no_panics(report: &ScanReport) -> Result<(), String> {
+    match report
+        .targets
+        .iter()
+        .find(|t| t.reason.as_deref() == Some(PANICKED))
+    {
+        Some(t) => Err(format!("riskgrep scan of {}: {PANICKED}", t.target)),
+        None => Ok(()),
+    }
 }
 
 /// `rule@line` list of the hits behind a category score.
@@ -3165,6 +3182,20 @@ mod tests {
             scores: BTreeMap::from([(SECRET.into(), 95.0)]),
             evidence,
         }
+    }
+
+    #[test]
+    fn a_target_whose_scan_panicked_fails_the_evaluation() {
+        let report = |reason: &str| -> ScanReport {
+            serde_json::from_value(serde_json::json!({"targets": [
+                {"target": "a.txt", "status": "scanned"},
+                {"target": "b.txt", "status": "unscanned", "reason": reason},
+            ]}))
+            .unwrap()
+        };
+        assert!(no_panics(&report("timeout")).is_ok());
+        let e = no_panics(&report("scan failed unexpectedly")).unwrap_err();
+        assert!(e.contains("b.txt"), "{e}");
     }
 
     #[test]
