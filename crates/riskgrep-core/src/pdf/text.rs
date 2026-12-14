@@ -1,10 +1,17 @@
-//! The text layer of a document. Every content stream a page draws is read on
-//! its own: the page's, then those of its forms, its annotations' appearances,
-//! its patterns, its soft masks, and the glyphs of its Type 3 fonts, each once
-//! for a page. hayro-interpret finds the characters and where they stand, and
-//! [`Layer`] writes them down. So text is read wherever it is drawn, whatever
-//! its size, colour, render mode, or layer, outside the page or a clip too, and
-//! however deep in forms. Images are never decoded.
+//! The text layer of a document. The streams a page draws are read in the order
+//! they are drawn in, each form where it is drawn, and only what decides which
+//! characters are drawn and where is kept of them: one stream of text operators
+//! ([`Reading`]). hayro-interpret finds the characters in that and where they
+//! stand, and [`Layer`] writes them down. So text is read wherever it is drawn,
+//! whatever its size, colour, render mode, or layer, outside the page or a clip
+//! too, and however deep in forms, in the font its form was drawn with if it
+//! names none, and text that forms continue stays in one piece. Annotations'
+//! appearances, patterns, soft masks, and the glyphs of Type 3 fonts are read
+//! after that, each by itself. Images are never decoded.
+//!
+//! A form drawn many times is read again only as far as that can add anything:
+//! not if it has no text, nor at the same place in the same font, and
+//! [`AGAIN_MAX`] bytes at most on a page, after which the page says so.
 //!
 //! hayro skips what it cannot read and says nothing, so this module looks for
 //! that itself ([`super::flag`]).
@@ -15,22 +22,41 @@ use hayro_interpret::font::{Glyph, GlyphRun, PositionedGlyph};
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::content::ops::TypedInstruction as Op;
 use hayro_interpret::hayro_syntax::content::TypedIter;
-use hayro_interpret::hayro_syntax::object::{Dict, Name, Object, ObjectIdentifier, Stream};
+use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
 use hayro_interpret::hayro_syntax::page::{Page, Resources};
+use hayro_interpret::hayro_syntax::xref::XRef;
 use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf};
 use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect};
 use hayro_interpret::{
     interpret, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
     InterpreterCache, InterpreterSettings, InterpreterWarning, SoftMask,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// An operator no document has, put after a content stream to tell whether the
 /// library got that far.
 const END: &[u8] = b"RiskGrepEndOfStream";
+
+/// Bytes of streams read again on one page because they are drawn again, with
+/// [`AGAIN_COST`] more for each time.
+const AGAIN_MAX: usize = 1 << 20;
+const AGAIN_COST: usize = 16;
+
+/// Forms drawn inside each other that are read in place. Deeper ones are read
+/// by themselves.
+const DEPTH_MAX: usize = 64;
+
+/// Shows a glyph where the text before it ended, in the font the library takes
+/// where there is none by the name.
+const PLACE: &[u8] = b"/RiskGrepNoFont 1 Tf 0 Ts 0 Tr (x) Tj\n";
+
+/// Bytes of text operators collected before they are interpreted.
+const RUN_MAX: usize = 256 << 10;
 
 /// Read every page of the document in `data`, in order.
 pub fn read(data: Vec<u8>, answer: &mut Answer) {
@@ -75,51 +101,160 @@ struct Reader<'a> {
     fonts: HashSet<ObjectIdentifier>,
 }
 
-/// The streams a page draws.
-#[derive(Default)]
-struct Drawn<'a> {
-    seen: HashSet<ObjectIdentifier>,
-    /// Those not yet read, with the resources of whatever draws them.
-    waiting: VecDeque<(Stream<'a>, Resources<'a>)>,
-    /// Whether the stream being read draws another, seen before or not, or
-    /// has something missing.
-    more: bool,
-    flags: u8,
+/// The resources a stream names things in.
+struct Scope<'a> {
+    resources: Resources<'a>,
+    /// Which of the streams being read they are the own ones of, counting from
+    /// 1, or 0 for one that is not being read now.
+    owner: usize,
 }
 
-impl<'a> Drawn<'a> {
-    fn add(&mut self, stream: Stream<'a>, resources: &Resources<'a>) {
-        self.more = true;
-        if self.seen.insert(stream.obj_id()) {
-            self.waiting.push_back((stream, resources.clone()));
+impl Scope<'_> {
+    /// Tells it from others, as [`place`] does a dictionary.
+    fn names(&self) -> usize {
+        let r = &self.resources;
+        let all = [&r.fonts, &r.x_objects, &r.patterns, &r.ext_g_states];
+        let places = all.map(place);
+        places.iter().fold(0, |h, p| h.rotate_left(13) ^ p)
+    }
+}
+
+/// Where a dictionary is in the document, which tells it from others. No
+/// dictionary is at 0.
+fn place(dict: &Dict<'_>) -> usize {
+    match dict.is_empty() {
+        true => 1,
+        false => dict.data().as_ptr() as usize,
+    }
+}
+
+/// A font as a stream has set it.
+#[derive(Clone)]
+struct Font<'a> {
+    scope: Rc<Scope<'a>>,
+    /// Its name in `scope`, or that of the graphics state that has it.
+    name: Vec<u8>,
+    in_state: bool,
+    size: f64,
+    /// The font's [`place`], or 0 when there is none by that name.
+    at: usize,
+    /// As [`Scope::owner`], for the stream that set it.
+    owner: usize,
+    /// Whether a viewer would use it here: not where a pattern or a mask sets
+    /// no font, which only might mean the one in use outside of it.
+    certain: bool,
+}
+
+/// What of the graphics state decides how text is read.
+#[derive(Clone)]
+struct State<'a> {
+    matrix: Affine,
+    font: Option<Rc<Font<'a>>>,
+    spacing: Spacing,
+    leading: f64,
+    /// Where the line began.
+    line: Affine,
+    /// Where the next text goes, or `None` for where the last text ended.
+    next: Option<Affine>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Spacing {
+    chars: f64,
+    words: f64,
+    /// In percent.
+    scale: f64,
+    rise: f64,
+    mode: i64,
+}
+
+const PLAIN: Spacing = Spacing {
+    chars: 0.0,
+    words: 0.0,
+    scale: 100.0,
+    rise: 0.0,
+    mode: 0,
+};
+
+impl Default for State<'_> {
+    fn default() -> Self {
+        State {
+            matrix: Affine::IDENTITY,
+            font: None,
+            spacing: PLAIN,
+            leading: 0.0,
+            line: Affine::IDENTITY,
+            next: Some(Affine::IDENTITY),
+        }
+    }
+}
+
+impl State<'_> {
+    /// Apply `by` before the matrix, unless everything would end up in one
+    /// place: text drawn like that is read as if it were not.
+    fn transform(&mut self, by: Affine) {
+        let new = self.matrix * by;
+        if new.is_finite() && new.determinant().abs() > 1e-18 {
+            self.matrix = new;
         }
     }
 
-    /// Add what `name` stands for in `named`, if that can draw text.
-    fn add_named(&mut self, named: &Dict<'a>, name: &Name<'_>, resources: &Resources<'a>) {
-        // First, since the library takes an object that leads to itself for a
-        // missing one.
-        if let Some(id) = named.get_ref(name) {
-            if self.seen.contains(&id.into()) {
-                self.more = true;
-                return;
-            }
-        }
-        match named.get::<Object<'a>>(name) {
-            Some(Object::Stream(s)) => {
-                let kind = s.dict().get::<Name<'_>>(b"Subtype");
-                if kind.is_none_or(|k| k.as_ref() != b"Image") {
-                    self.add(s, resources);
-                }
-            }
-            // A shading.
-            Some(Object::Dict(_)) => {}
-            _ => {
-                self.more = true;
-                self.flags |= flag::ABSENT;
-            }
-        }
+    fn move_line(&mut self, x: f64, y: f64) {
+        self.line *= Affine::translate((x, y));
+        self.next = Some(self.line);
     }
+}
+
+/// What reading a stream found out about it: whether it, or a form in it, has
+/// text, and what it takes from whatever draws it.
+#[derive(Clone, Copy, Default)]
+struct Found {
+    text: bool,
+    font: bool,
+    names: bool,
+}
+
+/// A stream being read.
+struct Active {
+    id: Option<ObjectIdentifier>,
+    found: Found,
+}
+
+/// A stream with what its text depends on: the places of the font and of the
+/// resources it takes from whatever draws it, or 0.
+type Key = (ObjectIdentifier, usize, usize);
+
+/// A stream to read by itself.
+struct Waiting<'a> {
+    stream: Stream<'a>,
+    state: State<'a>,
+    scope: Rc<Scope<'a>>,
+}
+
+/// The reading of one page.
+struct Reading<'a, 'r> {
+    reader: &'r mut Reader<'a>,
+    xref: &'a XRef,
+    layer: Layer,
+    flags: u8,
+    /// What is being read, the innermost last.
+    active: Vec<Active>,
+    read: HashMap<ObjectIdentifier, Found>,
+    keys: HashSet<Key>,
+    /// The same with the matrix they were drawn with, in thousandths.
+    placed: HashSet<(Key, [i64; 6])>,
+    /// Bytes read again so far.
+    again: usize,
+    waiting: VecDeque<Waiting<'a>>,
+    waited: HashSet<Key>,
+    /// The text operators not yet interpreted, and the resources they are for.
+    ops: Vec<u8>,
+    scope: Option<Rc<Scope<'a>>>,
+    /// What `ops` has set so far.
+    font: Option<Rc<Font<'a>>>,
+    spacing: Spacing,
+    context: Option<Context<'a>>,
+    missing: Arc<AtomicBool>,
 }
 
 impl<'a> Reader<'a> {
@@ -127,32 +262,49 @@ impl<'a> Reader<'a> {
     fn page(&mut self, page: &Page<'a>, max: usize) -> PageText {
         #[cfg(test)]
         tests::before_page();
-        let mut layer = Layer::new(max);
-        let mut drawn = Drawn::default();
+        let mut run = Reading {
+            reader: self,
+            xref: page.xref(),
+            layer: Layer::new(max),
+            flags: 0,
+            active: Vec::new(),
+            read: HashMap::new(),
+            keys: HashSet::new(),
+            placed: HashSet::new(),
+            again: 0,
+            waiting: VecDeque::new(),
+            waited: HashSet::new(),
+            ops: Vec::new(),
+            scope: None,
+            font: None,
+            spacing: PLAIN,
+            context: None,
+            missing: Arc::default(),
+        };
+        let scope = Rc::new(Scope {
+            resources: page.resources().clone(),
+            owner: 0,
+        });
         let (data, flags) = content::of_page(page);
-        drawn.flags |= flags;
-        self.stream(data, page, page.resources(), &mut drawn, &mut layer);
+        run.flags |= flags;
+        run.stream(None, data, State::default(), &scope);
         let mut values = Vec::new();
         for annotation in content::annotations(page) {
-            if let Some(look) = content::appearance(&annotation) {
-                drawn.add(look, page.resources());
+            for stream in content::appearances(&annotation) {
+                run.wait(stream, State::default(), &scope);
             }
             values.extend(content::values(&annotation));
         }
-        while let Some((stream, parent)) = drawn.waiting.pop_front() {
-            let id = stream.obj_id();
-            if self.blank.contains(&id) {
-                continue;
-            }
-            let (data, flags) = content::decode(&stream);
-            drawn.flags |= flags;
-            let own = stream.dict().get::<Dict<'a>>(b"Resources");
-            let resources = own.map_or(parent, Resources::new);
-            let blank = self.stream(data, page, &resources, &mut drawn, &mut layer);
-            if blank && flags == 0 {
-                self.blank.insert(id);
-            }
+        while let Some(w) = run.waiting.pop_front() {
+            run.flush();
+            run.layer.start();
+            run.draw(w.stream, w.state, &w.scope);
         }
+        run.flush();
+        if run.missing.load(Relaxed) {
+            run.flags |= flag::MISSING;
+        }
+        let (mut layer, flags) = (run.layer, run.flags);
         // What was typed into a field or written in a note is mostly drawn too.
         for value in values {
             if !layer.text.contains(value.trim()) {
@@ -161,7 +313,7 @@ impl<'a> Reader<'a> {
             }
         }
         let mut out = PageText::from(layer.text);
-        out.flags = drawn.flags;
+        out.flags = flags;
         if out.flags & flag::DAMAGED != 0 {
             // What is left of a cut stream seldom ends between operators.
             out.flags &= !flag::STOPPED;
@@ -171,56 +323,302 @@ impl<'a> Reader<'a> {
         }
         out
     }
+}
 
-    /// Read one content stream and add what it draws to `drawn`. Returns
-    /// whether it has no text and draws nothing else that might.
+impl<'a> Reading<'a, '_> {
+    /// Read a stream that a page draws, unless that can add nothing.
+    fn draw(&mut self, stream: Stream<'a>, mut state: State<'a>, outer: &Rc<Scope<'a>>) {
+        let id = stream.obj_id();
+        let drawn_by_itself = self.active.iter().any(|a| a.id == Some(id));
+        if drawn_by_itself || self.reader.blank.contains(&id) {
+            return;
+        }
+        let dict = stream.dict();
+        if let Some(matrix) = dict.get::<[f64; 6]>(b"Matrix") {
+            state.transform(Affine::new(matrix));
+        }
+        let font = state.font.as_ref().map_or(0, |f| f.at);
+        let names = outer.names();
+        let key = |found: Found| {
+            let font = if found.font { font } else { 0 };
+            (id, font, if found.names { names } else { 0 })
+        };
+        let at = state
+            .matrix
+            .as_coeffs()
+            .map(|c| (c * 1000.0).round() as i64);
+        let before = self.read.get(&id).copied();
+        if let Some(found) = before {
+            let key = key(found);
+            let known = self.keys.contains(&key) && !found.text;
+            if known || self.placed.contains(&(key, at)) {
+                return;
+            }
+            if self.again >= AGAIN_MAX {
+                self.flags |= flag::CAPPED;
+                return;
+            }
+        }
+        if self.active.len() >= DEPTH_MAX {
+            // What it has and takes is not known yet.
+            self.found(0, |f| {
+                *f = Found {
+                    text: true,
+                    font: true,
+                    names: true,
+                }
+            });
+            return self.wait(stream, state, outer);
+        }
+        let (data, flags) = content::decode(&stream);
+        self.flags |= flags;
+        if before.is_some() {
+            self.again += data.len() + AGAIN_COST;
+        }
+        let own = dict.get::<Dict<'a>>(b"Resources").map(|own| {
+            Rc::new(Scope {
+                resources: Resources::new(own),
+                owner: self.active.len() + 1,
+            })
+        });
+        let scope = own.as_ref().unwrap_or(outer);
+        let (blank, found) = self.stream(Some(id), data, state, scope);
+        // One that uses names of its caller may find others on another page.
+        if blank && flags == 0 && !found.names {
+            self.reader.blank.insert(id);
+        }
+        let mut all = before.unwrap_or_default();
+        all.text |= found.text;
+        all.font |= found.font;
+        all.names |= found.names;
+        self.read.insert(id, all);
+        self.keys.insert(key(all));
+        self.placed.insert((key(all), at));
+    }
+
+    /// Read `stream` later, by itself.
+    fn wait(&mut self, stream: Stream<'a>, mut state: State<'a>, scope: &Rc<Scope<'a>>) {
+        let font = state.font.as_ref().map_or(0, |f| f.at);
+        let key = (stream.obj_id(), font, scope.names());
+        if !self.waited.insert(key) {
+            return;
+        }
+        // Nothing that is being read now is when its turn comes.
+        state.font = state.font.map(|f| {
+            Rc::new(Font {
+                owner: 0,
+                ..Font::clone(&f)
+            })
+        });
+        self.waiting.push_back(Waiting {
+            stream,
+            state,
+            scope: Rc::new(Scope {
+                resources: scope.resources.clone(),
+                owner: 0,
+            }),
+        });
+    }
+
+    /// Something was found out about the streams being read inside of `owner`:
+    /// what they take from it, or what they all have where it is 0.
+    fn found(&mut self, owner: usize, mark: impl Fn(&mut Found)) {
+        let inside = self.active[owner..].iter_mut();
+        inside.for_each(|a| mark(&mut a.found));
+    }
+
+    /// Draw what `name` stands for in `named`, if that can draw text. Returns
+    /// whether it can, or is missing.
+    fn named(
+        &mut self,
+        named: &Dict<'a>,
+        name: &Name<'_>,
+        read: impl FnOnce(&mut Self, Stream<'a>),
+    ) -> bool {
+        // First, since the library takes an object that leads to itself for a
+        // missing one.
+        let id = named.get_ref(name).map(ObjectIdentifier::from);
+        if id.is_some() && self.active.iter().any(|a| a.id == id) {
+            return true;
+        }
+        match named.get::<Object<'a>>(name) {
+            Some(Object::Stream(s)) => {
+                let kind = s.dict().get::<Name<'_>>(b"Subtype");
+                let image = kind.is_some_and(|k| k.as_ref() == b"Image");
+                if !image {
+                    read(self, s);
+                }
+                !image
+            }
+            // A shading.
+            Some(Object::Dict(_)) => false,
+            _ => {
+                if id.is_none_or(|id| !self.read.contains_key(&id)) {
+                    self.flags |= flag::ABSENT;
+                }
+                true
+            }
+        }
+    }
+
+    /// Read one content stream and what it draws. Returns whether it has no
+    /// text and draws nothing else that might, and what was found out about it.
     fn stream(
         &mut self,
+        id: Option<ObjectIdentifier>,
         mut data: Vec<u8>,
-        page: &Page<'a>,
-        resources: &Resources<'a>,
-        drawn: &mut Drawn<'a>,
-        layer: &mut Layer,
-    ) -> bool {
+        mut state: State<'a>,
+        scope: &Rc<Scope<'a>>,
+    ) -> (bool, Found) {
+        self.active.push(Active {
+            id,
+            found: Found::default(),
+        });
+        let me = self.active.len();
         data.push(b'\n');
         data.extend_from_slice(END);
+        let resources = &scope.resources;
         let mut names = HashSet::new();
-        let (mut text, mut sets_font, mut ended) = (false, false, false);
-        drawn.more = false;
+        let mut saved: Vec<State<'a>> = Vec::new();
+        let (mut more, mut ended, mut in_text) = (false, false, false);
         let mut ops = TypedIter::new(&data);
         while let Some(op) = ops.next() {
+            if self.layer.full() {
+                ended = true;
+                break;
+            }
             ended = false;
             match op {
-                Op::ShowText(_)
-                | Op::ShowTexts(_)
-                | Op::NextLineAndShowText(_)
-                | Op::ShowTextWithParameters(_) => text = true,
-                Op::XObject(x) if names.insert((b'x', x.0.clone())) => {
-                    drawn.add_named(&resources.x_objects, x.0, resources);
+                Op::SaveState(_) => {
+                    if in_text {
+                        self.settle(&mut state);
+                    }
+                    saved.push(state.clone());
+                }
+                Op::RestoreState(_) => {
+                    if let Some(before) = saved.pop() {
+                        state = before;
+                    }
+                }
+                Op::Transform(m) => {
+                    if in_text {
+                        self.settle(&mut state);
+                    }
+                    let m = [m.0, m.1, m.2, m.3, m.4, m.5];
+                    state.transform(Affine::new(m.map(|n| n.as_f64())));
+                }
+                Op::BeginText(_) => {
+                    in_text = true;
+                    state.line = Affine::IDENTITY;
+                    state.next = Some(Affine::IDENTITY);
+                }
+                Op::EndText(_) => in_text = false,
+                Op::SetTextMatrix(m) => {
+                    let m = [m.0, m.1, m.2, m.3, m.4, m.5];
+                    state.line = Affine::new(m.map(|n| n.as_f64()));
+                    state.next = Some(state.line);
+                }
+                Op::NextLine(n) => state.move_line(n.0.as_f64(), n.1.as_f64()),
+                Op::NextLineAndSetLeading(n) => {
+                    state.leading = -n.1.as_f64();
+                    state.move_line(n.0.as_f64(), n.1.as_f64());
+                }
+                Op::NextLineUsingLeading(_) => state.move_line(0.0, -state.leading),
+                Op::TextLeading(n) => state.leading = n.0.as_f64(),
+                Op::CharacterSpacing(n) => state.spacing.chars = n.0.as_f64(),
+                Op::WordSpacing(n) => state.spacing.words = n.0.as_f64(),
+                Op::HorizontalScaling(n) => state.spacing.scale = n.0.as_f64(),
+                Op::TextRise(n) => state.spacing.rise = n.0.as_f64(),
+                Op::TextRenderingMode(n) => {
+                    // 4 to 7 are 0 to 3 that clip too, for which the library
+                    // would keep every outline.
+                    let mode = n.0.as_i64();
+                    state.spacing.mode = if (0..8).contains(&mode) { mode % 4 } else { 0 };
+                }
+                Op::ShowText(t) => {
+                    self.show(&mut state, |out| string(out, t.0.as_bytes()));
+                }
+                Op::ShowTexts(t) => {
+                    self.show(&mut state, |out| {
+                        for item in t.0.iter::<Object<'_>>() {
+                            match item {
+                                Object::Number(n) => numbers(out, &[n.as_f64()]),
+                                Object::String(s) => string(out, s.as_bytes()),
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+                Op::NextLineAndShowText(t) => {
+                    state.move_line(0.0, -state.leading);
+                    self.show(&mut state, |out| string(out, t.0.as_bytes()));
+                }
+                Op::ShowTextWithParameters(t) => {
+                    state.spacing.words = t.0.as_f64();
+                    state.spacing.chars = t.1.as_f64();
+                    state.move_line(0.0, -state.leading);
+                    self.show(&mut state, |out| string(out, t.2.as_bytes()));
+                }
+                Op::TextFont(t) => {
+                    self.found(scope.owner, |f| f.names = true);
+                    let font = resources.get_font(t.0);
+                    if let Some(font) = &font {
+                        if names.insert((b'f', t.0.to_vec())) {
+                            self.glyphs(font, scope);
+                        }
+                    }
+                    state.font = Some(Rc::new(Font {
+                        scope: Rc::clone(scope),
+                        name: t.0.to_vec(),
+                        in_state: false,
+                        size: t.1.as_f64(),
+                        at: font.as_ref().map_or(0, place),
+                        owner: me,
+                        certain: true,
+                    }));
+                }
+                Op::SetGraphicsState(gs) => {
+                    self.found(scope.owner, |f| f.names = true);
+                    let Some(dict) = resources.get_ext_g_state(gs.0) else {
+                        continue;
+                    };
+                    if dict.contains_key(b"Font") {
+                        let pair = dict.get::<Array<'a>>(b"Font").unwrap_or_default();
+                        let font = pair.iter::<Object<'a>>().next();
+                        let font = font.and_then(Object::into_dict);
+                        state.font = Some(Rc::new(Font {
+                            scope: Rc::clone(scope),
+                            name: gs.0.to_vec(),
+                            in_state: true,
+                            size: 0.0,
+                            at: font.as_ref().map_or(0, place),
+                            owner: me,
+                            certain: true,
+                        }));
+                    }
+                    let mask = dict.get::<Dict<'a>>(b"SMask");
+                    if let Some(group) = mask.and_then(|m| m.get::<Stream<'a>>(b"G")) {
+                        more = true;
+                        self.wait(group, state.around(), scope);
+                    }
+                }
+                Op::XObject(x) => {
+                    self.found(scope.owner, |f| f.names = true);
+                    if in_text {
+                        self.settle(&mut state);
+                    }
+                    more |= self.named(&resources.x_objects, x.0, |run, form| {
+                        run.draw(form, state.clone(), scope);
+                    });
                 }
                 Op::NonStrokeColorNamed(n) => {
-                    if let Some(name) = n.1.filter(|n| names.insert((b'p', (*n).clone()))) {
-                        drawn.add_named(&resources.patterns, name, resources);
+                    if let Some(name) = n.1.filter(|n| names.insert((b'p', n.to_vec()))) {
+                        more |= self.pattern(name, &state, scope);
                     }
                 }
                 Op::StrokeColorNamed(n) => {
-                    if let Some(name) = n.1.filter(|n| names.insert((b'p', (*n).clone()))) {
-                        drawn.add_named(&resources.patterns, name, resources);
-                    }
-                }
-                Op::SetGraphicsState(gs) if names.insert((b'g', gs.0.clone())) => {
-                    let Some(state) = resources.get_ext_g_state(gs.0) else {
-                        continue;
-                    };
-                    sets_font |= state.contains_key(b"Font");
-                    let mask = state.get::<Dict<'a>>(b"SMask");
-                    if let Some(group) = mask.and_then(|m| m.get::<Stream<'a>>(b"G")) {
-                        drawn.add(group, resources);
-                    }
-                }
-                Op::TextFont(t) if names.insert((b'f', t.0.clone())) => {
-                    if let Some(font) = resources.get_font(t.0) {
-                        self.glyphs(&font, resources, drawn);
+                    if let Some(name) = n.1.filter(|n| names.insert((b'p', n.to_vec()))) {
+                        more |= self.pattern(name, &state, scope);
                     }
                 }
                 Op::Fallback(op) => ended = &**op == END,
@@ -228,79 +626,203 @@ impl<'a> Reader<'a> {
             }
         }
         if !ended {
-            drawn.more = true;
-            drawn.flags |= flag::STOPPED;
+            more = true;
+            self.flags |= flag::STOPPED;
         }
-        if text {
-            self.interpret(&data, page, resources, sets_font, drawn, layer);
-        }
-        !text && !drawn.more
+        let found = self.active.pop().map(|a| a.found).unwrap_or_default();
+        (!found.text && !more, found)
     }
 
-    /// Add the glyphs of a Type 3 font, which are content streams.
-    fn glyphs(&mut self, font: &Dict<'a>, resources: &Resources<'a>, drawn: &mut Drawn<'a>) {
+    fn pattern(&mut self, name: &Name<'_>, state: &State<'a>, scope: &Rc<Scope<'a>>) -> bool {
+        self.found(scope.owner, |f| f.names = true);
+        self.named(&scope.resources.patterns, name, |run, pattern| {
+            run.wait(pattern, state.around(), scope);
+        })
+    }
+
+    /// Read the glyphs of a Type 3 font, which are content streams, later.
+    fn glyphs(&mut self, font: &Dict<'a>, scope: &Rc<Scope<'a>>) {
         let Some(glyphs) = font.get::<Dict<'a>>(b"CharProcs") else {
             return;
         };
-        if font.obj_id().is_some_and(|id| !self.fonts.insert(id)) {
+        if font
+            .obj_id()
+            .is_some_and(|id| !self.reader.fonts.insert(id))
+        {
             return;
         }
-        let own = font.get::<Dict<'a>>(b"Resources").map(Resources::new);
-        let resources = own.as_ref().unwrap_or(resources);
+        let own = font.get::<Dict<'a>>(b"Resources").map(|own| {
+            Rc::new(Scope {
+                resources: Resources::new(own),
+                owner: 0,
+            })
+        });
         for name in glyphs.keys() {
             if let Some(glyph) = glyphs.get::<Stream<'a>>(&name) {
-                drawn.add(glyph, resources);
+                self.wait(glyph, State::default(), own.as_ref().unwrap_or(scope));
             }
         }
     }
 
-    /// Write the text of the content stream `data` to `layer`.
-    fn interpret(
-        &mut self,
-        data: &[u8],
-        page: &Page<'a>,
-        resources: &Resources<'a>,
-        sets_font: bool,
-        drawn: &mut Drawn<'a>,
-        layer: &mut Layer,
-    ) {
-        let missing = Arc::new(AtomicBool::new(false));
-        let seen = Arc::clone(&missing);
-        let settings = InterpreterSettings {
-            // Text in a font that does not load is drawn only where it is
-            // ASCII. The other warnings are about images and annotations.
-            warning_sink: Arc::new(move |warning| {
-                if matches!(warning, InterpreterWarning::UnsupportedFont) {
-                    seen.store(true, Relaxed);
-                }
-            }),
-            ..InterpreterSettings::default()
+    /// Add an operator that shows the text `write` writes.
+    fn show(&mut self, state: &mut State<'a>, write: impl FnOnce(&mut Vec<u8>)) {
+        self.found(0, |f| f.text = true);
+        let owner = state.font.as_ref().map_or(0, |f| f.owner);
+        self.found(owner, |f| f.font = true);
+        let fits = match (&state.font, &self.scope) {
+            (Some(font), Some(scope)) => Rc::ptr_eq(&font.scope, scope),
+            (Some(_), None) => self.ops.is_empty(),
+            // None set yet, so that the library takes its own.
+            (None, _) => self.font.is_none(),
         };
-        // Only what decides which characters are drawn, and where. Without
-        // properties no layer is hidden, and without forms, patterns, and
-        // masks nothing is read twice.
+        if !fits || (self.ops.len() > RUN_MAX && state.next.is_some()) {
+            self.settle(state);
+            self.flush();
+        }
+        let ops = &mut self.ops;
+        if let Some(font) = &state.font {
+            self.scope = Some(Rc::clone(&font.scope));
+            if !self.font.as_ref().is_some_and(|f| Rc::ptr_eq(f, font)) {
+                ops.push(b'/');
+                for b in &font.name {
+                    let _ = write!(ops, "#{b:02x}");
+                }
+                ops.push(b' ');
+                if font.in_state {
+                    ops.extend_from_slice(b"gs\n");
+                } else {
+                    numbers(ops, &[font.size]);
+                    ops.extend_from_slice(b"Tf\n");
+                }
+                self.font = Some(Rc::clone(font));
+            }
+        }
+        let (now, set) = (state.spacing, self.spacing);
+        for (now, set, op) in [
+            (now.chars, set.chars, "Tc\n"),
+            (now.words, set.words, "Tw\n"),
+            (now.scale, set.scale, "Tz\n"),
+            (now.rise, set.rise, "Ts\n"),
+            (now.mode as f64, set.mode as f64, "Tr\n"),
+        ] {
+            if now != set {
+                numbers(ops, &[now]);
+                ops.extend_from_slice(op.as_bytes());
+            }
+        }
+        self.spacing = now;
+        if let Some(next) = state.next.take() {
+            numbers(ops, &(state.matrix * next).as_coeffs());
+            ops.extend_from_slice(b"Tm\n");
+        }
+        ops.push(b'[');
+        let start = ops.len();
+        write(ops);
+        let given = state.font.as_ref().is_some_and(|f| f.at != 0 && f.certain);
+        if !given && ops[start..].contains(&b'<') {
+            self.flags |= flag::UNNAMED;
+        }
+        ops.extend_from_slice(b"]TJ\n");
+    }
+
+    /// Find out where the next text goes, if that is where the last one ended,
+    /// so that other text can come first.
+    fn settle(&mut self, state: &mut State<'a>) {
+        if state.next.is_some() {
+            return;
+        }
+        // One more glyph shows the place. The rectangle, the only one there is,
+        // tells the layer that it comes.
+        self.layer.place = None;
+        if !self.ops.is_empty() {
+            self.ops.extend_from_slice(b"0 0 9 9 re f ");
+            self.ops.extend_from_slice(PLACE);
+            self.flush();
+        }
+        let [a, b, c, d, x, y] = (state.matrix * state.line).as_coeffs();
+        let at = self.layer.place.take().unwrap_or(Point::new(x, y));
+        state.next = Some(state.matrix.inverse() * Affine::new([a, b, c, d, at.x, at.y]));
+    }
+
+    /// Write the text of the operators so far to `layer`.
+    fn flush(&mut self) {
+        let data = std::mem::take(&mut self.ops);
+        let scope = self.scope.take();
+        (self.font, self.spacing) = (None, PLAIN);
+        if data.is_empty() {
+            return;
+        }
+        let context = self.context.get_or_insert_with(|| {
+            let missing = Arc::clone(&self.missing);
+            let settings = InterpreterSettings {
+                // Text in a font that does not load is drawn only where it is
+                // ASCII. The other warnings are about images and annotations.
+                warning_sink: Arc::new(move |warning| {
+                    if matches!(warning, InterpreterWarning::UnsupportedFont) {
+                        missing.store(true, Relaxed);
+                    }
+                }),
+                ..InterpreterSettings::default()
+            };
+            let everywhere = Rect::new(-1e9, -1e9, 1e9, 1e9);
+            let cache = &self.reader.cache;
+            Context::new(Affine::IDENTITY, everywhere, cache, self.xref, settings)
+        });
         let none = Dict::empty;
+        let of = |dict: for<'b> fn(&'b Resources<'a>) -> &'b Dict<'a>| {
+            scope
+                .as_ref()
+                .map_or_else(none, |s| dict(&s.resources).clone())
+        };
         let only = Resources {
-            ext_g_states: match sets_font {
-                true => resources.ext_g_states.clone(),
-                false => none(),
-            },
-            fonts: resources.fonts.clone(),
+            ext_g_states: of(|r| &r.ext_g_states),
+            fonts: of(|r| &r.fonts),
             properties: none(),
             color_spaces: none(),
             x_objects: none(),
             patterns: none(),
             shadings: none(),
         };
-        let everywhere = Rect::new(-1e9, -1e9, 1e9, 1e9);
-        let xref = page.xref();
-        let mut context = Context::new(Affine::IDENTITY, everywhere, &self.cache, xref, settings);
-        layer.start();
-        interpret(TypedIter::new(data), &only, &mut context, layer);
-        if missing.load(Relaxed) {
-            drawn.flags |= flag::MISSING;
+        interpret(TypedIter::new(&data), &only, context, &mut self.layer);
+    }
+}
+
+impl<'a> State<'a> {
+    /// What a pattern or a mask set now might take from this.
+    fn around(&self) -> State<'a> {
+        let font = self.font.as_ref().map(|f| {
+            Rc::new(Font {
+                certain: false,
+                ..Font::clone(f)
+            })
+        });
+        State {
+            font,
+            ..State::default()
         }
     }
+}
+
+/// Write operands.
+fn numbers(out: &mut Vec<u8>, all: &[f64]) {
+    for n in all {
+        let n = if n.is_finite() { *n } else { 0.0 };
+        let _ = write!(out, "{n} ");
+    }
+}
+
+fn string(out: &mut Vec<u8>, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    out.push(b'<');
+    for b in bytes {
+        out.extend_from_slice(&[
+            b"0123456789abcdef"[usize::from(b >> 4)],
+            b"0123456789abcdef"[usize::from(b & 15)],
+        ]);
+    }
+    out.push(b'>');
 }
 
 /// The last glyph drawn.
@@ -325,6 +847,9 @@ struct Layer {
     /// The run last drawn, when it was filled. Some render modes draw each run
     /// twice, filled and then stroked.
     filled: Option<Run>,
+    /// Whether the next glyph only shows a place, and that place.
+    placing: bool,
+    place: Option<Point>,
 }
 
 /// What tells a run of glyphs from another: its characters' codes, as a hash,
@@ -359,7 +884,13 @@ impl Layer {
             unmapped: 0,
             last: None,
             filled: None,
+            placing: false,
+            place: None,
         }
+    }
+
+    fn full(&self) -> bool {
+        self.text.len() > self.max
     }
 
     /// Begin text that does not go on where the last did.
@@ -450,13 +981,21 @@ fn stands_for_nothing(c: char) -> bool {
 
 impl<'a> Device<'a> for Layer {
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
+        if std::mem::take(&mut self.placing) {
+            let first = run.glyphs().first();
+            self.place = first.map(|g| {
+                let [.., x, y] = (props.transform * g.transform()).as_coeffs();
+                Point::new(x, y)
+            });
+            return;
+        }
         match mode {
             DrawMode::Stroke(_) if self.filled.take() == Some(Run::of(run, &props)) => return,
             DrawMode::Fill(_) => self.filled = Some(Run::of(run, &props)),
             _ => self.filled = None,
         }
         for g in run.glyphs() {
-            if self.text.len() > self.max {
+            if self.full() {
                 return;
             }
             self.write(g, props.transform * g.transform());
@@ -478,7 +1017,9 @@ impl<'a> Device<'a> for Layer {
     fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
     fn pop_clip(&mut self) {}
     fn pop_transparency_group(&mut self) {}
-    fn draw_rect(&mut self, _: &Rect, _: DrawProps<'a>, _: &DrawMode) {}
+    fn draw_rect(&mut self, _: &Rect, _: DrawProps<'a>, _: &DrawMode) {
+        self.placing = true;
+    }
 }
 
 #[cfg(test)]

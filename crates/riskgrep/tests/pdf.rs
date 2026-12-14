@@ -146,6 +146,39 @@ fn columns_drawn_row_by_row_keep_their_words_apart() {
 }
 
 #[test]
+fn every_operator_that_places_text_is_followed() {
+    // In Helvetica at 10, `A` and `B` are 6.67 wide and a space 2.78. Each of
+    // these puts the last letter right after the one before it, or leaves a
+    // gap, only if the operator does what it should.
+    for (what, show, want) in [
+        ("size", "/F1 20 Tf (A) Tj 13.34 0 Td (B) Tj", "AB"),
+        ("Td", "(A) Tj 3 9 Td 3.67 -9 Td (B) Tj", "AB"),
+        ("TD", "(A) Tj 0 -20 TD T* 6.67 40 Td (B) Tj", "AB"),
+        ("TL", "(A) Tj 20 TL T* 6.67 20 Td (B) Tj", "AB"),
+        ("Tm", "(A) Tj 1 0 0 1 78.67 700 Tm (B) Tj", "AB"),
+        ("'", "(A) Tj 20 TL 6.67 20 Td (B) '", "AB"),
+        ("\"", "(A) Tj 20 TL 6.67 20 Td 0 3 (BA) \"", "AB A"),
+        ("Tc", "3 Tc (AB) Tj", "A B"),
+        ("Tw", "5 Tw (A B) Tj 21.12 0 Td (A) Tj", "A BA"),
+        ("Tz", "200 Tz (A) Tj 13.34 0 Td (B) Tj", "AB"),
+        ("Ts", "9 Ts (A) Tj 0 Ts (B) Tj", "A\nB"),
+        (
+            "cm",
+            "(A) Tj ET 1 0 0 1 6.67 0 cm BT 72 700 Td (B) Tj",
+            "AB",
+        ),
+        (
+            "Q",
+            "(A) Tj ET q 3 0 0 3 9 9 cm 5 Tc /F1 99 Tf Q BT 78.67 700 Td (BA) Tj",
+            "ABA",
+        ),
+    ] {
+        let content = format!("/F1 10 Tf BT 72 700 Td {show} ET");
+        assert_eq!(page_text(&drawn(content.as_bytes())), want, "{what}");
+    }
+}
+
+#[test]
 fn text_is_read_however_it_is_drawn() {
     for (how, content) in [
         ("invisibly", "BT 3 Tr /F1 12 Tf 72 700 Td (MARK) Tj ET"),
@@ -209,10 +242,9 @@ fn text_in_forms_and_annotations_is_read() {
     assert_eq!(page_text(&d.finish(&[p], "")), "BODY\nFORM8181\nFIELD6060");
 }
 
-/// A document whose only page draws `codes` in a font that names the
-/// characters `unicode` gives (`<code> <character>` pairs) and no others.
-fn mapped(codes: &[u8], unicode: &str) -> Vec<u8> {
-    let mut d = PdfDoc::default();
+/// A font with two-byte codes that names the characters `unicode` gives
+/// (`<code> <character>` pairs) and no others.
+fn mapped_font(d: &mut PdfDoc, unicode: &str) -> usize {
     let n = unicode.lines().count();
     let map = d.stream(
         "",
@@ -228,9 +260,15 @@ fn mapped(codes: &[u8], unicode: &str) -> Vec<u8> {
     let cid = d.add(format!(
         "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {descriptor} 0 R /DW 600 >>"
     ));
-    let font = d.add(format!(
+    d.add(format!(
         "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts [{cid} 0 R] /ToUnicode {map} 0 R >>"
-    ));
+    ))
+}
+
+/// A document whose only page draws `codes` in a [`mapped_font`].
+fn mapped(codes: &[u8], unicode: &str) -> Vec<u8> {
+    let mut d = PdfDoc::default();
+    let font = mapped_font(&mut d, unicode);
     let hex: String = codes.iter().map(|c| format!("00{c:02x}")).collect();
     let c = d.stream(
         "",
@@ -384,6 +422,249 @@ fn values_of_fields_and_notes_are_read_when_they_are_not_drawn() {
     );
 }
 
+// Text that depends on what draws it.
+
+/// A document whose only page draws `content` with Helvetica as `/F1` and a
+/// [`mapped_font`] as `/F2`, in which `<00010002>` reads `HI`. `add` gives its
+/// other resources.
+fn with_fonts(content: &str, add: impl FnOnce(&mut PdfDoc, usize) -> String) -> Vec<u8> {
+    let mut d = PdfDoc::default();
+    let f1 = d.helvetica();
+    let f2 = mapped_font(&mut d, "<0001> <0048>\n<0002> <0049>");
+    let rest = add(&mut d, f2);
+    let c = d.deflated("", content.as_bytes());
+    let p =
+        format!("/Resources << /Font << /F1 {f1} 0 R /F2 {f2} 0 R >> {rest} >> /Contents {c} 0 R");
+    d.finish(&[p], "")
+}
+
+#[test]
+fn a_form_that_names_no_font_is_read_in_the_one_it_is_drawn_with() {
+    let show = b"BT 72 600 Td <00010002> Tj ET";
+    // With no resources of its own, and with some that have no font.
+    for entries in [FORM.to_string(), format!("{FORM} /Resources << >>")] {
+        for (set, why) in [("/F2 12 Tf", "by name"), ("/G1 gs", "by graphics state")] {
+            let content = format!("BT /F1 9 Tf 72 700 Td (BODY) Tj ET {set} /X1 Do");
+            let bytes = with_fonts(&content, |d, f2| {
+                let form = d.stream(&entries, show);
+                format!(
+                    "/XObject << /X1 {form} 0 R >> /ExtGState << /G1 << /Font [{f2} 0 R 12] >> >>"
+                )
+            });
+            assert_eq!(page_text(&bytes), "BODY\nHI", "{why}");
+        }
+    }
+    // Through a form between them, and deeper than forms are read in place.
+    let bytes = with_fonts("/F2 12 Tf /X1 Do /F1 12 Tf /X1 Do", |d, _| {
+        let mut form = d.stream(FORM, b"BT 72 600 Td <00010002> Tj <4142> Tj ET");
+        for _ in 0..90 {
+            let own = format!("{FORM} /Resources << /XObject << /X {form} 0 R >> >>");
+            form = d.stream(&own, b"/X Do");
+        }
+        format!("/XObject << /X1 {form} 0 R >>")
+    });
+    let text = &texts(&extract(&bytes))[0].1;
+    assert!(text.contains("HI") && text.contains("AB"), "{text:?}");
+}
+
+#[test]
+fn a_form_is_read_again_for_each_font_and_resources_it_is_drawn_with() {
+    // The same codes are other characters in the other font.
+    let bytes = with_fonts("/F2 9 Tf /X1 Do /F1 9 Tf /X1 Do", |d, _| {
+        let form = d.stream(FORM, b"BT 72 600 Td <00010002> Tj <4142> Tj ET");
+        format!("/XObject << /X1 {form} 0 R >>")
+    });
+    let text = &texts(&extract(&bytes))[0].1;
+    assert!(text.contains("HI") && text.contains("AB"), "{text:?}");
+    // A form without resources takes those of the form that draws it.
+    let bytes = with_fonts("/A Do /B Do", |d, f2| {
+        let shared = d.stream(FORM, b"BT /F 9 Tf 72 600 Td <00010002> Tj ET");
+        let other = mapped_font(d, "<0001> <004C>\n<0002> <004F>");
+        let mut caller = |font: usize| {
+            d.stream(
+                &format!(
+                    "{FORM} /Resources << /Font << /F {font} 0 R >> /XObject << /S {shared} 0 R >> >>"
+                ),
+                b"/S Do",
+            )
+        };
+        let (a, b) = (caller(f2), caller(other));
+        format!("/XObject << /A {a} 0 R /B {b} 0 R >>")
+    });
+    assert_eq!(page_text(&bytes), "HI\nLO");
+}
+
+#[test]
+fn a_form_with_nothing_to_draw_on_one_page_is_read_on_another() {
+    // It has no resources, and only the second page has the mask it names.
+    let mut d = PdfDoc::default();
+    let font = d.helvetica();
+    let form = d.stream(FORM, b"/G1 gs 0 0 9 9 re f");
+    let mask = format!("{FORM} /Group << /S /Transparency /CS /DeviceGray >> /Resources << /Font << /F1 {font} 0 R >> >>");
+    let mask = d.stream(&mask, b"BT /F1 9 Tf 72 600 Td (MASKED) Tj ET");
+    let state =
+        format!("/ExtGState << /G1 << /SMask << /Type /Mask /S /Luminosity /G {mask} 0 R >> >> >>");
+    let pages = ["", state.as_str()].map(|state| {
+        let resources = format!("/XObject << /X1 {form} 0 R >> {state}");
+        page(&mut d, b"/X1 Do", &resources, "")
+    });
+    let want = [("page/2".to_string(), "MASKED".to_string())];
+    assert_eq!(texts(&extract(&d.finish(&pages, ""))), want);
+}
+
+#[test]
+fn text_in_a_font_that_is_not_given_makes_the_page_partial() {
+    let why = "member 1 read only in part (text in a font that is not given)";
+    for (what, show) in [
+        ("no font by the name", "/F9 12 Tf (MARK) Tj"),
+        ("no font", "(MARK) Tj"),
+        ("no font in the state", "/G1 gs (MARK) Tj"),
+    ] {
+        let x = extract(&with_fonts(&format!("BT 72 700 Td {show} ET"), |_, _| {
+            "/ExtGState << /G1 << /Font [999 0 R 12] >> >>".into()
+        }));
+        assert_eq!(partial(&x), why, "{what}");
+        assert_eq!(texts(&x)[0].1, "MARK", "{what}");
+    }
+    // A pattern may or may not mean the font in use where it is set.
+    let pattern = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 600 100] /XStep 600 /YStep 100 /Resources << >>";
+    let content = "/F2 12 Tf /Pattern cs /P1 scn 0 0 612 792 re f";
+    let x = extract(&with_fonts(content, |d, _| {
+        let p = d.stream(pattern, b"BT 5 5 Td <00010002> Tj ET");
+        format!("/Pattern << /P1 {p} 0 R >>")
+    }));
+    assert_eq!((partial(&x).as_str(), texts(&x)[0].1.as_str()), (why, "HI"));
+    // Nothing is drawn without a font here.
+    let bytes = with_fonts("BT () Tj [-9 ()] TJ /F1 9 Tf (BODY) Tj ET", |_, _| {
+        "".into()
+    });
+    assert_eq!(page_text(&bytes), "BODY");
+}
+
+#[test]
+fn text_that_goes_on_in_a_form_stays_in_one_piece() {
+    let fonts = |d: &mut PdfDoc| format!("/Resources << /Font << /F1 {} 0 R >> >>", d.helvetica());
+    // Half on the page and half in a form. `HALF` is 2.5 em wide.
+    let halves = |content: &str| {
+        with_fonts(content, |d, _| {
+            let entries = format!("{FORM} /Matrix [1 0 0 1 7 0] {}", fonts(d));
+            let form = d.stream(&entries, b"BT /F1 10 Tf (9901) Tj ET");
+            format!("/XObject << /X1 {form} 0 R >>")
+        })
+    };
+    let place = "q 1 0 0 1 90 700 cm /X1 Do Q";
+    let half = "BT /F1 10 Tf 72 700 Td (HALF) Tj ET";
+    assert_eq!(page_text(&halves(&format!("{half} {place}"))), "HALF9901");
+    let label = "BT /F1 10 Tf 60 700 Td (key:) Tj ET";
+    assert_eq!(page_text(&halves(&format!("{label} {place}"))), "key: 9901");
+    let above = "q 1 0 0 1 90 720 cm /X1 Do Q";
+    assert_eq!(page_text(&halves(&format!("{half} {above}"))), "HALF\n9901");
+
+    // A form for each character, as it is drawn: some twice, none lost.
+    let word = "ABBACAB";
+    let mut content = String::new();
+    for (i, c) in word.chars().enumerate() {
+        content.push_str(&format!("q 1 0 0 1 {} 700 cm /{c} Do Q\n", 72 + 7 * i));
+    }
+    let bytes = with_fonts(&content, |d, _| {
+        let entries = format!("{FORM} {}", fonts(d));
+        let mut forms = String::new();
+        for c in ["A", "B", "C"] {
+            let show = format!("BT /F1 10 Tf ({c}) Tj ET");
+            let form = d.stream(&entries, show.as_bytes());
+            forms.push_str(&format!("/{c} {form} 0 R "));
+        }
+        format!("/XObject << {forms} >>")
+    });
+    assert_eq!(page_text(&bytes), word);
+
+    // A form, a saved state, or a matrix in the middle of a line of text does
+    // not move what follows, nor lose the gap before it.
+    let far = "q 1 0 0 1 300 100 cm /X1 Do Q";
+    for (what, between, want) in [
+        ("form", far, "ONETWO\n9901"),
+        ("gap", "[-900] TJ q Q", "ONE TWO"),
+        ("state", "q /F1 99 Tf 5 Tc Q", "ONETWO"),
+        ("matrix", "1 0 0 1 0 0 cm", "ONETWO"),
+    ] {
+        let line = format!("BT /F1 10 Tf 3 Ts 72 700 Td (ONE) Tj {between} (TWO) Tj ET");
+        let t = page_text(&halves(&line));
+        let t = match what {
+            // Written where it is drawn, between the two.
+            "form" => {
+                assert_eq!(t, "ONE\n9901\nTWO");
+                continue;
+            }
+            _ => t,
+        };
+        assert_eq!(t, want, "{what}");
+    }
+}
+
+#[test]
+fn a_form_drawn_too_often_to_be_read_each_time_makes_the_page_partial() {
+    // Drawn 2^40 times, each at another place.
+    let nested = |text: &[u8]| {
+        let mut d = PdfDoc::default();
+        let font = d.helvetica();
+        let fonts = format!("/Resources << /Font << /F1 {font} 0 R >> >>");
+        let mut next = d.stream(&format!("{FORM} {fonts}"), text);
+        for i in 0..40u64 {
+            let own = format!("{FORM} /Resources << /XObject << /X {next} 0 R >> >>");
+            let draw = format!("/X Do 1 0 0 1 0 {} cm /X Do", 1u64 << i);
+            next = d.stream(&own, draw.as_bytes());
+        }
+        let xobject = format!("/XObject << /X {next} 0 R >>");
+        let p = page(
+            &mut d,
+            &[&pdf_lines("BODY"), &b" /X Do"[..]].concat(),
+            &xobject,
+            "",
+        );
+        d.finish(&[p], "")
+    };
+    let start = Instant::now();
+    let x = extract(&nested(b"BT /F1 12 Tf 72 600 Td (DEEPTEXT) Tj ET"));
+    let why = "member 1 read only in part (a form drawn too many times)";
+    assert_eq!(partial(&x), why);
+    assert!(texts(&x)[0].1.contains("DEEPTEXT"));
+    // Without text it adds nothing, however often it is drawn.
+    assert_eq!(page_text(&nested(b"0 0 9 9 re f")), "BODY");
+    assert!(start.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn links_rich_text_and_every_look_without_a_state_are_read() {
+    let mut d = PdfDoc::default();
+    let font = d.helvetica();
+    let fonts = format!("/Resources << /Font << /F1 {font} 0 R >> >>");
+    let mut look = |text: &str| {
+        d.stream(
+            &format!("{FORM} {fonts}"),
+            format!("BT /F1 9 Tf 2 5 Td ({text}) Tj ET").as_bytes(),
+        )
+    };
+    let (on, off) = (look("LOOKON"), look("LOOKOFF"));
+    let looks = format!("/AP << /N << /On {on} 0 R /Off {off} 0 R >> >>");
+    let rich = d.stream(
+        "",
+        b"<?xml version=\"1.0\"?><body><p>RICH<b>STREAM</b></p><p\ndir=\"ltr\">two &lt;&#65;&#x42;&amp; R&D</p></body>",
+    );
+    let annotations = [
+        "/Subtype /Link /A << /S /URI /URI (https://example.test/?id=LINK11) >>".into(),
+        format!("/Subtype /Widget {looks}"),
+        "/Subtype /FreeText /RC (<p>RICHTEXT</p>)".into(),
+        format!("/Subtype /FreeText /RC {rich} 0 R"),
+    ];
+    let annotations =
+        annotations.map(|a: String| format!("<< /Type /Annot /Rect [0 0 9 9] {a} >>"));
+    let annots = format!("/Annots [{}]", annotations.join(" "));
+    let p = page(&mut d, &pdf_lines("BODY"), "", &annots);
+    let text = page_text(&d.finish(&[p], ""));
+    let want = "BODY\nLOOKOFF\nLOOKON\nhttps://example.test/?id=LINK11\nRICHTEXT\nRICHSTREAM\ntwo <AB& R&D";
+    assert_eq!(text, want);
+}
+
 // Documents that cannot be read, or not whole.
 
 /// Why a document is partial whose page draws the text `BODY` and then what
@@ -499,6 +780,18 @@ fn pages_and_files_that_are_not_read_are_counted() {
     let p = page(&mut d, &pdf_lines("BODY"), "", &annots);
     assert_eq!(
         partial(&extract(&d.finish(&[p], ""))),
+        "members 2..3 not scanned (attached file)"
+    );
+    // One that only the catalog says belongs to the document, and one that the
+    // page and the list of files both name.
+    let mut d = PdfDoc::default();
+    let alone = d.add(spec(inside));
+    let both = d.add(spec(inside));
+    let p = page(&mut d, &pdf_lines("BODY"), "", &format!("/AF [{both} 0 R]"));
+    let catalog =
+        format!("/AF [{alone} 0 R] /Names << /EmbeddedFiles << /Names [(a) {both} 0 R] >> >>");
+    assert_eq!(
+        partial(&extract(&d.finish_with(&[p], "", &catalog, ""))),
         "members 2..3 not scanned (attached file)"
     );
     // A page whose only content is missing, and no other text.

@@ -161,6 +161,10 @@ pub enum Hidden {
     ContentMissing,
     /// The page's content after an operator that makes no sense was not read.
     ContentNotRead,
+    /// Text of the page where no font is set, or none by that name.
+    TextFontUnnamed,
+    /// A form of the page is drawn more often than it was read.
+    TextRepeated,
 }
 
 impl Hidden {
@@ -180,6 +184,8 @@ impl Hidden {
             Hidden::TextNotRead => "text in a font that could not be loaded".into(),
             Hidden::ContentMissing => "content it refers to is missing".into(),
             Hidden::ContentNotRead => "content after a malformed operator".into(),
+            Hidden::TextFontUnnamed => "text in a font that is not given".into(),
+            Hidden::TextRepeated => "a form drawn too many times".into(),
         }
     }
 }

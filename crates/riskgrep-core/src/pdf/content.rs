@@ -195,19 +195,32 @@ pub fn annotations<'a>(page: &Page<'a>) -> Vec<Dict<'a>> {
     all.filter_iter().collect()
 }
 
-/// The stream that draws the annotation as it is now.
-pub fn appearance<'a>(annotation: &Dict<'a>) -> Option<Stream<'a>> {
-    match annotation.get::<Dict<'a>>(b"AP")?.get::<Object<'a>>(b"N")? {
-        Object::Stream(s) => Some(s),
-        Object::Dict(states) => annotation
-            .get::<Name<'_>>(b"AS")
-            .and_then(|state| states.get::<Stream<'a>>(state))
-            .or_else(|| states.get::<Stream<'a>>(b"Off")),
-        _ => None,
+/// The streams that draw the annotation as it is now: the one for its state, or
+/// all of them when it does not say which that is.
+pub fn appearances<'a>(annotation: &Dict<'a>) -> Vec<Stream<'a>> {
+    let looks = annotation.get::<Dict<'a>>(b"AP");
+    match looks.and_then(|l| l.get::<Object<'a>>(b"N")) {
+        Some(Object::Stream(s)) => vec![s],
+        Some(Object::Dict(states)) => match annotation.get::<Name<'_>>(b"AS") {
+            Some(state) => {
+                let now = states.get::<Stream<'a>>(state);
+                now.or_else(|| states.get::<Stream<'a>>(b"Off"))
+                    .into_iter()
+                    .collect()
+            }
+            None => {
+                let mut names: Vec<_> = states.keys().collect();
+                names.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
+                let streams = names.iter().filter_map(|n| states.get::<Stream<'a>>(n));
+                streams.collect()
+            }
+        },
+        _ => Vec::new(),
     }
 }
 
-/// What was typed into the annotation's field, and the annotation's text.
+/// What was typed into the annotation's field, the annotation's text, and the
+/// address it links to.
 pub fn values(annotation: &Dict<'_>) -> Vec<String> {
     let mut out = Vec::new();
     let mut field = Some(annotation.clone());
@@ -220,7 +233,63 @@ pub fn values(annotation: &Dict<'_>) -> Vec<String> {
         field = f.get::<Dict<'_>>(b"Parent");
     }
     strings(annotation.get(b"Contents"), &mut out);
+    let mut rich = Vec::new();
+    strings(annotation.get(b"RC"), &mut rich);
+    out.extend(rich.iter().map(|r| without_markup(r)));
+    if let Some(action) = annotation.get::<Dict<'_>>(b"A") {
+        strings(action.get(b"URI"), &mut out);
+    }
+    out.retain(|v| !v.trim().is_empty());
     out
+}
+
+/// The text of a note written as XHTML: without its tags, a line for each
+/// paragraph, and with its character references resolved.
+fn without_markup(rich: &str) -> String {
+    let mut out = String::new();
+    let mut rest = rich;
+    while let Some(at) = rest.find(['<', '&']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if rest.starts_with('<') {
+            let Some(end) = rest.find('>') else { break };
+            let mut name = rest[1..end].split(|c: char| c == '/' || c.is_whitespace());
+            let name = name.find(|n| !n.is_empty());
+            let line = matches!(name, Some("p" | "br" | "div" | "li"));
+            if line && !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            rest = &rest[end + 1..];
+            continue;
+        }
+        // No reference is longer than this.
+        let end = rest.bytes().take(12).position(|b| b == b';');
+        let found = end.and_then(|end| Some((character(&rest[1..end])?, end + 1)));
+        let (c, len) = found.unwrap_or(('&', 1));
+        out.push(c);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// The character `&reference;` stands for.
+fn character(reference: &str) -> Option<char> {
+    match reference {
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "amp" => Some('&'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            let digits = reference.strip_prefix('#')?;
+            let code = match digits.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16),
+                None => digits.parse(),
+            };
+            char::from_u32(code.ok()?)
+        }
+    }
 }
 
 /// Add the text in `value`: a string, several in an array, or a stream. Names
@@ -312,6 +381,11 @@ pub fn document(doc: &Pdf) -> Document {
             };
             pairs.raw_iter().for_each(&mut attach);
         }
+    }
+    // Files that the document, or a page, says belong to it.
+    for of in doc.pages().iter().map(Page::raw).chain([&catalog]) {
+        let files = of.get::<Array<'_>>(b"AF").unwrap_or_default();
+        files.raw_iter().for_each(&mut attach);
     }
     let mut text = Vec::new();
     let fields = catalog.get::<Dict<'_>>(b"AcroForm").unwrap_or_default();

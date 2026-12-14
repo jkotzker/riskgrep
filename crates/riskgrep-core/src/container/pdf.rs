@@ -33,12 +33,14 @@ pub const NO_TEXT: &str = "pdf has no text layer (text in images is not read)";
 pub const NOTHING_READ: &str = "pdf content missing or damaged";
 
 /// What each flag of a page leaves out of it.
-const LEFT_OUT: [(u8, Hidden); 5] = [
+const LEFT_OUT: [(u8, Hidden); 7] = [
     (flag::UNMAPPED, Hidden::TextUnmapped),
     (flag::MISSING, Hidden::TextNotRead),
     (flag::DAMAGED, Hidden::Damaged),
     (flag::ABSENT, Hidden::ContentMissing),
     (flag::STOPPED, Hidden::ContentNotRead),
+    (flag::UNNAMED, Hidden::TextFontUnnamed),
+    (flag::CAPPED, Hidden::TextRepeated),
 ];
 
 pub struct Pdf;

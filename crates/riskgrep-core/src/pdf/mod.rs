@@ -35,8 +35,9 @@ pub mod helper;
 mod text;
 
 /// Bumped whenever the text read from some document changes, so that cached
-/// evidence of the old text is not used.
-pub const VERSION: u8 = 1;
+/// evidence of the old text is not used. A new version of the library may change
+/// it too.
+pub const VERSION: u8 = 2;
 
 /// The helper's first bytes. They name the release, so that a helper left over
 /// from another one is never used.
@@ -78,6 +79,11 @@ pub mod flag {
     pub const ABSENT: u8 = 8;
     /// Content after an operator with operands that make no sense.
     pub const STOPPED: u8 = 16;
+    /// Text where no font is set, or none by that name, so that the font it was
+    /// read in is a guess.
+    pub const UNNAMED: u8 = 32;
+    /// A form drawn again after the limit on reading such forms again.
+    pub const CAPPED: u8 = 64;
 }
 
 /// The share of a page's glyphs, in percent, that may stand for no character
@@ -185,5 +191,30 @@ pub(crate) fn helper_path() -> Result<PathBuf, client::Fault> {
             .map(|program| program.with_file_name(name))
             // Never the bare name, which would be looked for in `PATH`.
             .map_err(|_| client::Fault::NotFound),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Cached evidence is kept as long as `VERSION` stays the same, so a new
+    /// version of one of the library's crates needs a new one. Change both
+    /// here, never the library alone.
+    const CHECKED: (u8, &str) = (
+        2,
+        "ccitt 0.6.0, cmap 0.1.2, font 0.6.0, interpret 0.10.0, jbig2 0.5.0, \
+         jpeg2000 0.6.0, postscript 0.2.0, syntax 0.10.0",
+    );
+
+    #[test]
+    fn a_new_library_needs_a_new_version() {
+        let lock = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock");
+        let lock = std::fs::read_to_string(lock).unwrap().replace('"', "");
+        let library: Vec<String> = lock
+            .split("name = hayro-")
+            .skip(1)
+            .map(|p| p.lines().take(2).collect::<String>())
+            .map(|p| p.replace("version = ", " "))
+            .collect();
+        assert_eq!((super::VERSION, library.join(", ").as_str()), CHECKED);
     }
 }
