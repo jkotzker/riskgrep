@@ -1884,6 +1884,7 @@ name = "riskgrep-claude"
 version = "1.4.0"
 dependencies = [
  "riskgrep-core",
+ "rusqlite",
  "serde_json",
  "tempfile",
 ]

@@ -298,4 +298,4 @@ Setting `on_unresolved = "ask"` or `"deny"` under `[claude_code]` prompts or blo
 
 - **Not covered:** a scan that writes to the database while a prune is running. A prune that removes rows rewrites the database file (`VACUUM`) and holds the write lock while it does.
 - **Why:** deleted rows leave free pages in the file, and only `VACUUM` returns them to the file system.
-- **How it shows up:** a concurrent scan waits up to two seconds for the lock and then runs uncached for that run, with one `cache bypassed` line on standard error.
+- **How it shows up:** a concurrent scan waits up to two seconds for the lock and then runs uncached for that run, with one `cache bypassed` line on standard error. The Claude Code hook waits for at most a tenth of the time it has left to open or read the database, and as long again to write to it once its report is there, so its decision is the same, and the result of that call may not be cached.
