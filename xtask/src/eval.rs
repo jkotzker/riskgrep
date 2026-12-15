@@ -2402,8 +2402,8 @@ impl Unscanned {
     }
 }
 
-/// `files.oss.unscanned` (every unscanned file, including archives, which
-/// are never scanned), `files.oss.timed_out`, and one
+/// `files.oss.unscanned` (every unscanned file, including those of formats
+/// that are not read), `files.oss.timed_out`, and one
 /// `timed_out.oss.<repo>/<path>` key per timed-out file (value 1), so the
 /// baseline lists them. All are informational: neither gated nor compared.
 pub fn record_unscanned(list: &[Unscanned], metrics: &mut BTreeMap<String, f64>) {
