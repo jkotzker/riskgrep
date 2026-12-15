@@ -508,6 +508,15 @@ struct Found {
     hidden: bool,
 }
 
+impl Found {
+    /// Whether it counts as read in part, not as unread, when it cannot be
+    /// opened: what is ahead of an archive was read. A document is a whole, so
+    /// text around one changes nothing.
+    fn partly(&self) -> bool {
+        self.text && self.late == Late::Behind
+    }
+}
+
 /// An image or a binary file of unknown format, read whole.
 #[derive(Debug)]
 struct Binary {
@@ -581,7 +590,7 @@ impl Extracted {
             last: f.seq,
             path: Some(f.path.clone()),
             cause: Cause::Limit("limits.time_budget_ms".into()),
-            partly: f.text,
+            partly: f.partly(),
         })
     }
 
@@ -640,10 +649,10 @@ impl Extracted {
         };
         if let Some(late) = late {
             while let Some(found) = w.later.next(late) {
-                let (seq, path, text) = (found.seq, found.path.clone(), found.text);
+                let (seq, path, partly) = (found.seq, found.path.clone(), found.partly());
                 if let (Late::Slow, Some(limit)) = (late, w.used_up()) {
                     // Nothing in it could be kept, and reading it takes time.
-                    w.unread(seq, Some(path), Cause::Limit(limit.into()), text);
+                    w.unread(seq, Some(path), Cause::Limit(limit.into()), partly);
                     continue;
                 }
                 let opened = contained(|| {
@@ -651,7 +660,7 @@ impl Extracted {
                     w.open_found(found);
                 });
                 if opened.is_none() {
-                    w.unread(seq, Some(path), Cause::Scan(PANICKED.into()), text);
+                    w.unread(seq, Some(path), Cause::Scan(PANICKED.into()), partly);
                 }
                 if late == Late::Slow {
                     break;
@@ -805,7 +814,8 @@ pub fn unread_counts(unread: &[Unread]) -> (u64, BTreeSet<u64>) {
 
 /// `members 3, 7..9 encrypted; members 1001..4096 not read
 /// (limits.container_members)`: causes in order of first appearance, each
-/// with its member positions as ranges. Never a member name.
+/// with its member positions as ranges, and at most ten of them. The only name
+/// is that of a nested container of which members are missing.
 pub fn describe(
     unread: &[Unread],
     uncovered: u64,
@@ -813,6 +823,7 @@ pub fn describe(
     error: Option<&str>,
 ) -> String {
     const RANGES: usize = 10;
+    const CAUSES: usize = 10;
     let mut causes: Vec<(String, Vec<(u64, u64)>)> = Vec::new();
     for u in unread {
         let phrase = if u.partly {
@@ -826,7 +837,8 @@ pub fn describe(
         }
     }
     let mut parts: Vec<String> = Vec::new();
-    for (phrase, ranges) in causes {
+    let more = causes.len().saturating_sub(CAUSES);
+    for (phrase, ranges) in causes.into_iter().take(CAUSES) {
         let ranges = merge(ranges);
         let one = ranges.len() == 1 && ranges[0].0 == ranges[0].1;
         let mut shown: Vec<String> = ranges
@@ -845,6 +857,9 @@ pub fn describe(
         }
         let noun = if one { "member" } else { "members" };
         parts.push(format!("{noun} {} {phrase}", shown.join(", ")));
+    }
+    if more > 0 {
+        parts.push(format!("{more} more reasons"));
     }
     if uncovered > 0 {
         parts.push(format!(
@@ -1355,6 +1370,13 @@ impl Walk for Walker<'_> {
         let first = self.seq + 1;
         self.seq += n;
         self.out.total += n;
+        // Their positions say nothing of the container they are missing from.
+        let cause = match cause {
+            Cause::Scan(why) if !self.prefix.is_empty() => {
+                Cause::Scan(format!("{}: {why}", self.prefix.join("!/")))
+            }
+            cause => cause,
+        };
         self.out.unread.push(Unread {
             seq: first,
             last: self.seq,
@@ -1439,10 +1461,19 @@ impl Walker<'_> {
         let len = bytes.len() as u64;
         // An archive at the end of a member cut short is not the member's end.
         let class = match &truncated {
-            None => classify::settle(first.clone(), &bytes[..], len, self.limits),
-            Some(_) => classify::settle_npz(first.clone(), &bytes[..], len, self.limits),
+            None => {
+                let named = (base, head);
+                classify::settle_named(named, first.clone(), &bytes[..], len, self.limits)
+            }
+            // Text cut short is read as text, and a document not at all.
+            Some(_) if first.is_any_text() => first.clone(),
+            Some(_) => {
+                let class = classify::settle_npz(first.clone(), &bytes[..], len, self.limits);
+                classify::late_pdf(base, head, class)
+            }
         };
-        if let (true, &FileClass::Container(kind)) = (first.may_end_as_zip(), &class) {
+        let whole = truncated.is_none();
+        if let (true, &FileClass::Container(kind)) = (whole && first.may_end_as_zip(), &class) {
             let text = first.is_scanned_itself() && !scanned;
             let placed = if text {
                 self.keep(seq, path.clone(), &first, &bytes, None)
@@ -1451,8 +1482,9 @@ impl Walker<'_> {
             };
             let mut prefix = self.prefix.clone();
             prefix.push(escape_name(&meta.name, seq));
+            let slow = (self.lookup)(kind).is_some_and(|x| x.slow());
             self.later.archives.push_back(Found {
-                late: Late::Behind,
+                late: if slow { Late::Slow } else { Late::Behind },
                 seq,
                 path,
                 name: meta.name.clone(),
@@ -1552,14 +1584,15 @@ impl Walker<'_> {
     /// Open an archive that was put off. One whose own bytes are scanned as
     /// text counts as that member, read in part when the archive is not.
     fn open_found(&mut self, found: Found) {
+        let partly = found.partly();
         let Found { seq, path, .. } = found;
         let Some(ext) = (self.lookup)(found.kind) else {
             let cause = Cause::Nested(not_scanned_reason(found.kind));
-            return self.unread(seq, Some(path), cause, found.text);
+            return self.unread(seq, Some(path), cause, partly);
         };
         if found.depth >= self.limits.container_depth {
             let cause = Cause::Limit("limits.container_depth".into());
-            return self.unread(seq, Some(path), cause, found.text);
+            return self.unread(seq, Some(path), cause, partly);
         }
         self.depth = found.depth + 1;
         self.prefix = found.prefix;
@@ -1568,7 +1601,7 @@ impl Walker<'_> {
         let bytes = &found.bytes[..];
         match ext.extract(&bytes, bytes.len() as u64, self) {
             Err(ContainerError(e)) => {
-                self.unread(seq, Some(path), Cause::Nested(e), found.text);
+                self.unread(seq, Some(path), Cause::Nested(e), partly);
             }
             Ok(()) if found.text || found.hidden => {}
             Ok(()) => {

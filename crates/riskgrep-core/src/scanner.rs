@@ -1585,7 +1585,8 @@ impl RiskGrep {
         let size = bytes.len() as u64;
         let head = &bytes[..bytes.len().min(self.cfg.limits.sniff)];
         let first = classify(name, head, size);
-        let class = classify::settle(first.clone(), bytes, size, &self.cfg.limits);
+        let named = (name, head);
+        let class = classify::settle_named(named, first.clone(), bytes, size, &self.cfg.limits);
         if let Some(s) = not_scanned(&class) {
             return Raw::status(name.to_string(), s);
         }
@@ -1805,7 +1806,8 @@ impl RiskGrep {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let first = classify(&name, &head, size);
-        let class = classify::settle(first.clone(), &file, size, &self.cfg.limits);
+        let named = (&name[..], &head[..]);
+        let class = classify::settle_named(named, first.clone(), &file, size, &self.cfg.limits);
         if let Some(s) = not_scanned(&class) {
             return done(s);
         }
@@ -2348,24 +2350,33 @@ impl RiskGrep {
                 });
             }
         }
+        // The text of a document that was not read does not make it read.
+        let whole: Vec<_> = (unread.iter())
+            .filter(|u| !u.partly)
+            .map(|u| u.seq..=u.last)
+            .collect();
+        scanned.retain(|s| !whole.iter().any(|r| r.contains(s)));
+        let own_counts = own_scanned && x.format != container::pdf::PDF.id();
         if let (Some(why), true) = (&own.failed, scanned.is_empty()) {
             return Raw::status(p.target.clone(), unscanned(why));
         }
         let mut status = container::status(
-            own_scanned || !scanned.is_empty(),
+            own_counts || !scanned.is_empty(),
             &unread,
             x.uncovered,
             &x.directories,
             x.error.as_deref(),
         );
-        if let TargetStatus::Unscanned { reason } = status {
-            return Raw::status(p.target.clone(), TargetStatus::Unscanned { reason });
+        // What was found in the text of such a document counts all the same.
+        let not_read = matches!(status, TargetStatus::Unscanned { .. });
+        if not_read && ev_all.is_empty() {
+            return Raw::status(p.target.clone(), status);
         }
-        let text = p.text && own_scanned;
+        let text = p.text && own_scanned && !not_read;
         let text_lines_known = text && text_view::lines_known(own.not_read.as_deref());
         let failed = (own.failed.as_ref()).map(|why| format!("text not scanned ({why})"));
         let read_failed = own.read_failed || failed.is_some();
-        if let Some(not_read) = failed.or(own.not_read) {
+        if let Some(not_read) = failed.or(own.not_read).filter(|_| !not_read) {
             status = TargetStatus::Partial {
                 not_read: match status {
                     TargetStatus::Partial { not_read: more } => format!("{not_read}; {more}"),

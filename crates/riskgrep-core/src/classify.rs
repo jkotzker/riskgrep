@@ -468,6 +468,40 @@ pub fn classify_sized(name: &str, head: &[u8], size: u64) -> FileClass {
     }
 }
 
+/// The first bytes of a file that the header of a PDF must be in. Readers of
+/// the format look for it there.
+pub(crate) const PDF_HEADER_IN: usize = 1024;
+
+/// Where the header of a PDF that starts with `head` is.
+pub(crate) fn pdf_header(head: &[u8]) -> Option<usize> {
+    let head = &head[..head.len().min(PDF_HEADER_IN)];
+    head.windows(5).position(|w| w == b"%PDF-")
+}
+
+/// `class`, unless a file of it that is called `name` and starts with `head` is
+/// a PDF by its name and by a header that is not at its start. Under any other
+/// name, what holds a header is mostly a program or a text about PDFs.
+pub(crate) fn late_pdf(name: &str, head: &[u8], class: FileClass) -> FileClass {
+    let other =
+        class.is_any_text() || matches!(class, FileClass::Image(_) | FileClass::UnknownBinary);
+    match other && ends_with_ignore_case(name, ".pdf") && pdf_header(head).is_some() {
+        true => FileClass::Container(ContainerKind::Pdf),
+        false => class,
+    }
+}
+
+/// [`settle`], then [`late_pdf`]: of a PDF with an archive at its end, the
+/// archive is read. Text is still scanned as text.
+pub(crate) fn settle_named<S: Source + ?Sized>(
+    (name, head): (&str, &[u8]),
+    class: FileClass,
+    src: &S,
+    size: u64,
+    limits: &Limits,
+) -> FileClass {
+    late_pdf(name, head, settle(class, src, size, limits))
+}
+
 /// Something bytes can be read from at explicit offsets: an open file or an
 /// in-memory buffer (a git blob, raw text, a container member).
 pub trait Source {

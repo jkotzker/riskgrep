@@ -1,7 +1,8 @@
 //! PDF documents. The text of each page is one region named by the page's
 //! number, counting from 1 (`statement.pdf!/page/3`). A page with no text is
 //! no region, and a document with no text on any page is not scanned: text in
-//! images needs OCR and is not read.
+//! images needs OCR and is not read. Beside pages with text, those that show
+//! only images count as members that were not read.
 //!
 //! The values of form fields that no page shows are a region too (`form`), and
 //! attached files count as members that were not read.
@@ -11,9 +12,10 @@
 //! are scanned, and the rest are reported as not read.
 
 use super::{Cause, ContainerError, Extractor, Flow, Hidden, MemberMeta, NotRead, Region, Walk};
-use crate::classify::Source;
+use crate::classify::{pdf_header, Source, PDF_HEADER_IN};
 use crate::pdf::client::{self, End, Limits, Page};
 use crate::pdf::{flag, Refusal, VERSION};
+use std::io;
 use std::time::Instant;
 
 /// Largest document read, in bytes. The helper holds it in memory.
@@ -46,6 +48,22 @@ const LEFT_OUT: [(u8, Hidden); 7] = [
 pub struct Pdf;
 
 pub static PDF: Pdf = Pdf;
+
+/// `src` without its first `at` bytes.
+struct Rest<'a> {
+    src: &'a dyn Source,
+    at: u64,
+}
+
+impl Source for Rest<'_> {
+    fn range(&self, offset: u64, len: u64) -> io::Result<Vec<u8>> {
+        self.src.range(self.at.saturating_add(offset), len)
+    }
+
+    fn lent(&self, offset: u64, len: u64) -> Option<&[u8]> {
+        self.src.lent(self.at.saturating_add(offset), len)
+    }
+}
 
 impl Extractor for Pdf {
     fn id(&self) -> &'static str {
@@ -81,7 +99,11 @@ impl Extractor for Pdf {
             text: walk.bytes_left().saturating_add(1),
             deadline: now + walk.deadline().saturating_duration_since(now) / 2,
         };
-        let answer = client::read(src, size, limits);
+        // Read from its header on. The library finds the objects by itself when
+        // the offsets in the document count what is ahead of it.
+        let head = src.range(0, size.min(PDF_HEADER_IN as u64));
+        let at = head.ok().and_then(|h| pdf_header(&h)).unwrap_or(0) as u64;
+        let answer = client::read(&Rest { src, at }, size - at, limits);
         let why = match answer.end {
             End::Done if answer.besides.pages == 0 => Some(NO_PAGE),
             End::Done => None,
@@ -92,14 +114,27 @@ impl Extractor for Pdf {
         let has_text = |page: &Page| matches!(page, Page::Text(at, _) if !answer.text(at).trim_ascii().is_empty());
         let besides = &answer.besides;
         if besides.text.is_empty() && !answer.pages.iter().any(has_text) {
-            let whole = besides.missing == 0 && answer.pages.iter().all(|p| *p == Page::Empty);
+            let no_text = |p: &Page| matches!(p, Page::Empty | Page::Text(_, flag::IMAGES));
+            let whole = besides.missing == 0 && answer.pages.iter().all(no_text);
             let none = if whole { NO_TEXT } else { NOTHING_READ };
             return Err(ContainerError(why.unwrap_or(none).into()));
         }
         let total = u64::from(besides.pages);
         let mut left = total;
         let mut stopped = false;
+        // Pages that show only images, and the first.
+        let (mut images, mut first) = (0, 0);
         for (page, n) in answer.pages.iter().zip(1u64..) {
+            if let Page::Text(_, flag::IMAGES) = page {
+                images += 1;
+                if images == 1 {
+                    first = n;
+                }
+                // It may have links.
+                if !has_text(page) {
+                    continue;
+                }
+            }
             let name = format!("page/{n}");
             let flow = match page {
                 Page::Empty => continue,
@@ -141,11 +176,19 @@ impl Extractor for Pdf {
                 walk.region(Region::Stored("form"), &mut answer.text(&besides.text));
             }
         }
+        let shown = match images {
+            1 => format!("page {first} shows only images"),
+            n => format!("{n} pages show only images, page {first} the first"),
+        };
         for (n, why) in [
-            (besides.missing, "page missing from the document"),
-            (besides.attached, "attached file"),
+            (images, format!("{shown}; text in images is not read")),
+            (
+                besides.missing.into(),
+                "page missing from the document".into(),
+            ),
+            (besides.attached.into(), "attached file".into()),
         ] {
-            walk.rest_because(n.into(), Cause::Scan(why.into()));
+            walk.rest_because(n, Cause::Scan(why));
         }
         Ok(())
     }

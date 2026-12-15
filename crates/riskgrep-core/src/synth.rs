@@ -2504,6 +2504,10 @@ fn zlib_of<'a>(parts: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
 #[derive(Default)]
 pub struct PdfDoc {
     objects: Vec<Vec<u8>>,
+    /// Written before the header. The offsets in the file count it.
+    pub ahead: Vec<u8>,
+    /// Write the cross-reference table as a stream.
+    pub table_in_stream: bool,
 }
 
 impl PdfDoc {
@@ -2577,7 +2581,8 @@ impl PdfDoc {
             ),
         );
         let root = self.add(format!("<< /Type /Catalog /Pages {tree} 0 R {catalog} >>"));
-        let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut out = self.ahead;
+        out.extend_from_slice(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
         let mut offsets = Vec::new();
         for (i, body) in self.objects.iter().enumerate() {
             offsets.push(out.len());
@@ -2586,6 +2591,24 @@ impl PdfDoc {
             out.extend_from_slice(b"\nendobj\n");
         }
         let (xref, size) = (out.len(), offsets.len() + 1);
+        if self.table_in_stream {
+            let mut rows = vec![0; 5];
+            for &o in offsets.iter().chain([&xref]) {
+                rows.push(1);
+                rows.extend_from_slice(&(o as u32).to_be_bytes());
+            }
+            let (rows, all) = (zlib(&rows), size + 1);
+            let head = format!(
+                "{size} 0 obj\n<< /Type /XRef /W [1 4 0] /Size {all} /Root {root} 0 R \
+                 /Filter /FlateDecode /Length {} {trailer} >>\nstream\n",
+                rows.len()
+            );
+            out.extend_from_slice(head.as_bytes());
+            out.extend_from_slice(&rows);
+            let end = format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n");
+            out.extend_from_slice(end.as_bytes());
+            return out;
+        }
         out.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
         for o in offsets {
             out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
