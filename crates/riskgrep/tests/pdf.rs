@@ -2139,6 +2139,79 @@ fn an_archive_behind_a_document_is_read() {
     }
 }
 
+/// The header at the start makes a file a document, whatever follows it. An
+/// archive there is not read, and a document is not whole without it.
+#[test]
+fn an_archive_behind_a_document_that_starts_the_file_is_counted_as_not_read() {
+    let archive = synth::zip(&[("in.txt", key(36).into_bytes())]);
+    let doc = synth::pdf(&["Cover"]);
+    for name in ["a.pdf", "a.zip", "a.dat"] {
+        let whole = scan_stored(&stored(name, &doc));
+        let with = scan_stored(&stored(name, &[&doc[..], &archive].concat()));
+        for (t, whole) in with.iter().zip(&whole) {
+            assert_eq!(whole.status, TargetStatus::Scanned, "{}", t.target);
+            let TargetStatus::Partial { not_read } = &t.status else {
+                panic!("{}: {:?}", t.target, t.status);
+            };
+            assert!(
+                not_read.contains("zip archive behind the document"),
+                "{not_read}"
+            );
+        }
+    }
+    // A document without text stays what it is.
+    let t = scan_all(&[("a.pdf", [&synth::pdf(&[""])[..], &archive].concat())]).remove(0);
+    assert!(
+        matches!(t.status, TargetStatus::Unscanned { .. }),
+        "{:?}",
+        t.status
+    );
+}
+
+/// A file that the scan reads as a document is never shown as the text it also
+/// is: the page's text can hold a secret that the stored bytes hide.
+#[test]
+fn show_prints_nothing_of_a_document_behind_text() {
+    let secret = key(37);
+    let (name, value) = secret.split_once('=').unwrap_or(("", &secret));
+    let half = value.len() / 2;
+    let split = format!(
+        "BT /F1 10 Tf 72 700 Td [({name}={}) ({})] TJ ET",
+        &value[..half],
+        &value[half..]
+    );
+    let doc = like_text(&[&pdf_lines(&key(38)), split.as_bytes()], "");
+    let ahead = [b"a line\n", key(39).as_bytes(), b"\n"].concat();
+    let zip = synth::zip(&[("in.txt", b"plain\n".to_vec())]);
+    let dir = tempfile::tempdir().unwrap();
+    for (name, data, code) in [
+        ("a.pdf", [&ahead[..], &doc].concat(), 0),
+        ("b.PDF", [&b"a line\n"[..], &doc].concat(), 0),
+        // No document after all, and one with an archive behind it.
+        (
+            "c.pdf",
+            [&ahead[..], b"%PDF- is how one starts\n"].concat(),
+            2,
+        ),
+        ("d.pdf", [&ahead[..], &doc, &zip].concat(), 0),
+    ] {
+        fs::write(dir.path().join(name), &data).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_riskgrep"))
+            .args(["show", name])
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .output()
+            .unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        let said = String::from_utf8_lossy(&said).into_owned();
+        assert_eq!(out.status.code(), Some(code), "{name}: exit status");
+        for part in [&value[..half], &value[half..], "a line", "Td"] {
+            assert!(!said.contains(part), "{name}: some of the file is shown");
+        }
+        assert!(!said.contains("read the file directly"), "{name}");
+    }
+}
+
 /// `riskgrep show` names the format by the same rule as the scan. It refuses
 /// the archive for the document in front of it, which is not read.
 #[test]
