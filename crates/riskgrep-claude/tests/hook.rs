@@ -2508,7 +2508,8 @@ fn a_pdf_behind_other_data_is_read_and_text_is_not_held_up_by_it() {
     let reader = env!("CARGO_BIN_EXE_riskgrep-claude-pdf-reader");
     output(&mut Command::new(reader));
     let e = Env::new();
-    e.user_config("[claude_code]\ntime_budget_ms = 8000\n");
+    // The reader has 4 s for a document, not the default's one.
+    e.user_config("[limits]\ntime_budget_ms = 8000\n[claude_code]\ntime_budget_ms = 30000\n");
     let pdf = synth::pdf(&["Cover", &aws_file()]);
     let f = e.write("report.pdf", &[&b"stray line\n"[..], &pdf].concat());
     let (d, reason) = e
