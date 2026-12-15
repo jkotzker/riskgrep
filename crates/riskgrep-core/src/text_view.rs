@@ -226,6 +226,22 @@ impl Stored {
         })
     }
 
+    /// What an earlier call found in the text as stored ([`Stored::found`]),
+    /// with the view still to be scanned.
+    pub(crate) fn seen(scan: Scan) -> Stored {
+        Stored {
+            scan,
+            took: Duration::ZERO,
+            waits: true,
+        }
+    }
+
+    /// What was found in the text as stored, if all of that was checked and
+    /// only the view is left.
+    pub(crate) fn found(&self) -> Option<&Scan> {
+        (self.waits && self.scan.not_read.is_none()).then_some(&self.scan)
+    }
+
     /// Whether the text has a view that is still to be scanned.
     pub(crate) fn waits(&self) -> bool {
         self.waits

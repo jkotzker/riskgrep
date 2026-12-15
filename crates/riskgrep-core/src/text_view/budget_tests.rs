@@ -248,6 +248,7 @@ fn matches_past_a_calls_deadline_are_left_and_said_so() {
             let until = clock::now() + secs(40);
             let call = Call {
                 until,
+                end: until,
                 tell: &mut |_| until,
             };
             scan_telling(config(), None, d.path(), Job::Files(vec![file]), call).unwrap()
@@ -320,11 +321,13 @@ fn files_of_one_call_are_all_read_before_any_view() {
                         until = clock::now() + secs(35);
                     }
                     Progress::Viewed(at, t) => viewed.push((at, secret(&t) >= 80.0)),
+                    Progress::Begun(_) => {}
                 }
                 until
             };
             let call = Call {
                 until: clock::now() + secs(1000),
+                end: clock::now() + secs(1000),
                 tell: &mut tell,
             };
             scan_telling(config(), None, d.path(), Job::Files(files), call).unwrap()

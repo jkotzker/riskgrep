@@ -154,6 +154,11 @@ impl Engine {
         Ok(re)
     }
 
+    /// Whether a rule here is marked `low_entropy`.
+    pub(crate) fn has_low_entropy(&self) -> bool {
+        self.bundle.meta.values().any(|m| m.low_entropy)
+    }
+
     fn chain(&self, key: &str) -> Result<&[Box<dyn Post>], String> {
         let (Some(meta), Some(cell)) = (self.bundle.meta.get(key), self.chains.get(key)) else {
             return Err(format!("rule {key}: no metadata"));
