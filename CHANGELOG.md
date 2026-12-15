@@ -4,6 +4,8 @@ All notable changes to RiskGrep are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [1.5.0] – 2026-12-15
+
 ### Upgrading
 
 - PDF files were reported `unscanned` (`pdf not scanned in v1`) and are now read. One with a text layer is `scanned` or `partial`, and its findings count; one without stays `unscanned`, with another reason. So a PDF whose text holds nothing is no longer asked about or blocked by default. Only the text is looked at: a secret in a document's title and other metadata, in bookmarks, or in data that no page shows is not found, and the document does not say so (see [Known limitations](docs/known-limitations.md#pdfs-are-read-for-their-text-layer-by-a-second-program)). If you relied on the question, add a permission rule for PDFs to your agent. An archive or database that holds a PDF is no longer `partial` for that alone.
@@ -231,7 +233,8 @@ p95 latency targets, checked by `cargo xtask bench` on the release build with a 
 | `riskgrep scan -`, 1 MB | 50 ms | 17.05 ms |
 | `riskgrep git pre-commit`, 20 staged text files, uncached | 100 ms | 90.15 ms |
 
-[Unreleased]: https://github.com/jkotzker/riskgrep/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/jkotzker/riskgrep/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/jkotzker/riskgrep/releases/tag/v1.5.0
 [1.4.0]: https://github.com/jkotzker/riskgrep/releases/tag/v1.4.0
 [1.3.0]: https://github.com/jkotzker/riskgrep/releases/tag/v1.3.0
 [1.2.0]: https://github.com/jkotzker/riskgrep/releases/tag/v1.2.0
