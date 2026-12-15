@@ -192,9 +192,8 @@ fn an_attachment_that_uses_the_budget_first_leaves_the_export_not_clean() {
     assert_not_clean(&scan_with(cfg, "account.1pux", &z));
 }
 
-/// The export rules locate the structure of a file, not its passwords, so a
-/// masked view would print them. Where a password sits anywhere but in the
-/// login field of the documented layout, `show` refuses the file.
+/// An export rule locates the layout at most, not the passwords, so `show`
+/// refuses the file wherever they sit.
 #[test]
 fn show_refuses_an_export_whose_passwords_it_cannot_mask() {
     let login = String::from_utf8(data("onepassword_json")).unwrap();
@@ -205,13 +204,18 @@ fn show_refuses_an_export_whose_passwords_it_cannot_mask() {
         1,
     );
     assert_ne!(mixed, login);
-    for export in [
-        data("onepassword_json_password_item"),
-        data("onepassword_json_concealed"),
-        data("onepassword_json_history"),
-        data("onepassword_json_typed_field"),
-        data("onepassword_json_totp"),
-        mixed.into_bytes(),
+    // A login export is located by its header alone; the other rule locates
+    // nothing.
+    let by_login = "rule onepassword_json_export matched this file but cannot locate";
+    let by_values = "rule onepassword_export_values matched the content without a location";
+    for (export, why) in [
+        (data("onepassword_json"), by_login),
+        (data("onepassword_json_password_item"), by_values),
+        (data("onepassword_json_concealed"), by_values),
+        (data("onepassword_json_history"), by_values),
+        (data("onepassword_json_typed_field"), by_values),
+        (data("onepassword_json_totp"), by_values),
+        (mixed.into_bytes(), by_login),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("export.data");
@@ -226,13 +230,7 @@ fn show_refuses_an_export_whose_passwords_it_cannot_mask() {
         let Err(refusal) = shown else {
             panic!("a masked view was produced");
         };
-        assert!(
-            refusal
-                .reason
-                .contains("onepassword_export_values matched the content without a location"),
-            "{}",
-            refusal.reason
-        );
+        assert!(refusal.reason.starts_with(why), "{why}: {}", refusal.reason);
     }
 }
 

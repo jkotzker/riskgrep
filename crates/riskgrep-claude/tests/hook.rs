@@ -1321,6 +1321,34 @@ fn a_file_flagged_only_by_its_name_is_not_offered_the_masked_view() {
 }
 
 #[test]
+fn a_password_export_is_not_offered_the_masked_view() {
+    let e = Env::new();
+    // A view that runs out of time is not offered either.
+    e.long_budget();
+    let tools = tempfile::tempdir().unwrap();
+    let (hook, _) = hook_beside_riskgrep(tools.path());
+    let offered = |name: &str, text: &[u8]| {
+        let f = e.write(name, text);
+        let (d, reason) = e
+            .run_with(&hook, "Read", json!({ "file_path": f }))
+            .decision();
+        assert_eq!(d, "deny", "{reason}");
+        reason.contains("with every match masked")
+    };
+    assert!(offered("config.env", aws_file().as_bytes()));
+    // A named group of credentials beside the key.
+    let value: String = (0..20u8)
+        .map(|i| format!("{}{}", char::from(b'k' + i % 7), i * 7 % 10))
+        .collect();
+    let group = format!("{}credentials:\n  a: {value}\n", aws_file());
+    assert!(!offered("group.yaml", group.as_bytes()));
+    assert!(!offered(
+        "vault.csv",
+        &synth::credential_file("lastpass_csv", 1)
+    ));
+}
+
+#[test]
 fn a_masked_view_that_would_refuse_is_not_offered() {
     // Flagged in its content, but over the limit of `riskgrep show`.
     let e = Env::new();
@@ -2458,7 +2486,8 @@ fn pdfs_are_read_whatever_is_slow_beside_them() {
     let reader = env!("CARGO_BIN_EXE_riskgrep-claude-pdf-reader");
     output(&mut Command::new(reader));
     let e = Env::new();
-    e.user_config("[claude_code]\ntime_budget_ms = 8000\n");
+    // The reader has 4 s for a document, not the default's one.
+    e.user_config("[limits]\ntime_budget_ms = 8000\n[claude_code]\ntime_budget_ms = 30000\n");
     e.write("slow.pdf", &synth::pdf_endless("Cover"));
     e.write("notes.txt", b"nothing here\n");
     e.write("key.pdf", &synth::pdf(&["Cover", &aws_file()]));
@@ -2476,28 +2505,36 @@ fn pdfs_are_read_whatever_is_slow_beside_them() {
 
 #[test]
 fn a_pdf_reader_that_fails_concerns_only_its_document() {
-    for (script, why) in [
-        ("kill -SEGV $$", "pdf reader crashed"),
-        ("sleep 60", "pdf reader ran out of time"),
+    // The reader has half of `limits.time_budget_ms`, one second by default.
+    // A crash can take longer than that on a busy machine, so only the case
+    // that must run out of time keeps the default.
+    for (script, why, limits) in [
+        (
+            "kill -SEGV $$",
+            "pdf reader crashed",
+            "[limits]\ntime_budget_ms = 60000\n",
+        ),
+        ("sleep 60", "pdf reader ran out of time", ""),
     ] {
         let (_d, hook) = hook_with_reader(script);
         let e = Env::new();
-        e.user_config("[claude_code]\ntime_budget_ms = 10000\n");
+        let config = format!("{limits}[claude_code]\ntime_budget_ms = 10000\n");
+        e.user_config(&config);
         let pdf = e.write("a.pdf", &synth::pdf(&["Cover"]));
         let start = std::time::Instant::now();
         let (d, reason) = e
             .run_with(&hook, "Read", json!({ "file_path": pdf }))
             .decision();
-        assert_eq!(d, "ask", "{script}");
+        assert_eq!(d, "ask", "{script}: {reason}");
         assert!(reason.contains(why), "{script}: {reason}");
         assert!(start.elapsed().as_secs() < 10, "{script}");
         // With failures allowed, the other file still decides.
-        e.user_config("[claude_code]\ntime_budget_ms = 10000\non_error = \"allow\"\n");
+        e.user_config(&format!("{config}on_error = \"allow\"\n"));
         e.write("b.txt", aws_file().as_bytes());
         let (d, reason) = e
             .run_with(&hook, "Bash", json!({ "command": "cat a.pdf b.txt" }))
             .decision();
-        assert_eq!(d, "deny", "{script}");
+        assert_eq!(d, "deny", "{script}: {reason}");
         assert!(reason.contains("b.txt scored secret"), "{script}: {reason}");
     }
 }

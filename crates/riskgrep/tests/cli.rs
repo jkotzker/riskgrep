@@ -1296,6 +1296,38 @@ fn show_lines_and_rule_ids() {
         .code(3);
 }
 
+/// A password export is located by its header alone, so it is not shown.
+#[test]
+fn show_refuses_a_password_export_and_prints_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let password = format!("pw-{}", std::process::id());
+    let text = format!(
+        "url,username,password,totp,extra,name,grouping,fav\nhttps://a.example,u,{password},,,n,,0\n"
+    );
+    fs::write(dir.path().join("vault.csv"), text).unwrap();
+    riskgrep(dir.path())
+        .args(["show", "vault.csv"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "rule lastpass_csv_export matched this file but cannot locate everything sensitive",
+        ))
+        .stderr(predicate::str::contains(password).not());
+}
+
+#[test]
+fn show_help_names_the_files_whose_secrets_are_not_all_located() {
+    let dir = tempfile::tempdir().unwrap();
+    riskgrep(dir.path())
+        .args(["show", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "cannot locate everything sensitive",
+        ));
+}
+
 #[test]
 fn show_refuses_a_file_over_its_cap_and_prints_nothing() {
     let home = tempfile::tempdir().unwrap();
