@@ -437,11 +437,14 @@ fn show_read(
     }
     let head = &bytes[..bytes.len().min(Limits::default().sniff)];
     let mut class = crate::scanner::classify(&name, head, bytes.len() as u64);
-    // Text is shown as text, whatever archive it ends with.
-    let text = class.is_any_text();
+    let named = (&*name, head);
+    // Text is shown as text, whatever archive it ends with, unless the scan
+    // reads it as a document too: what the masked text prints may hold a secret
+    // that only a page's text shows.
+    let text =
+        class.is_any_text() && crate::classify::late_pdf(&name, head, class.clone()).is_any_text();
     if !text {
         let size = bytes.len() as u64;
-        let named = (&*name, head);
         let limits = Limits::default();
         class = crate::classify::settle_named(named, class, bytes.as_slice(), size, &limits);
     }

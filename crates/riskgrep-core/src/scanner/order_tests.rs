@@ -113,6 +113,7 @@ fn call(files: &[(&str, Vec<u8>)], left: Duration) -> (Report, Report, Vec<Strin
         || {
             let call = Call {
                 until: clock::now() + secs(1000),
+                end: clock::now() + secs(1000),
                 tell: &mut tell,
             };
             g.scan_files(&paths, Some(call))
@@ -228,6 +229,7 @@ fn a_call_deadline_bounds_the_time_for_an_archive() {
                 let mut until = clock::now();
                 let call = Call {
                     until: until + secs(10_000),
+                    end: until + secs(10_000),
                     tell: &mut |p| {
                         if let Progress::Stored(_) = p {
                             until = clock::now() + left;
@@ -298,6 +300,7 @@ fn matches_of_a_late_member_are_left_and_said_so() {
         let until = clock::now() + secs(100);
         let call = Call {
             until,
+            end: until,
             tell: &mut |_| until,
         };
         scanner().scan_files(&file, Some(call))
@@ -384,6 +387,147 @@ fn text_is_dropped_once_its_scan_is_final() {
     }
 }
 
+/// A call on `paths` that its caller stops waiting for after `time`, with every
+/// scan taking 10 seconds: the best report by then, if any, and the scans made.
+fn cut_short(g: &mut RiskGrep, paths: &[PathBuf], time: Duration) -> (Option<Report>, Vec<String>) {
+    let mut best: Option<Report> = None;
+    let (_, scans) = with_cost(
+        |_, _| secs(10),
+        || {
+            let end = clock::now() + time;
+            let mut tell = |p: Progress| {
+                if clock::now() <= end {
+                    match p {
+                        Progress::Begun(r) | Progress::Stored(r) => best = Some(r),
+                        Progress::Viewed(at, t) => best.as_mut().unwrap().targets[at] = *t,
+                    }
+                }
+                end
+            };
+            let call = Call {
+                until: end,
+                end,
+                tell: &mut tell,
+            };
+            g.scan_files(paths, Some(call));
+        },
+    );
+    let within = time.as_secs() as usize / 10;
+    assert!(scans.len() <= within, "a scan begun after the call's end");
+    (best, named(&scans))
+}
+
+/// Files called `0.txt` and so on, last changed some time ago: the cache does
+/// not trust one changed just now.
+fn old_files(d: &Path, texts: &[String]) -> Vec<PathBuf> {
+    let old = SystemTime::now() - secs(3600);
+    let file = |(i, t): (usize, &String)| {
+        let p = d.join(format!("{i}.txt"));
+        fs::write(&p, t).unwrap();
+        File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        p
+    };
+    texts.iter().enumerate().map(file).collect()
+}
+
+/// A finding of the files scanned in time counts when others are not reached,
+/// and those say so.
+#[test]
+fn a_call_too_short_for_its_files_has_the_findings_made() {
+    let d = tempfile::tempdir().unwrap();
+    for at in 0..6 {
+        let mut texts: Vec<String> = (0..9).map(|i| format!("{i} {PLAIN}")).collect();
+        texts[at] = key(50);
+        let paths = old_files(d.path(), &texts);
+        let (report, _) = cut_short(&mut scanner(), &paths, secs(60));
+        let targets = report.expect("what was found in half of the time").targets;
+        assert_eq!(targets.len(), texts.len());
+        for (i, t) in targets.iter().enumerate() {
+            assert_eq!(secret(t) >= 95.0, i == at, "{at}: {i}");
+            let reached = i < 6;
+            assert_eq!(t.status == TargetStatus::Scanned, reached, "{at}: {i}");
+            let late = TargetStatus::Unscanned {
+                reason: "timeout".into(),
+            };
+            assert_eq!(t.status == late, !reached, "{at}: {i}");
+        }
+    }
+}
+
+/// A call that ends before its files are scanned as stored leaves what it
+/// found to the next, so that calls on the same files end up reading them all,
+/// also when every one has a view. The result is that of one scan.
+#[test]
+fn calls_too_short_for_their_files_get_through_them_in_time() {
+    let d = tempfile::tempdir().unwrap();
+    let mut texts: Vec<String> = (0..9).map(|i| format!("{i} {DASH}")).collect();
+    texts.push(split_key(51));
+    texts.push(key(52));
+    let paths = old_files(d.path(), &texts);
+    let own_cache = || {
+        let cfg = Config {
+            no_cache: false,
+            ..config()
+        };
+        RiskGrep::with_cache_dir(cfg, None, Some(d.path().join("cache"))).unwrap()
+    };
+    let mut last = None;
+    for n in 0.. {
+        assert!(n < 12, "no progress");
+        // Dropped after each call, which writes the rows.
+        let (report, scans) = cut_short(&mut own_cache(), &paths, secs(60));
+        if scans.is_empty() {
+            last = report;
+            break;
+        }
+    }
+    let whole = scanner().scan_paths(&paths);
+    let cached = own_cache().scan_paths(&paths);
+    assert_eq!(last, None, "nothing was left to tell early");
+    assert_eq!(cached, whole);
+    assert!(whole.targets[9..].iter().all(|t| secret(t) >= 80.0));
+}
+
+/// What is saved of a text whose view is still to be scanned is no result: a
+/// scan with time reads the view.
+#[test]
+fn what_a_call_leaves_to_the_next_is_not_taken_for_a_result() {
+    let d = tempfile::tempdir().unwrap();
+    let texts: Vec<String> = (0..9).map(|i| split_key(60 + i)).collect();
+    let paths = old_files(d.path(), &texts);
+    let scan = |financial: bool| {
+        let mut cfg = Config {
+            no_cache: false,
+            ..config()
+        };
+        if financial {
+            cfg.rulesets.push("financial_core".into());
+        }
+        RiskGrep::with_cache_dir(cfg, None, Some(d.path().join("cache"))).unwrap()
+    };
+    let rows = || {
+        let c = rusqlite::Connection::open(d.path().join("cache/evidence.sqlite")).unwrap();
+        let sql = "SELECT count(*) FROM evidence WHERE bundle LIKE '%:as-stored//%'";
+        c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    // The content of a file may be a card number that only its view shows, and
+    // then no digest of it is kept.
+    cut_short(&mut scan(true), &paths, secs(60));
+    assert_eq!(rows(), 0);
+    cut_short(&mut scan(false), &paths, secs(60));
+    assert!(rows() > 0);
+    let report = scan(false).scan_paths(&paths);
+    for t in &report.targets {
+        assert_eq!(t.status, TargetStatus::Scanned);
+        assert!(secret(t) >= 80.0, "{}", t.target);
+    }
+}
+
 /// What ends up read whole is the same whether or not files share a deadline.
 #[test]
 fn a_call_with_time_reports_what_a_scan_does() {
@@ -397,6 +541,7 @@ fn a_call_with_time_reports_what_a_scan_does() {
     let far = clock::now() + secs(1000);
     let call = Call {
         until: far,
+        end: far,
         tell: &mut |_| far,
     };
     let call = scanner().scan_files(&paths, Some(call));

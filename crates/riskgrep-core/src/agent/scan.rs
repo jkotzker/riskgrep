@@ -11,6 +11,7 @@ use crate::scanner::{Call, Progress};
 use crate::{Report, RiskGrep, TargetReport, TargetStatus};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// What a tool call has scanned.
@@ -77,6 +78,8 @@ pub fn plan_job(plan: McpPlan, name: &str) -> Result<Option<Job>, Decision> {
 
 /// What the scanning thread sends. It ends when nothing is left to do.
 enum Sent {
+    /// [`Progress::Begun`].
+    Begun(Report),
     /// [`Progress::Stored`], or the finished report, and when the work after
     /// it must end. Sent together, so that the shorter wait never starts
     /// without the report.
@@ -97,17 +100,21 @@ enum Sent {
 /// to them, and the report is handed over before they are finished, which
 /// another process or a busy disk can hold up. `decides` says whether the
 /// findings of a report already give a decision to explain (see
-/// [`views_end`]).
+/// [`views_end`]). When not every file is scanned as stored in time, the
+/// findings of those that are count if they do, and there is no report
+/// otherwise.
 pub fn scan_within(
     cfg: Config,
     root: Option<PathBuf>,
     cwd: &Path,
     job: Job,
     deadline: Instant,
-    decides: impl Fn(&Report) -> bool + Send + 'static,
+    decides: impl Fn(&Report) -> bool + Send + Sync + 'static,
 ) -> Result<Report, String> {
     let (tx, rx) = mpsc::channel();
+    let decides = Arc::new(decides);
     let spawned = {
+        let decides = Arc::clone(&decides);
         let cwd = cwd.to_path_buf();
         std::thread::Builder::new()
             .name("riskgrep-scan".into())
@@ -116,6 +123,7 @@ pub fn scan_within(
                 let mut until = deadline;
                 let mut tell = |p| {
                     let _ = tx.send(match p {
+                        Progress::Begun(report) => Sent::Begun(report),
                         Progress::Stored(report) => {
                             let now = clock::now();
                             let end = views_end(decides(&report), now, deadline);
@@ -128,6 +136,7 @@ pub fn scan_within(
                 };
                 let call = Call {
                     until: checks_end(clock::now(), deadline),
+                    end: deadline,
                     tell: &mut tell,
                 };
                 match scan_unfinished(cfg, root.as_deref(), &cwd, job, call) {
@@ -146,7 +155,7 @@ pub fn scan_within(
     if spawned.is_err() {
         return Err("RiskGrep: could not start scan".to_string());
     }
-    receive(&rx, deadline)
+    receive(&rx, deadline, &*decides)
 }
 
 /// When the last match must be checked by work that starts at `now` and is
@@ -181,15 +190,22 @@ fn caches_end(creates: Option<bool>, now: Instant, deadline: Instant) -> Instant
 }
 
 /// The report of the scanning thread, or the best it sent in time.
-fn receive(rx: &Receiver<Sent>, deadline: Instant) -> Result<Report, String> {
+fn receive(
+    rx: &Receiver<Sent>,
+    deadline: Instant,
+    decides: &dyn Fn(&Report) -> bool,
+) -> Result<Report, String> {
     let mut until = deadline;
     let mut best: Option<Report> = None;
+    let mut all_begun = false;
     let failed = loop {
         match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(Sent::Report(report, end)) => {
                 best = Some(report);
+                all_begun = true;
                 until = end.min(deadline);
             }
+            Ok(Sent::Begun(report)) => best = Some(report),
             Ok(Sent::Viewed(at, t)) => {
                 if let Some(target) = best.as_mut().and_then(|r| r.targets.get_mut(at)) {
                     *target = *t;
@@ -200,7 +216,7 @@ fn receive(rx: &Receiver<Sent>, deadline: Instant) -> Result<Report, String> {
             Err(RecvTimeoutError::Disconnected) => break "RiskGrep: scan failed unexpectedly",
         }
     };
-    match best {
+    match best.filter(|r| all_begun || decides(r)) {
         Some(r) => Ok(Report::from_targets(
             &r.riskgrep_version,
             &r.rules_bundle,
@@ -252,6 +268,7 @@ pub fn scan(cfg: Config, root: Option<&Path>, cwd: &Path, job: Job) -> Result<Re
     let far = clock::now() + Duration::from_secs(24 * 60 * 60);
     let call = Call {
         until: far,
+        end: far,
         tell: &mut |_| far,
     };
     scan_telling(cfg, root, cwd, job, call)
@@ -348,12 +365,14 @@ fn scan_files(
 ) -> (Report, Unfinished) {
     let mut tell = |p| {
         (call.tell)(match p {
+            Progress::Begun(r) => Progress::Begun(with_limit(r, limit_hit.clone())),
             Progress::Stored(r) => Progress::Stored(with_limit(r, limit_hit.clone())),
             viewed => viewed,
         })
     };
     let call = Call {
         until: call.until,
+        end: call.end,
         tell: &mut tell,
     };
     let report = rg.scan_call(files, call);
@@ -425,7 +444,7 @@ mod tests {
         tx.send(Sent::Report(stored(), now)).unwrap();
         tx.send(Sent::Viewed(0, Box::new(target("a", false, 80.0))))
             .unwrap();
-        let r = receive(&rx, now + Duration::from_secs(60)).unwrap();
+        let r = receive(&rx, now + Duration::from_secs(60), &|_| false).unwrap();
         assert!(now.elapsed() < Duration::from_secs(60), "waited for views");
         assert_eq!(
             r.targets,
@@ -441,11 +460,11 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         tx.send(Sent::Report(stored(), far)).unwrap();
         drop(tx);
-        assert_eq!(receive(&rx, far), Ok(stored()));
+        assert_eq!(receive(&rx, far, &|_| false), Ok(stored()));
         let (tx, rx) = mpsc::channel();
         drop(tx);
         assert_eq!(
-            receive(&rx, far),
+            receive(&rx, far, &|_| false),
             Err("RiskGrep: scan failed unexpectedly".into())
         );
     }
@@ -537,6 +556,7 @@ mod tests {
         let far = clock::now() + Duration::from_secs(600);
         Call {
             until: far,
+            end: far,
             tell: Box::leak(Box::new(move |_| far)),
         }
     }
@@ -597,15 +617,39 @@ mod tests {
         let now = Instant::now();
         let far = now + Duration::from_secs(1000);
         tx.send(Sent::Report(stored(), now)).unwrap();
-        assert_eq!(receive(&rx, far), Ok(stored()));
+        assert_eq!(receive(&rx, far, &|_| false), Ok(stored()));
         assert!(now.elapsed() < Duration::from_secs(1000));
+    }
+
+    /// Time runs out with files still to be scanned as stored.
+    #[test]
+    fn findings_made_before_all_files_are_scanned_count_if_they_decide() {
+        let found = |r: &Report| {
+            r.targets
+                .iter()
+                .any(|t| t.scores.values().any(|s| *s > 90.0))
+        };
+        for (late, want) in [
+            (0.0, Err("RiskGrep: scan exceeded time budget".into())),
+            (95.0, Ok(95.0)),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let begun = vec![target("a", false, 0.0), target("b", true, 0.0)];
+            tx.send(Sent::Begun(Report::from_targets("0", "b", begun)))
+                .unwrap();
+            tx.send(Sent::Viewed(1, Box::new(target("b", false, late))))
+                .unwrap();
+            let got = receive(&rx, Instant::now() + Duration::from_millis(50), &found);
+            let score = |r: Report| *r.targets[1].scores.values().next().unwrap();
+            assert_eq!(got.map(score), want);
+        }
     }
 
     #[test]
     fn nothing_sent_in_time_is_an_error() {
         let (_tx, rx) = mpsc::channel();
         assert_eq!(
-            receive(&rx, Instant::now()),
+            receive(&rx, Instant::now(), &|_| false),
             Err("RiskGrep: scan exceeded time budget".into())
         );
     }

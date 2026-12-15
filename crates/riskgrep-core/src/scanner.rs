@@ -145,6 +145,7 @@ pub struct RiskGrep {
 }
 
 /// A target before suppression and scoring.
+#[derive(Clone)]
 struct Raw {
     target: String,
     status: TargetStatus,
@@ -166,6 +167,7 @@ struct Raw {
 }
 
 /// What a container's walk and scan found besides evidence.
+#[derive(Clone)]
 struct ContainerInfo {
     /// `scanned` counts members read whole and scanned; `path_allowlisted`
     /// counts members a path allowlist applied to, and
@@ -305,6 +307,9 @@ struct Pending {
     /// before the read, so the racy-edit window measures from it); `None`
     /// when the file changed while being read.
     stat: Option<(StatKey, SystemTime)>,
+    /// What an earlier call found in the content as stored, when it ended
+    /// before the view was scanned ([`RiskGrep::save_stored`]).
+    seen: Option<Scan>,
     /// The file's path without symlinks, for an archive read later.
     real: Option<PathBuf>,
     /// Set for a container: its members, scanned in place of `content`, or
@@ -580,6 +585,10 @@ enum Waiting {
 /// ([`RiskGrep::scan_call`]).
 #[cfg_attr(not(feature = "agent"), allow(dead_code))]
 pub(crate) enum Progress {
+    /// Half of the call's time is gone and files are still to be scanned as
+    /// stored: they are `unscanned` for now, and each is sent as
+    /// [`Progress::Viewed`] once it is.
+    Begun(Report),
     /// Every file is scanned as stored, and some have a view still to be
     /// scanned, or a container that is read late. They are
     /// `partial`, or `unscanned` when nothing else in them is scanned, for now.
@@ -593,6 +602,8 @@ pub(crate) struct Call<'t> {
     /// No more matches of a stored text are checked after this, so that the
     /// report of them is done in time.
     pub(crate) until: Instant,
+    /// Nobody waits for the report of them after this, so no file is begun.
+    pub(crate) end: Instant,
     /// Takes the call's progress and returns when the rest must end.
     pub(crate) tell: &'t mut dyn FnMut(Progress) -> Instant,
 }
@@ -777,6 +788,13 @@ fn evidence_key(
         Some(x) => format!("{bundle}:{}@{}:{off}{path_ext}", x.id(), x.version()),
         None => format!("{bundle}:{off}{path_ext}"),
     }
+}
+
+/// The key of what was found in a text as stored whose view is still to be
+/// scanned, beside `ekey`, that of its whole result. No path that the rules
+/// see holds `//`.
+fn stored_key(ekey: &str) -> String {
+    ekey.replacen(':', ":as-stored//", 1)
 }
 
 /// Classification with the safetensors size check applied.
@@ -1224,9 +1242,13 @@ impl RiskGrep {
         self.scan_files(paths, Some(call))
     }
 
-    fn scan_files(&mut self, paths: &[PathBuf], call: Option<Call>) -> Report {
+    fn scan_files(&mut self, paths: &[PathBuf], mut call: Option<Call>) -> Report {
         let until = call.as_ref().map(|c| c.until);
         let shared = until.is_some();
+        let half = until.map(|u| {
+            let now = clock::now();
+            now + u.saturating_duration_since(now) / 2
+        });
         let mut waiting: Vec<(usize, Waiting)> = Vec::new();
         let wait = |job: Job, kind: Late, at: usize, waiting: &mut Vec<(usize, Waiting)>| {
             let raw = Raw::status(job.target().to_string(), unscanned("timeout"));
@@ -1249,6 +1271,9 @@ impl RiskGrep {
         }
         if let Some(p) = first {
             self.load_engine();
+            if shared {
+                self.ensure_meta();
+            }
             let engine = self.engine();
             let mut scanner = engine.map(|e| new_scanner(e, &self.cfg));
             let mut held = 0;
@@ -1292,12 +1317,52 @@ impl RiskGrep {
                 raw
             };
             raws.push(finish(p, raws.len(), &mut waiting));
-            for job in jobs {
+            // Once half of the call's time is gone, what is found is told and
+            // saved file by file, so that a call that ends before all files
+            // are scanned as stored has the findings of those that are, and the
+            // next one goes on from there.
+            let mut begun = false;
+            let mut saved = 0;
+            let final_one = |raw: &Raw| {
+                let target = raw.target.clone();
+                contained(|| self.finalize_one(raw.clone()))
+                    .unwrap_or_else(|| self.finalize_one(panicked(target)))
+            };
+            let end = call.as_ref().map(|c| c.end);
+            while let Some(job) = jobs.next() {
+                let at = raws.len();
+                if end.is_some_and(|end| clock::now() >= end) {
+                    let left = std::iter::once(&job).chain(jobs.as_slice());
+                    let late = |j: &Job| Raw::status(j.target().into(), unscanned("timeout"));
+                    raws.extend(left.map(late));
+                    break;
+                }
+                if half.is_some_and(|half| clock::now() >= half) {
+                    if let (Some(call), false) = (&mut call, begun) {
+                        let left = std::iter::once(&job).chain(jobs.as_slice());
+                        let left = left.map(|j| {
+                            let raw = Raw::status(j.target().to_string(), unscanned("timeout"));
+                            self.finalize_one(raw)
+                        });
+                        let targets = raws.iter().map(final_one).chain(left).collect();
+                        (call.tell)(Progress::Begun(self.report(targets)));
+                        begun = true;
+                    }
+                    for (_, w) in &waiting[saved..] {
+                        if let Waiting::Started(s) = w {
+                            self.save_stored(s);
+                        }
+                    }
+                    saved = waiting.len();
+                }
                 let raw = match self.prepare(job, shared) {
                     Step::Done(r) => r,
-                    Step::Wait(job, kind) => wait(job, kind, raws.len(), &mut waiting),
-                    Step::Scan(p) => finish(*p, raws.len(), &mut waiting),
+                    Step::Wait(job, kind) => wait(job, kind, at, &mut waiting),
+                    Step::Scan(p) => finish(*p, at, &mut waiting),
                 };
+                if let (Some(call), true) = (&mut call, begun) {
+                    (call.tell)(Progress::Viewed(at, Box::new(final_one(&raw))));
+                }
                 raws.push(raw);
             }
         }
@@ -1307,6 +1372,35 @@ impl RiskGrep {
             self.rest(&mut targets, waiting, until, tell);
         }
         self.report(targets)
+    }
+
+    /// Save what was found in the text of `s` as stored, for a later call to go
+    /// on with its view. Whether the content is almost all low-entropy values,
+    /// which are never saved, shows only with the view, so nothing is saved
+    /// while a rule finds such values.
+    fn save_stored(&self, s: &Started) {
+        let p = &s.p;
+        let Some(Own::Text(Text::Stored { text, viewed: None })) = &s.own else {
+            return;
+        };
+        let (Some(c), Some(scan), Some(hash), Some((key, examined))) =
+            (&self.cache, text.found(), p.hash, &p.stat)
+        else {
+            return;
+        };
+        let low = self.engine().is_none_or(Engine::has_low_entropy);
+        if low || p.seen.is_some() || p.behind.is_some() || p.container.is_some() {
+            return;
+        }
+        let allowlisted = scan.path_allowlisted;
+        c.put_entry(
+            hash,
+            &stored_key(&p.ekey),
+            &scan.evidence,
+            None,
+            allowlisted,
+        );
+        c.put_stat(key, hash, *examined);
     }
 
     /// Do the rest of the work on `targets`, those of one call, until `until`.
@@ -1413,6 +1507,7 @@ impl RiskGrep {
                 text: class.is_text(),
                 hash: None,
                 stat: None,
+                seen: None,
                 real: None,
                 container: None,
                 behind: None,
@@ -1470,6 +1565,7 @@ impl RiskGrep {
                 text: class.is_text(),
                 hash: None,
                 stat: None,
+                seen: None,
                 real: None,
                 container: None,
                 behind: None,
@@ -1541,6 +1637,7 @@ impl RiskGrep {
                         text: true,
                         hash: None,
                         stat: None,
+                        seen: None,
                         real: None,
                         container: None,
                         behind: None,
@@ -1628,6 +1725,7 @@ impl RiskGrep {
                 content: Content::default(),
                 text: false,
                 stat: None,
+                seen: None,
                 real: None,
                 container: Some(Box::new(Walked {
                     extracted: x,
@@ -1661,6 +1759,7 @@ impl RiskGrep {
                 content,
                 text: blob_text,
                 stat: None,
+                seen: None,
                 real: None,
                 container: None,
                 behind,
@@ -1828,13 +1927,9 @@ impl RiskGrep {
                 &first,
             ))))
         };
-        if let Some(c) = cache {
-            if let Some(entry) = c
-                .content_hash_for(&key, now)
-                .and_then(|h| c.entry(h, &ekey))
-            {
-                return hit(entry);
-            }
+        let known = cache.and_then(|c| c.content_hash_for(&key, now));
+        if let Some(entry) = cache.zip(known).and_then(|(c, h)| c.entry(h, &ekey)) {
+            return hit(entry);
         }
         let own = first.is_scanned_itself();
         let put_off = ext.filter(|x| x.slow() || first.may_end_as_zip()).map(late);
@@ -1889,6 +1984,7 @@ impl RiskGrep {
                     text,
                     hash,
                     stat: stable.then_some((key, now)),
+                    seen: None,
                     real: Some(real),
                     container: None,
                     behind: Some(Box::new(Behind {
@@ -1931,6 +2027,7 @@ impl RiskGrep {
                 text: false,
                 hash,
                 stat: stable.then_some((key, now)),
+                seen: None,
                 real: None,
                 container: Some(Box::new(Walked {
                     extracted: x,
@@ -1968,6 +2065,14 @@ impl RiskGrep {
                 return hit(entry);
             }
         }
+        let seen = (cache.zip(hash))
+            .filter(|_| shared && known == hash)
+            .and_then(|(c, h)| c.entry(h, &stored_key(&ekey)))
+            .map(|entry| Scan {
+                evidence: entry.evidence,
+                not_read: None,
+                path_allowlisted: entry.path_allowlisted,
+            });
         Ok(Ok(Step::Scan(Box::new(Pending {
             target: target.to_string(),
             rel,
@@ -1977,6 +2082,7 @@ impl RiskGrep {
             text,
             hash,
             stat: stable.then_some((key, now)),
+            seen,
             real: None,
             container: None,
             behind: None,
@@ -2054,7 +2160,13 @@ impl RiskGrep {
         let mut s = Started {
             own: is_text.then(|| {
                 let (name, path) = (&p.target, &p.path_ext);
-                Own::Text(self.stored(engine, scanner, name, path, &p.content, p.text, limit))
+                Own::Text(match &p.seen {
+                    Some(scan) => Text::Stored {
+                        text: text_view::Stored::seen(scan.clone()),
+                        viewed: None,
+                    },
+                    None => self.stored(engine, scanner, name, path, &p.content, p.text, limit),
+                })
             }),
             p,
             members: Vec::new(),
@@ -2748,6 +2860,7 @@ mod tests {
             text: true,
             hash: None,
             stat: None,
+            seen: None,
             real: None,
             container: None,
             behind: None,

@@ -33,7 +33,7 @@ hayro-interpret = { version = "=0.10.0", optional = true }
 # The `agent` feature's dependencies.
 ignore = { version = "0.4", optional = true }
 glob = { version = "0.3.4", optional = true }
-# Pinned: two workarounds in src/agent/bash.rs depend on 0.4.0 parsing quirks.
+# Pinned: two workarounds in src/agent/bash.rs depend on its parsing quirks.
 brush-parser = { version = "=0.5.0", optional = true }
 
 [features]

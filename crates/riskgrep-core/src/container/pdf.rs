@@ -5,14 +5,15 @@
 //! only images count as members that were not read.
 //!
 //! The values of form fields that no page shows are a region too (`form`), and
-//! attached files count as members that were not read.
+//! attached files count as members that were not read, as does a zip archive
+//! behind the document.
 //!
 //! The text is read by a helper program, in a process of its own with limits
 //! on its time and memory (see [`crate::pdf`]). Pages it read before it failed
 //! are scanned, and the rest are reported as not read.
 
 use super::{Cause, ContainerError, Extractor, Flow, Hidden, MemberMeta, NotRead, Region, Walk};
-use crate::classify::{pdf_header, Source, PDF_HEADER_IN};
+use crate::classify::{pdf_header, zip_end, Source, PDF_HEADER_IN};
 use crate::pdf::client::{self, End, Limits, Page};
 use crate::pdf::{flag, Refusal, VERSION};
 use std::io;
@@ -180,6 +181,9 @@ impl Extractor for Pdf {
             1 => format!("page {first} shows only images"),
             n => format!("{n} pages show only images, page {first} the first"),
         };
+        // Read instead of the document when other data is ahead of both (see
+        // `classify::settle_named`), and by `unzip` whatever is.
+        let behind = zip_end(src, size).is_some();
         for (n, why) in [
             (images, format!("{shown}; text in images is not read")),
             (
@@ -187,6 +191,7 @@ impl Extractor for Pdf {
                 "page missing from the document".into(),
             ),
             (besides.attached.into(), "attached file".into()),
+            (behind.into(), "zip archive behind the document".into()),
         ] {
             walk.rest_because(n, Cause::Scan(why));
         }
