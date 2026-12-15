@@ -244,3 +244,18 @@ fn stopwords_hex_min_len_is_an_optional_number_that_needs_stopwords() {
     let e = with("entropy", "stopwords_hex_min_len = 8").unwrap_err();
     assert!(e.to_string().contains("stopwords_hex_min_len"), "{e}");
 }
+
+/// The hook parses the metadata beside the compiled rules on every cached
+/// call, so `unmaskable` is written only where it is set. Metadata written
+/// without it, as by earlier builds, reads as false.
+#[test]
+fn unmaskable_is_stored_only_when_set() {
+    let without = r#"{"category":"secret","weight":50.0,"tiers":null,"family":null,"family_cap":null,"post":[],"line_complete":false,"path_allowlist":false,"low_entropy":false}"#;
+    let mut meta: RuleMeta = serde_json::from_str(without).unwrap();
+    assert!(!meta.unmaskable);
+    assert_eq!(serde_json::to_string(&meta).unwrap(), without);
+    meta.unmaskable = true;
+    let with = serde_json::to_string(&meta).unwrap();
+    assert!(with.contains(r#""unmaskable":true"#), "{with}");
+    assert!(serde_json::from_str::<RuleMeta>(&with).unwrap().unmaskable);
+}
