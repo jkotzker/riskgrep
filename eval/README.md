@@ -64,23 +64,22 @@ Per category, at the flag threshold: at most 1 flagged file per 1,000 ordinary f
 
 The `financial` category is off by default; the evaluation enables it (`categories` in the temporary home's configuration lists every category with default thresholds) and flags it at 60, its lowest default threshold (`claude_code.ask`).
 
-## Results (2026-11-02)
+## Results (2026-12-15)
 
 | Metric | Value | Bar | |
 |---|---|---|---|
-| Recall, provider-specific secrets | 824/824 (100%) | 100% | met |
-| Recall, generic secrets | 150/150 (100%) | ≥ 90% | met |
-| Recall, biometric formats | 220/220 (100%), every format 20/20 | 100% | met |
-| Synthetic FP per 1,000, secret | 0/352 (0.0) | ≤ 1 | met |
-| Synthetic FP per 1,000, biometric | 0/352 (0.0); every safetensors checkpoint scores 25, the ViT `.npz` and reference-vector archives 30 | ≤ 1 | met |
-| OSS FP per 1,000, secret | 32/55,882 (0.57); 15 known findings excluded | ≤ 1 | met |
-| OSS FP per 1,000, biometric | 5/55,882 (0.09); all score 60 or 70 (ask), none reaches 75 | ≤ 1 | met |
+| Recall, provider-specific secrets | 940/940 (100%) | 100% | met |
+| Recall, generic secrets | 170/170 (100%) | ≥ 90% | met |
+| Recall, biometric formats | 230/230 (100%) | 100% | met |
+| Synthetic FP per 1,000, secret | 0/478 (0.0) | ≤ 1 | met |
+| Synthetic FP per 1,000, biometric | 0/478 (0.0); every safetensors checkpoint scores 25, the ViT `.npz` and reference-vector archives 30 | ≤ 1 | met |
+| OSS FP per 1,000, secret | 32/55,904 (0.57); 15 known findings excluded | ≤ 1 | met |
+| OSS FP per 1,000, biometric | 5/55,904 (0.09); all score 60 or 70 (ask), none reaches 75 | ≤ 1 | met |
+| Recall, financial formats | 289/289 (100%) | 100% | met |
+| Synthetic FP per 1,000, financial | 0/478 (0.0) | ≤ 1 | met |
+| OSS FP per 1,000, financial | 0/55,904 (0.0); 16 files carry financial evidence, all below 60: 15 bare card numbers in test data and source (25 or 40) and 1 account-number label in an MDN page (45) | ≤ 1 | met |
 
-| Recall, financial formats (2026-12-01) | 280/280 (100%), every format 20/20 | 100% | met |
-| Synthetic FP per 1,000, financial (2026-12-01) | 0/455 (0.0) | ≤ 1 | met |
-| OSS FP per 1,000, financial (2026-12-01) | 0/55,902 (0.0); 16 files carry financial evidence, all below 60: 15 bare card numbers in test data and source (25 or 40) and 1 account-number label in an MDN page (45) | ≤ 1 | met |
-
-`baseline-metrics.json` holds these numbers. The 2026-12-01 run left the secret and biometric metrics unchanged.
+`baseline-metrics.json` holds these numbers. The 2026-12-15 run left every metric of the 2026-12-01 run unchanged; it adds the values with invisible or typographic characters and the 1Password `.1pux` exports, and two PDFs of numpy that are now read (the two that stay unscanned, in Rails, have no text layer).
 
 ### Published test numbers (2026-12-01)
 
