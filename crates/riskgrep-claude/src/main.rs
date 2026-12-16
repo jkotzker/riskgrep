@@ -9,7 +9,9 @@
 //! here must ask, which only a JSON decision does reliably.
 
 use riskgrep_claude::bash::bash_targets_within;
-use riskgrep_claude::decide::{decide, decide_names, decide_offering, error_decision, Decision};
+use riskgrep_claude::decide::{
+    decide, decide_names, decide_offering, error_decision, findings_decide, Decision,
+};
 use riskgrep_claude::input::{self, HookInput};
 use riskgrep_claude::mcp;
 use riskgrep_claude::resolve;
@@ -56,6 +58,12 @@ fn main() {
         print_config(block);
         return;
     }
+    riskgrep_core::pdf::use_helper("riskgrep-claude-pdf-reader");
+    hook(start);
+}
+
+/// Answers the hook input on standard input.
+fn hook(start: Instant) {
     // A panic must not print the default message or end in a non-zero exit,
     // which Claude Code treats as a non-blocking error (fail-open).
     panic::set_hook(Box::new(|_| {}));
@@ -245,15 +253,16 @@ fn work(
     let names = job.names();
     let show_root = root.clone();
     let show_bin = OnceCell::new();
-    match scan_within(cfg, root, cwd, job, deadline) {
+    let lines = input::requested_lines(hook);
+    let decides = {
+        let cc = cc.clone();
+        move |r: &Report| findings_decide(r, unresolved, &cc, lines)
+    };
+    match scan_within(cfg, root, cwd, job, deadline, decides) {
         Ok(report) if names => decide_names(&report, &cc),
-        Ok(report) => decide_offering(
-            &report,
-            unresolved,
-            &cc,
-            input::requested_lines(hook),
-            &|target| masked_view_for(target, VERSION, show_root.as_deref(), deadline, &show_bin),
-        ),
+        Ok(report) => decide_offering(&report, unresolved, &cc, lines, &|target| {
+            masked_view_for(target, VERSION, show_root.as_deref(), deadline, &show_bin)
+        }),
         Err(reason) => error_decision(cc.on_error, &reason),
     }
 }
@@ -270,4 +279,122 @@ fn mcp_job(hook: &HookInput, cfg: &Config, cwd: &Path) -> Result<Option<Job>, De
         home.as_deref(),
     );
     plan_job(plan, &hook.tool_name)
+}
+
+#[cfg(test)]
+mod tests {
+    //! The whole hook with a panic in one file's scan. The scanner's test
+    //! hooks are set in process, so this test binary starts itself with
+    //! [`CHILD`] set and [`child`] stands in for `main`: nothing that
+    //! injects a fault is in the installed hook.
+
+    use super::*;
+    use riskgrep_core::scanner::AFTER_READ;
+    use riskgrep_core::synth;
+    use serde_json::Value;
+    use std::fs;
+    use std::process::{Command, Stdio};
+
+    const CHILD: &str = "RISKGREP_CLAUDE_TEST_CHILD";
+
+    /// Not a test by itself: does nothing unless [`call`] started it.
+    #[test]
+    fn child() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        // The panic quotes the content, as a string-slice panic can.
+        let _ = AFTER_READ.set(|p| {
+            if p.ends_with("panics.rs") {
+                panic!("{}", fs::read_to_string(p).unwrap());
+            }
+        });
+        hook(Instant::now());
+        std::process::exit(0);
+    }
+
+    /// The hook's decision and reason for one tool call in `dir`, with
+    /// `on_error` configured; none of `keys` is in its output.
+    fn call(
+        dir: &Path,
+        on_error: &str,
+        tool: &str,
+        input: serde_json::Value,
+        keys: &[String],
+    ) -> Option<(String, String)> {
+        let home = dir.join("home");
+        let conf = home.join(".config/riskgrep");
+        fs::create_dir_all(&conf).unwrap();
+        // A budget that compiling the rules on a loaded machine fits in.
+        let toml = format!("[claude_code]\ntime_budget_ms = 600000\non_error = \"{on_error}\"\n");
+        fs::write(conf.join("config.toml"), toml).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::child", "--nocapture"])
+            .current_dir(dir)
+            .env(CHILD, "1")
+            .env("HOME", &home)
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let call = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_input": input,
+            "cwd": dir,
+        });
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(call.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(keys.iter().all(|k| !stdout.contains(k)), "stdout");
+        assert!(out.stderr.is_empty(), "the hook prints no panic message");
+        assert_eq!(out.status.code(), Some(0));
+        // The test harness prints its own lines before the hook's.
+        let json = &stdout[stdout.find('{')?..];
+        let v: Value = serde_json::from_str(json.trim()).expect("a decision");
+        let h = &v["hookSpecificOutput"];
+        let word = |k: &str| h[k].as_str().unwrap().to_string();
+        Some((word("permissionDecision"), word("permissionDecisionReason")))
+    }
+
+    #[test]
+    fn a_panic_in_one_file_follows_on_error_and_hides_no_other_file() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(d.path()).unwrap();
+        let src = dir.join("src");
+        fs::create_dir(&src).unwrap();
+        let keys: Vec<String> = (300..302)
+            .map(|n| synth::fake_secret("aws_access_key", n))
+            .collect();
+        for (f, k) in ["panics.rs", "z.rs"].iter().zip(&keys) {
+            fs::write(src.join(f), format!("let id = \"{k}\";\n")).unwrap();
+        }
+        let read = || json!({"file_path": src.join("panics.rs")});
+        let failed = format!(
+            "RiskGrep: could not scan {} (scan failed unexpectedly)",
+            src.join("panics.rs").display()
+        );
+        for word in ["ask", "deny"] {
+            let (decision, reason) = call(&dir, word, "Read", read(), &keys).unwrap();
+            assert_eq!(decision, word);
+            assert!(reason.starts_with(&failed));
+        }
+        assert_eq!(call(&dir, "allow", "Read", read(), &keys), None);
+
+        // Whatever `on_error` says, the key in the other file decides.
+        for on_error in ["ask", "allow"] {
+            let grep = json!({"pattern": "id", "path": src});
+            let (decision, reason) = call(&dir, on_error, "Grep", grep, &keys).unwrap();
+            assert_eq!(decision, "deny", "{on_error}");
+            assert!(reason.contains("z.rs scored secret 95"), "{on_error}");
+        }
+    }
 }

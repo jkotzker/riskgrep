@@ -170,7 +170,14 @@ fn skipped_members_are_counted_by_kind_at_every_level() {
         ("inner.zip", inner),
     ]);
     for t in <[TargetReport; 2]>::from(scan_file(d.path(), "mixed.zip", &z)) {
-        assert_eq!(t.status, TargetStatus::Scanned);
+        // The binary of unknown format is in doubt, so the archive is not
+        // reported whole; the images are not.
+        assert_eq!(
+            t.status,
+            TargetStatus::Partial {
+                not_read: "member 2 not read (binary of unknown format)".into()
+            }
+        );
         let (opened, skipped) = kinds(&t);
         assert_eq!(opened, counts(&[("zip", 1)]));
         // Counted once per member, whatever its level.
@@ -181,10 +188,12 @@ fn skipped_members_are_counted_by_kind_at_every_level() {
             j["container"]["opened_formats"]["zip"],
             serde_json::json!(1)
         );
-        // No member is named: clean members are never listed.
-        assert!(j["container"]["listed"].as_array().unwrap().is_empty());
+        // Only the member in doubt is named: clean members are never listed.
+        let listed = j["container"]["listed"].as_array().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["path"], serde_json::json!("blob"));
         let text = j.to_string();
-        for name in ["p.png", "blob", "deep.png", "inner.zip"] {
+        for name in ["p.png", "deep.png", "inner.zip"] {
             assert!(!text.contains(name), "{name} named in {text}");
         }
     }

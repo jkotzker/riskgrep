@@ -319,6 +319,12 @@ pub fn baseline(a: BaselineArgs) -> Result<i32, CliError> {
             report.summary.unscanned
         );
     }
+    if report.summary.partial > 0 {
+        eprintln!(
+            "riskgrep: {} target(s) were not read or checked whole: findings in the rest of them are not in the baseline",
+            report.summary.partial
+        );
+    }
     if root.is_none() {
         eprintln!("riskgrep: not in a git repository: scans apply a baseline only inside one");
     }
@@ -411,6 +417,7 @@ mod tests {
             skipped_kinds: BTreeMap::new(),
             opened_formats: BTreeMap::new(),
             listed: vec![],
+            text_lines_known: false,
         });
         let r = Report::from_targets("0", "b", vec![c]);
         assert_eq!(exit_code(&r, &th(80.0), BLOCK_PARTIAL), 2);

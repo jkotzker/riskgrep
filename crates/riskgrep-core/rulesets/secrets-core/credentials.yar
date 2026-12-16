@@ -5,7 +5,8 @@
 //
 // Header rows of the exports are matched at offset 0 and need at least one
 // data line after them, so an empty import template is not flagged. Evidence
-// locations are the structural lines, never the credentials.
+// locations are the structural lines, never the credentials, so the export
+// rules are `unmaskable`: `riskgrep show` refuses a file they match.
 
 // ---- one-time-password seeds -------------------------------------------------
 // An `otpauth` URI with a base32 `secret` parameter (Key URI Format, as
@@ -53,6 +54,7 @@ rule lastpass_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?url,username,password,(totp,)?extra,name,grouping,fav\r?\n[^\r\n]/ nocase
   condition:
@@ -67,6 +69,7 @@ rule chrome_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?name,url,username,password(,note)?\r?\n[^\r\n]/ nocase
   condition:
@@ -80,6 +83,7 @@ rule apple_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?title,url,username,password,notes(,otpauth)?\r?\n[^\r\n]/ nocase
   condition:
@@ -93,6 +97,7 @@ rule bitwarden_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?(folder,favorite|collections),type,name,notes,fields,(reprompt,)?login_uri,login_username,login_password,login_totp\r?\n[^\r\n]/ nocase
   condition:
@@ -106,6 +111,7 @@ rule bitwarden_json_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /"encrypted"[ \t\r\n]*:[ \t\r\n]*false/
     $items = /"items"[ \t\r\n]*:[ \t\r\n]*\[/
@@ -115,14 +121,18 @@ rule bitwarden_json_export {
     $hdr in (0..200) and $items and $login and $pw
 }
 
-// source: 1Password export.data, the JSON member of a 1PUX export, once
-// unzipped:  https://support.1password.com/1pux-format/
-// (accounts, then vaults, then items whose loginFields carry a field with
-// the designation "password")
+// source: 1Password export.data, the JSON member of a 1PUX export (a zip with
+// export.attributes, export.data, and a files folder):
+//   https://support.1password.com/1pux-format/
+// (accounts, then vaults, then items). This rule is the documented layout
+// with a login field that has the designation "password", whatever the file
+// is called; its value is not checked, so a login saved without a password
+// counts too. The next rule covers the other places a password can be.
 rule onepassword_json_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /\{[ \t\r\n]*"accounts"[ \t\r\n]*:[ \t\r\n]*\[[ \t\r\n]*\{[ \t\r\n]*"attrs"/
     $vaults = /"vaults"[ \t\r\n]*:/
@@ -130,6 +140,49 @@ rule onepassword_json_export {
     $pw = /"designation"[ \t\r\n]*:[ \t\r\n]*"password"/
   condition:
     $hdr in (0..64) and $vaults and $login and $pw
+}
+
+// The same export with a password, or a one-time-password seed, anywhere else:
+// - a concealed value in a section field, or an entry of passwordHistory,
+//   both on that page;
+// - a login field of type "P" (the page's password type) with a value, in an
+//   export where no login field is designated as the password (one that is
+//   makes it the first rule's); value and type are matched within one field,
+//   so a brace, or more than 300 bytes, between them hides it;
+// - the value of a one-time-password section field, under the key `totp`: the
+//   page names the field type but not its key, so this is an assumption;
+// - a non-empty `password` member (the page does not say where an item of the
+//   Password kind keeps its value).
+// Also the `export.data` member of a `.1pux` archive with its JSON keys in any
+// order, login field included: the archive name and the member name together
+// identify it, neither alone.
+// No pattern of this rule is named `$hdr`, `$re`, or `$hit`, so it reports no
+// location, on purpose: `riskgrep show` masks what a rule locates, and
+// refuses a file with a match it cannot locate, which is better than a view
+// that prints the passwords.
+rule onepassword_export_values {
+  meta:
+    category = "secret"
+    weight = 95
+  strings:
+    $layout = /\{[ \t\r\n]*"accounts"[ \t\r\n]*:[ \t\r\n]*\[[ \t\r\n]*\{[ \t\r\n]*"attrs"/
+    $vaults = /"vaults"[ \t\r\n]*:/
+    $login = /"loginFields"[ \t\r\n]*:/
+    $pw = /"designation"[ \t\r\n]*:[ \t\r\n]*"password"/
+    $member = /"password"[ \t\r\n]*:[ \t\r\n]*"[^"]/
+    $concealed = /"concealed"[ \t\r\n]*:[ \t\r\n]*"[^"]/
+    $history = /"passwordHistory"[ \t\r\n]*:[ \t\r\n]*\[[ \t\r\n]*\{/
+    $totp = /"totp"[ \t\r\n]*:[ \t\r\n]*"[^"]/
+    $typed_after_value = /"value"[ \t\r\n]*:[ \t\r\n]*"([^"\\]|\\.)+"[^{}]{0,300}"fieldType"[ \t\r\n]*:[ \t\r\n]*"P"/
+    $typed_before_value = /"fieldType"[ \t\r\n]*:[ \t\r\n]*"P"[^{}]{0,300}"value"[ \t\r\n]*:[ \t\r\n]*"[^"]/
+  condition:
+    $vaults and (
+      ($layout in (0..64) and ($member or $concealed or $history or $totp or
+        (not $pw and ($typed_after_value or $typed_before_value)))) or
+      (path iendswith ".1pux!/export.data" and not $layout in (0..64) and
+        (($login and $pw) or $member or $concealed or $history or $totp or
+          $typed_after_value or $typed_before_value))
+    )
 }
 
 // ---- more plaintext password-manager exports -----------------------------------
@@ -148,6 +201,7 @@ rule onepassword_1pif_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /\*\*\*5642bee8-a5ff-11dc-8314-0800200c9a66\*\*\*/
     $pw_field = /"designation"[ \t]*:[ \t]*"password"/
@@ -166,6 +220,7 @@ rule firefox_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?"?url"?,"?username"?,"?password"?,"?httpRealm"?,"?formActionOrigin"?,"?guid"?,"?timeCreated"?,"?timeLastUsed"?,"?timePasswordChanged"?\r?\n[^\r\n]/
   condition:
@@ -182,6 +237,7 @@ rule keepass_xml_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /<KeePassFile[ \t\r\n>]/
     $pw = /<Key>Password<\/Key>[ \t\r\n]*<Value[^>]*>[^<]/
@@ -195,6 +251,7 @@ rule keepass_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?"?Account"?,"?Login Name"?,"?Password"?,"?Web Site"?,"?Comments"?\r?\n[^\r\n]/
   condition:
@@ -211,6 +268,7 @@ rule keepassxc_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?"?Group"?,"?Title"?,"?Username"?,"?Password"?,"?URL"?,"?Notes"?(,"?TOTP"?,"?Icon"?,"?Last Modified"?,"?Created"?)?\r?\n[^\r\n]/
   condition:
@@ -225,6 +283,7 @@ rule dashlane_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?username,username2,username3,title,password,note,url,category,otp(Secret|Url)\r?\n[^\r\n]/
   condition:
@@ -237,6 +296,7 @@ rule dashlane_json_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /"AUTHENTIFIANT"[ \t\r\n]*:[ \t\r\n]*\[/
     $pw = /"password"[ \t\r\n]*:[ \t\r\n]*"[^"]/
@@ -253,6 +313,7 @@ rule keeper_json_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /"records"[ \t\r\n]*:[ \t\r\n]*\[/
     $login = /"login"[ \t\r\n]*:[ \t\r\n]*"/
@@ -271,6 +332,7 @@ rule protonpass_csv_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?(type,)?name,url,(autofillUrls,)?email,username,password,note,totp,createTime,modifyTime,vault\r?\n[^\r\n]/
   condition:
@@ -285,6 +347,7 @@ rule protonpass_json_export {
   meta:
     category = "secret"
     weight = 95
+    unmaskable = true
   strings:
     $hdr = /"encrypted"[ \t\r\n]*:[ \t\r\n]*false/
     $vaults = /"vaults"[ \t\r\n]*:[ \t\r\n]*\{/
@@ -299,7 +362,9 @@ rule protonpass_json_export {
 // a "recovery codes" / "backup codes" heading in the first 512 bytes. The
 // `code_lines` post-processor counts the lines in one linear pass (shapes:
 // GitHub hex pairs, Google digit pairs, and ten-character alphanumeric codes
-// containing a digit, each optionally behind a list number or bullet). No YARA
+// containing a digit, each optionally behind a list number or bullet). A code
+// of another shape in the same list is not located, so both rules are
+// `unmaskable`. No YARA
 // pattern describes a code line: patterns without a literal to search for run
 // at every offset, which added about 28% to the instructions of a scan of
 // small text files (measured with `hyperfine -N --export-json` instruction
@@ -309,6 +374,7 @@ rule recovery_codes_named_file {
   meta:
     category = "secret"
     weight = 90
+    unmaskable = true
     family = "recovery_codes"
     family_cap = 90
     post = "code_lines"
@@ -321,6 +387,7 @@ rule recovery_codes_headed_file {
   meta:
     category = "secret"
     weight = 80
+    unmaskable = true
     family = "recovery_codes"
     family_cap = 90
     post = "code_lines"

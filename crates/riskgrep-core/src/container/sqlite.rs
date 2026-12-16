@@ -962,7 +962,7 @@ impl Extractor for Sqlite {
     }
 
     fn version(&self) -> u32 {
-        1
+        4
     }
 
     fn beside(&self, path: &Path) -> Vec<(&'static str, &'static str)> {

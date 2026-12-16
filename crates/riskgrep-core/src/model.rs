@@ -190,6 +190,13 @@ impl TargetReport {
             _ => None,
         }
     }
+
+    /// Whether time ran out for some of what [`TargetReport::unseen_part`]
+    /// names, so that a larger `limits.time_budget_ms` can have it read.
+    pub fn out_of_time(&self) -> bool {
+        self.unseen_part()
+            .is_some_and(|what| what.contains("limits.time_budget_ms") || what.contains("timeout"))
+    }
 }
 
 /// What a container's members held.
@@ -205,13 +212,16 @@ pub struct ContainerReport {
     /// Members read and scanned only in part: sampled, cut at a limit, or
     /// holding bytes their stream does not show.
     pub read_in_part: u64,
-    /// Members of formats that are not scanned (images, binary files of
-    /// unknown format).
+    /// Members that are not scanned: images and other binary formats, and
+    /// binary files of unknown format. The unknown ones make a container
+    /// `partial` when anything else in it was read, and are then listed.
     pub skipped: u64,
-    /// `skipped` by kind: an image's format (`png`, `jpeg`), `unknown` for a
-    /// binary of no format the scanner recognises, or `link_or_device` for
-    /// an entry with nothing to read. Each member counts once, at any
-    /// nesting level, so the counts add up to `skipped`; no member is named.
+    /// `skipped` by kind: the format of an image (`png`, `jpeg`) or another
+    /// recognised binary (`class`, `elf`), `unknown` for a binary of no format
+    /// the scanner recognises or whose structure does not account for all of
+    /// it, or `link_or_device` for an entry with nothing to read. Each member
+    /// counts once, at any nesting level, so the counts add up to `skipped`;
+    /// no member is named.
     /// Serialized only when not empty.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub skipped_kinds: BTreeMap<String, u64>,
@@ -232,6 +242,11 @@ pub struct ContainerReport {
     /// Members with evidence, then members not read whole, at most
     /// [`crate::container::LISTED_MAX`].
     pub listed: Vec<MemberReport>,
+    /// The archive is behind a text that is the target's own content, and the
+    /// lines of the text's findings are known, whatever is not read of the
+    /// archive: the text was read whole.
+    #[serde(skip)]
+    pub text_lines_known: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -360,5 +375,64 @@ mod escape_tests {
         );
         // Escaping twice changes nothing more.
         assert_eq!(escape_controls(&escape_controls("a\nb")), "a\\nb");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::container::{describe, Cause, Unread};
+    use crate::engine::UNCHECKED;
+    use crate::text_view::NOT_SCANNED;
+
+    fn out_of_time(not_read: &str) -> bool {
+        TargetReport {
+            target: "f".into(),
+            status: TargetStatus::Partial {
+                not_read: not_read.into(),
+            },
+            scores: BTreeMap::new(),
+            evidence: Vec::new(),
+            suppressed: 0,
+            text: true,
+            container: None,
+            read_failed: false,
+            path_allowlisted: false,
+        }
+        .out_of_time()
+    }
+
+    #[test]
+    fn only_a_part_left_for_lack_of_time_is_out_of_time() {
+        let unchecked = format!("{UNCHECKED} (limits.time_budget_ms)");
+        let view = format!("{NOT_SCANNED}: timeout");
+        let member = |cause, partly| {
+            let unread = Unread {
+                seq: 2,
+                last: 2,
+                path: None,
+                cause,
+                partly,
+            };
+            describe(&[unread], 0, &BTreeMap::new(), None)
+        };
+        for what in [
+            unchecked.clone(),
+            view.clone(),
+            member(Cause::Scan(unchecked), true),
+            member(Cause::Scan(view), true),
+            member(Cause::Scan("timeout".into()), false),
+            member(Cause::Limit("limits.time_budget_ms".into()), false),
+        ] {
+            assert!(out_of_time(&what), "{what}");
+        }
+        for what in [
+            "bytes 1048576..8388608 not read".to_string(),
+            format!("{NOT_SCANNED}: scan error"),
+            member(Cause::Encrypted, false),
+            member(Cause::Limit("limits.container_members".into()), false),
+        ] {
+            assert!(!out_of_time(&what), "{what}");
+        }
     }
 }

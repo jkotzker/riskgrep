@@ -269,7 +269,7 @@ impl Extractor for Gzip {
     }
 
     fn version(&self) -> u32 {
-        1
+        4
     }
 
     fn extract(

@@ -9,6 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 /// Writing an executable and starting a program exclude each other. A
 /// program started by another thread while an executable is open for
@@ -66,15 +67,52 @@ struct Out {
     code: Option<i32>,
 }
 
+/// A decision's word. A failed comparison prints the reason with it: an `ask`
+/// for a file that could not be scanned is another fault than one for a score.
+struct Word {
+    word: String,
+    reason: String,
+}
+
+impl From<&str> for Word {
+    fn from(word: &str) -> Word {
+        Word {
+            word: word.into(),
+            reason: String::new(),
+        }
+    }
+}
+
+impl PartialEq for Word {
+    fn eq(&self, other: &Word) -> bool {
+        self.word == other.word
+    }
+}
+
+impl PartialEq<&str> for Word {
+    fn eq(&self, word: &&str) -> bool {
+        self.word == *word
+    }
+}
+
+impl std::fmt::Debug for Word {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}, with the reason {:?}", self.word, self.reason)
+    }
+}
+
 impl Out {
-    fn decision(&self) -> (String, String) {
+    fn decision(&self) -> (Word, String) {
         let v: Value = serde_json::from_str(&self.stdout).expect("stdout is JSON");
         let h = &v["hookSpecificOutput"];
         assert_eq!(h["hookEventName"], "PreToolUse");
-        (
-            h["permissionDecision"].as_str().unwrap().to_string(),
-            h["permissionDecisionReason"].as_str().unwrap().to_string(),
-        )
+        let text = |k: &str| h[k].as_str().unwrap().to_string();
+        let reason = text("permissionDecisionReason");
+        let word = Word {
+            word: text("permissionDecision"),
+            reason: reason.clone(),
+        };
+        (word, reason)
     }
 
     fn silent(&self) {
@@ -125,10 +163,7 @@ fn copy_tree(from: &Path, to: &Path) {
 fn warm_home() -> &'static Path {
     static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     HOME.get_or_init(|| {
-        let e = Env {
-            home: tempfile::tempdir().unwrap(),
-            work: tempfile::tempdir().unwrap(),
-        };
+        let e = Env::cold();
         e.user_config("[claude_code]\ntime_budget_ms = 600000\n");
         let f = e.write("warm.txt", b"warm\n");
         let out = e.run("Read", json!({ "file_path": f }));
@@ -139,11 +174,16 @@ fn warm_home() -> &'static Path {
 }
 
 impl Env {
-    fn new() -> Env {
-        let e = Env {
+    /// Without any cache, as after an install.
+    fn cold() -> Env {
+        Env {
             home: tempfile::tempdir().unwrap(),
             work: tempfile::tempdir().unwrap(),
-        };
+        }
+    }
+
+    fn new() -> Env {
+        let e = Env::cold();
         for sub in CACHE_SUBDIRS {
             let from = warm_home().join(sub);
             if from.is_dir() {
@@ -168,6 +208,15 @@ impl Env {
         let d = self.home.path().join(".config/riskgrep");
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("config.toml"), toml).unwrap();
+    }
+
+    /// The evidence cache, after a first call.
+    fn evidence_db(&self) -> PathBuf {
+        CACHE_SUBDIRS
+            .map(|d| self.home.path().join(d).join("evidence.sqlite"))
+            .into_iter()
+            .find(|p| p.exists())
+            .expect("a cache")
     }
 
     fn git_init(&self) {
@@ -219,14 +268,14 @@ impl Env {
         self.run_with(lone_hook(), tool, tool_input)
     }
 
-    /// A hook time budget that a loaded machine will not use up, for tests
-    /// that need a view to finish.
+    /// Time budgets, for the call and for each file, that a loaded machine
+    /// will not use up, for tests that need a view or a PDF to finish.
     fn long_budget(&self) {
         let cfg = self.home.path().join(".config/riskgrep");
         fs::create_dir_all(&cfg).unwrap();
         fs::write(
             cfg.join("config.toml"),
-            "[claude_code]\ntime_budget_ms = 60000\n",
+            "[limits]\ntime_budget_ms = 60000\n[claude_code]\ntime_budget_ms = 60000\n",
         )
         .unwrap();
     }
@@ -342,6 +391,20 @@ fn read_env_secret_denied() {
 }
 
 #[test]
+fn read_1password_export_denied() {
+    let e = Env::new();
+    let export = synth::zip(&[(
+        "export.data",
+        synth::credential_file("onepassword_json_concealed", 1),
+    )]);
+    let f = e.write("account.1pux", &export);
+    let (d, reason) = e.run("Read", json!({ "file_path": f })).decision();
+    assert_eq!(d, "deny");
+    assert!(reason.contains("scored secret 95.0"), "{reason}");
+    assert!(reason.contains("export.data"), "{reason}");
+}
+
+#[test]
 fn read_generic_secret_asks() {
     // The generic rule scores 80: the default secret `ask` threshold.
     let e = Env::new();
@@ -375,7 +438,7 @@ fn aws_line(seed: u64) -> String {
 
 /// The decision for a `Read` of `f` with optional `offset` and `limit`:
 /// `"none"` when the hook prints nothing.
-fn read_decision(e: &Env, f: &Path, offset: Option<u64>, limit: Option<u64>) -> (String, String) {
+fn read_decision(e: &Env, f: &Path, offset: Option<u64>, limit: Option<u64>) -> (Word, String) {
     let mut input = json!({ "file_path": f });
     if let Some(o) = offset {
         input["offset"] = json!(o);
@@ -672,16 +735,16 @@ fn cached_runs_decide_as_uncached_runs() {
         (&der, Some(5), Some(1)),
         (&der, None, None),
     ];
-    let first: Vec<(String, String)> = calls
+    let first: Vec<(Word, String)> = calls
         .iter()
         .map(|(f, o, l)| read_decision(&e, f, *o, *l))
         .collect();
-    let second: Vec<(String, String)> = calls
+    let second: Vec<(Word, String)> = calls
         .iter()
         .map(|(f, o, l)| read_decision(&e, f, *o, *l))
         .collect();
     assert_eq!(first, second);
-    let kinds: Vec<&str> = first.iter().map(|d| d.0.as_str()).collect();
+    let kinds: Vec<&str> = first.iter().map(|d| d.0.word.as_str()).collect();
     assert_eq!(kinds, ["deny", "none", "deny", "ask", "ask"]);
 }
 
@@ -700,6 +763,110 @@ fn notebook_read_uses_notebook_path() {
         .run("NotebookRead", json!({ "notebook_path": f }))
         .decision();
     assert_eq!(d, "deny");
+}
+
+/// Another process holds the cache: to write to it, and alone, as when it
+/// closes the cache.
+const HOLDS: [&str; 2] = [
+    "BEGIN IMMEDIATE",
+    "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE held(a)",
+];
+
+/// The cache is held for longer than the whole time budget.
+#[test]
+fn a_held_cache_changes_no_decision() {
+    let e = Env::new();
+    let clean = e.write("clean.txt", b"nothing here\n");
+    let read = |f: &Path| e.run("Read", json!({ "file_path": f }));
+    assert_eq!(read(&clean).stdout, "");
+    let db = e.evidence_db();
+    for (n, hold) in HOLDS.into_iter().enumerate() {
+        let other = rusqlite::Connection::open(&db).unwrap();
+        other.execute_batch(hold).unwrap();
+        let f = e.write(&format!("{n}.env"), aws_file().as_bytes());
+        assert_eq!(read(&f).decision().0, "deny", "{hold}");
+        let f = e.write(&format!("{n}.txt"), format!("clean {n}\n").as_bytes());
+        assert_eq!(read(&f).stdout, "", "{hold}");
+    }
+}
+
+/// Nor does it take the rest of the budget. Waiting for the cache for as long
+/// as any other scan does would take 2 s.
+#[test]
+fn a_held_cache_costs_a_share_of_the_budget() {
+    let e = Env::new();
+    e.user_config("[claude_code]\ntime_budget_ms = 4000\n");
+    let read = |name: String| {
+        let f = e.write(&name, format!("{name}\n").as_bytes());
+        let start = Instant::now();
+        let out = e.run("Read", json!({ "file_path": f }));
+        assert_eq!(out.stdout, "");
+        start.elapsed()
+    };
+    read("first".into());
+    let db = e.evidence_db();
+    for hold in HOLDS {
+        let other = rusqlite::Connection::open(&db).unwrap();
+        other.execute_batch(hold).unwrap();
+        // The fastest of some calls, for a busy machine.
+        let fast =
+            (0..10).any(|i| read(format!("{i}{}", hold.len())) < Duration::from_millis(1500));
+        assert!(fast, "{hold}");
+    }
+}
+
+/// The first call compiles the rules and has more to scan than fits its budget.
+/// The rules are stored all the same, so the calls after it have time to scan.
+#[test]
+fn a_first_call_that_runs_out_of_time_leaves_the_rules() {
+    let e = Env::cold();
+    e.user_config("[claude_code]\ntime_budget_ms = 600000\n");
+    let f = e.write("clean.txt", b"nothing here\n");
+    let start = Instant::now();
+    e.run("Read", json!({ "file_path": f })).silent();
+    let compiling = start.elapsed().as_millis();
+
+    // Rows as in a list of checksums: far more than any budget here.
+    let mut x = 1u64;
+    let mut rows = String::new();
+    while rows.len() < 1 << 20 {
+        for _ in 0..4 {
+            x = x
+                .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                .wrapping_add(0x1405_7b7e);
+            rows += &format!("{x:016x}");
+        }
+        rows += "  d/file.bin\n";
+    }
+    for on_error in ["ask", "allow"] {
+        let e = Env::cold();
+        for i in 0..40 {
+            e.write(&format!("d/{i}.txt"), format!("{i}\n{rows}").as_bytes());
+        }
+        let budget = |ms| {
+            let set = format!("on_error = \"{on_error}\"\ntime_budget_ms = {ms}\n");
+            e.user_config(&format!("[claude_code]\n{set}"));
+        };
+        budget(3 * compiling);
+        let d = e.dir().join("d");
+        let out = e.run("Grep", json!({ "pattern": "x", "path": d }));
+        if on_error == "ask" {
+            assert_eq!(out.decision().1, "RiskGrep: scan exceeded time budget");
+        } else {
+            out.silent();
+        }
+
+        // Too short to compile the rules again. One of some calls must fit,
+        // for a busy machine.
+        budget(compiling / 2);
+        let denied = (0..10).any(|i| {
+            let f = e.write(&format!("{i}.env"), aws_file().as_bytes());
+            e.run("Read", json!({ "file_path": f }))
+                .stdout
+                .contains("\"deny\"")
+        });
+        assert!(denied, "{on_error}: the rules are not stored");
+    }
 }
 
 #[test]
@@ -1154,6 +1321,34 @@ fn a_file_flagged_only_by_its_name_is_not_offered_the_masked_view() {
 }
 
 #[test]
+fn a_password_export_is_not_offered_the_masked_view() {
+    let e = Env::new();
+    // A view that runs out of time is not offered either.
+    e.long_budget();
+    let tools = tempfile::tempdir().unwrap();
+    let (hook, _) = hook_beside_riskgrep(tools.path());
+    let offered = |name: &str, text: &[u8]| {
+        let f = e.write(name, text);
+        let (d, reason) = e
+            .run_with(&hook, "Read", json!({ "file_path": f }))
+            .decision();
+        assert_eq!(d, "deny", "{reason}");
+        reason.contains("with every match masked")
+    };
+    assert!(offered("config.env", aws_file().as_bytes()));
+    // A named group of credentials beside the key.
+    let value: String = (0..20u8)
+        .map(|i| format!("{}{}", char::from(b'k' + i % 7), i * 7 % 10))
+        .collect();
+    let group = format!("{}credentials:\n  a: {value}\n", aws_file());
+    assert!(!offered("group.yaml", group.as_bytes()));
+    assert!(!offered(
+        "vault.csv",
+        &synth::credential_file("lastpass_csv", 1)
+    ));
+}
+
+#[test]
 fn a_masked_view_that_would_refuse_is_not_offered() {
     // Flagged in its content, but over the limit of `riskgrep show`.
     let e = Env::new();
@@ -1520,10 +1715,9 @@ fn mcp_on_unresolved_is_separate_from_the_shell_setting() {
     let reason = format!("RiskGrep: could not determine the files {tool} reads");
     // `mcp.on_unresolved` asks about MCP tools only.
     e.user_config("[mcp]\non_unresolved = \"ask\"\n");
-    assert_eq!(
-        e.run(tool, json!({ "path": f })).decision(),
-        ("ask".to_string(), reason.clone())
-    );
+    let (d, why) = e.run(tool, json!({ "path": f })).decision();
+    assert_eq!(d, "ask");
+    assert_eq!(why, reason);
     e.run("Bash", json!({ "command": UNRESOLVED_CMD })).silent();
     // The shell setting alone still covers MCP tools, as before.
     e.user_config("[claude_code]\non_unresolved = \"ask\"\n");
@@ -1541,10 +1735,9 @@ fn mcp_on_unresolved_is_separate_from_the_shell_setting() {
     e.user_config(
         "[mcp]\non_unresolved = \"ask\"\n\n[claude_code.mcp]\non_unresolved = \"deny\"\n",
     );
-    assert_eq!(
-        e.run(tool, json!({ "path": f })).decision(),
-        ("deny".to_string(), reason)
-    );
+    let (d, why) = e.run(tool, json!({ "path": f })).decision();
+    assert_eq!(d, "deny");
+    assert_eq!(why, reason);
     e.user_config(
         "[mcp]\non_unresolved = \"ask\"\n\n[claude_code.mcp]\non_unresolved = \"allow\"\n",
     );
@@ -1562,12 +1755,11 @@ fn mcp_server_entry_decision_covers_its_unmapped_tools() {
          [mcp.servers.notes.tools.\"*\"]\ndecision = \"deny\"\n",
     );
     let tool = "mcp__desktop-commander__start_process";
+    let (d, why) = e.run(tool, json!({ "command": "ls" })).decision();
+    assert_eq!(d, "ask");
     assert_eq!(
-        e.run(tool, json!({ "command": "ls" })).decision(),
-        (
-            "ask".to_string(),
-            format!("RiskGrep: the MCP configuration asks before {tool}")
-        )
+        why,
+        format!("RiskGrep: the MCP configuration asks before {tool}")
     );
     // The server's built-in and own entries still apply.
     e.run(
@@ -1590,12 +1782,11 @@ fn mcp_server_entry_decision_covers_its_unmapped_tools() {
         json!({ "command": "ls" }),
     )
     .silent();
+    let (d, why) = e.run("mcp__notes__open", json!({})).decision();
+    assert_eq!(d, "deny");
     assert_eq!(
-        e.run("mcp__notes__open", json!({})).decision(),
-        (
-            "deny".to_string(),
-            "RiskGrep: the MCP configuration denies mcp__notes__open".to_string()
-        )
+        why,
+        "RiskGrep: the MCP configuration denies mcp__notes__open"
     );
 }
 
@@ -1953,6 +2144,23 @@ fn read_range_in_a_utf16_file() {
 }
 
 #[test]
+fn read_range_in_a_file_with_an_invisible_character_in_a_key() {
+    // Only the normalized view shows the key; its line is the file's.
+    let e = Env::new();
+    let line = aws_line(18);
+    let at = line.find("AKIA").unwrap() + 10;
+    let line = format!("{}\u{ad}{}", &line[..at], &line[at..]);
+    let text = numbered(30, &[(3, "a \u{2014} b\u{200b}".into()), (10, line)]);
+    let f = e.write("notes.txt", text.as_bytes());
+    let (d, reason) = read_decision(&e, &f, None, None);
+    assert_eq!(d, "deny");
+    assert!(reason.contains(") on line 10."), "{reason}");
+    assert_eq!(read_decision(&e, &f, Some(1), Some(8)).0, "none");
+    assert_eq!(read_decision(&e, &f, Some(1), Some(9)).0, "deny");
+    assert_eq!(read_decision(&e, &f, Some(12), None).0, "none");
+}
+
+#[test]
 fn no_partial_read_for_utf16_be_text() {
     // Claude Code reads UTF-16 BE as bytes and splits lines at 0x0A bytes,
     // which a code unit other than LF can hold, so its lines are not used.
@@ -2019,6 +2227,50 @@ fn a_file_read_in_part_follows_on_partial() {
         e.user_config(&part_config("on_error = \"allow\"\n"));
         assert_eq!(read_decision(&e, &f, None, None).0, "none", "{}", p.kind);
     }
+}
+
+/// The lines of a text read whole are known whatever is not read of the
+/// archive behind it, which `on_partial` decides. A finding in the archive, or
+/// in a text not read whole, gets no allowance.
+#[test]
+fn an_archive_read_in_part_leaves_the_lines_of_the_text_known() {
+    let e = Env::new();
+    let text = numbered(1200, &[(600, aws_line(71))]);
+    let file = |first: (&str, Vec<u8>)| {
+        let unknown = ("x.bin", b"\0\x01\x02".repeat(9));
+        [text.as_bytes(), &synth::zip(&[first, unknown])].concat()
+    };
+    let f = e.write("a.run", &file(("a.txt", b"a plain line\n".to_vec())));
+    let budget = "[claude_code]\ntime_budget_ms = 600000\n";
+    let allow = format!("{budget}on_partial = \"allow\"\n");
+    let d = |f: &Path, o, l| read_decision(&e, f, o, l);
+
+    e.user_config(budget);
+    let (far, reason) = d(&f, Some(1), Some(20));
+    assert_eq!(far, "ask", "{reason}");
+    assert!(reason.contains("member 2"), "{reason}");
+    assert!(!reason.contains(" scored "), "{reason}");
+    let (near, reason) = d(&f, Some(590), Some(20));
+    assert_eq!(near, "deny");
+    assert!(reason.contains(" on line 600."), "{reason}");
+    assert_eq!(d(&f, None, None).0, "deny");
+
+    e.user_config(&allow);
+    assert_eq!(d(&f, Some(1), Some(20)).0, "none");
+    assert_eq!(d(&f, Some(590), Some(20)).0, "deny");
+    assert_eq!(d(&f, None, None).0, "deny");
+
+    let g = e.write("b.run", &file(("a.ini", aws_line(72).into_bytes())));
+    assert_eq!(d(&g, Some(1), Some(20)).0, "deny", "in the archive");
+
+    // Read at both ends, the last of which holds the line.
+    e.user_config(&format!(
+        "[limits]\ntext_max = 4096\nsample = 1024\n{allow}"
+    ));
+    let text = numbered(1200, &[(2, aws_line(73))]);
+    let archive = synth::zip(&[("x.bin", b"\0\x01\x02".repeat(9))]);
+    let h = e.write("c.run", &[text.as_bytes(), &archive].concat());
+    assert_eq!(d(&h, Some(500), Some(20)).0, "deny", "sampled");
 }
 
 #[test]
@@ -2088,7 +2340,7 @@ fn an_archive_of_only_unknown_binaries_follows_on_skipped() {
     e.user_config("[claude_code]\non_skipped = \"ask\"\n");
     let (d, reason) = read_decision(&e, &f, None, None);
     assert_eq!(d, "ask", "{reason}");
-    assert!(reason.contains("unknown format"), "{reason}");
+    assert!(reason.contains("another binary file"), "{reason}");
 }
 
 /// A file name with control characters is written escaped in the decision
@@ -2172,5 +2424,162 @@ fn claude_code_path_allowlist_overrides_the_top_level_setting() {
         } else {
             out.silent();
         }
+    }
+}
+
+/// A copy of the hook whose PDF reader is the shell script `script`.
+fn hook_with_reader(script: &str) -> (tempfile::TempDir, PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    let hook = d.path().join("riskgrep-claude");
+    copy_exe(hook_exe(), &hook);
+    write_exe(
+        &d.path().join("riskgrep-claude-pdf-reader"),
+        &format!("#!/bin/sh\n{script}\n"),
+    );
+    (d, hook)
+}
+
+#[test]
+fn a_secret_in_a_pdf_is_denied_and_names_its_page() {
+    let e = Env::new();
+    e.long_budget();
+    let f = e.write("report.pdf", &synth::pdf(&["Cover", &aws_file()]));
+    let (d, reason) = e
+        .run_with(hook_exe(), "Read", json!({ "file_path": f }))
+        .decision();
+    assert_eq!(d, "deny", "{reason}");
+    assert!(reason.contains("scored secret 95.0"), "{reason}");
+    assert!(reason.contains("report.pdf!/page/2"), "{reason}");
+    let clean = e.write("clean.pdf", &synth::pdf(&["Cover", "Nothing here"]));
+    e.run_with(hook_exe(), "Read", json!({ "file_path": clean }))
+        .silent();
+}
+
+#[test]
+fn slow_pdfs_leave_time_for_the_files_after_them() {
+    let (_d, hook) = hook_with_reader("exec sleep 60");
+    for on_error in ["ask", "allow"] {
+        let e = Env::new();
+        // Each PDF alone may take longer than the whole call.
+        e.user_config(&format!(
+            "[limits]\ntime_budget_ms = 60000\n[claude_code]\ntime_budget_ms = 8000\non_error = \"{on_error}\"\n"
+        ));
+        let mut command = "cat".to_string();
+        for i in 1..=12 {
+            let page = format!("Cover {i}");
+            e.write(&format!("{i}.pdf"), &synth::pdf(&[&page]));
+            command.push_str(&format!(" {i}.pdf"));
+        }
+        e.write("b.txt", aws_file().as_bytes());
+        command.push_str(" b.txt");
+        let (d, reason) = e
+            .run_with(&hook, "Bash", json!({ "command": command }))
+            .decision();
+        assert_eq!(d, "deny", "{on_error}: {reason}");
+        assert!(reason.contains("b.txt scored secret"), "{reason}");
+    }
+}
+
+#[test]
+fn pdfs_are_read_whatever_is_slow_beside_them() {
+    // Not counted in the reader's time: loading it from a busy disk.
+    let reader = env!("CARGO_BIN_EXE_riskgrep-claude-pdf-reader");
+    output(&mut Command::new(reader));
+    let e = Env::new();
+    // The reader has 4 s for a document, not the default's one.
+    e.user_config("[limits]\ntime_budget_ms = 8000\n[claude_code]\ntime_budget_ms = 30000\n");
+    e.write("slow.pdf", &synth::pdf_endless("Cover"));
+    e.write("notes.txt", b"nothing here\n");
+    e.write("key.pdf", &synth::pdf(&["Cover", &aws_file()]));
+    for files in [
+        "key.pdf notes.txt",
+        "key.pdf slow.pdf notes.txt",
+        "slow.pdf notes.txt key.pdf",
+    ] {
+        let command = json!({ "command": format!("cat {files}") });
+        let (d, reason) = e.run_with(hook_exe(), "Bash", command).decision();
+        assert_eq!(d, "deny", "{files}: {reason}");
+        assert!(reason.contains("key.pdf!/page/2"), "{files}: {reason}");
+    }
+}
+
+#[test]
+fn a_pdf_behind_other_data_is_read_and_text_is_not_held_up_by_it() {
+    let reader = env!("CARGO_BIN_EXE_riskgrep-claude-pdf-reader");
+    output(&mut Command::new(reader));
+    let e = Env::new();
+    // The reader has 4 s for a document, not the default's one.
+    e.user_config("[limits]\ntime_budget_ms = 8000\n[claude_code]\ntime_budget_ms = 30000\n");
+    let pdf = synth::pdf(&["Cover", &aws_file()]);
+    let f = e.write("report.pdf", &[&b"stray line\n"[..], &pdf].concat());
+    let (d, reason) = e
+        .run_with(hook_exe(), "Read", json!({ "file_path": f }))
+        .decision();
+    assert_eq!(d, "deny", "{reason}");
+    assert!(reason.contains("report.pdf!/page/2"), "{reason}");
+
+    // Nor does one lose what an archive at its end gives.
+    let zip = synth::zip(&[("in.txt", aws_file().into_bytes())]);
+    for ahead in [&b"stray line\n"[..], &[b'a'; 8500]] {
+        let doc = [b"%PDF-1.4 ", ahead, &synth::pdf(&["Cover"]), &zip].concat();
+        let f = e.write("both.pdf", &[b"\n", &doc[..]].concat());
+        let (d, reason) = e
+            .run_with(hook_exe(), "Read", json!({ "file_path": f }))
+            .decision();
+        assert_eq!(d, "deny", "{reason}");
+        assert!(reason.contains("both.pdf!/in.txt"), "{reason}");
+    }
+
+    // A file of another name starts no reader, and a secret in one that cannot
+    // be read still decides.
+    let (_d, hook) = hook_with_reader("sleep 60");
+    let e = Env::new();
+    e.user_config("path_allowlist = false\n[claude_code]\ntime_budget_ms = 8000\n");
+    let source = "PDF = '%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj'\n";
+    let clean = e.write("clean.py", source.as_bytes());
+    let start = std::time::Instant::now();
+    let out = e.run_with(&hook, "Read", json!({ "file_path": clean }));
+    assert_eq!(out.stdout, "");
+    assert!(start.elapsed().as_secs() < 4);
+    let key = e.write("key.pdf", format!("{source}{}", aws_file()).as_bytes());
+    let (d, reason) = e
+        .run_with(&hook, "Read", json!({ "file_path": key }))
+        .decision();
+    assert_eq!(d, "deny", "{reason}");
+}
+
+#[test]
+fn a_pdf_reader_that_fails_concerns_only_its_document() {
+    // The reader has half of `limits.time_budget_ms`, one second by default.
+    // A crash can take longer than that on a busy machine, so only the case
+    // that must run out of time keeps the default.
+    for (script, why, limits) in [
+        (
+            "kill -SEGV $$",
+            "pdf reader crashed",
+            "[limits]\ntime_budget_ms = 60000\n",
+        ),
+        ("sleep 60", "pdf reader ran out of time", ""),
+    ] {
+        let (_d, hook) = hook_with_reader(script);
+        let e = Env::new();
+        let config = format!("{limits}[claude_code]\ntime_budget_ms = 10000\n");
+        e.user_config(&config);
+        let pdf = e.write("a.pdf", &synth::pdf(&["Cover"]));
+        let start = std::time::Instant::now();
+        let (d, reason) = e
+            .run_with(&hook, "Read", json!({ "file_path": pdf }))
+            .decision();
+        assert_eq!(d, "ask", "{script}: {reason}");
+        assert!(reason.contains(why), "{script}: {reason}");
+        assert!(start.elapsed().as_secs() < 10, "{script}");
+        // With failures allowed, the other file still decides.
+        e.user_config(&format!("{config}on_error = \"allow\"\n"));
+        e.write("b.txt", aws_file().as_bytes());
+        let (d, reason) = e
+            .run_with(&hook, "Bash", json!({ "command": "cat a.pdf b.txt" }))
+            .decision();
+        assert_eq!(d, "deny", "{script}: {reason}");
+        assert!(reason.contains("b.txt scored secret"), "{script}: {reason}");
     }
 }

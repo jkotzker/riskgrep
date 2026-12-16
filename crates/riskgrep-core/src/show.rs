@@ -9,12 +9,16 @@
 //! line feeds after its marker, so line numbers stay aligned with the file.
 //! The masked text is then scanned again, and a match found outside the
 //! markers is masked too, for at most [`ROUNDS`] rounds. The view is
-//! returned only once a rescan finds nothing outside a marker.
+//! returned only once a rescan finds nothing outside a marker. Text with an
+//! archive behind it is shown up to where the archive starts, with a line that
+//! says how many bytes are left out.
 //!
 //! Everything that prevents that guarantee is a [`Refusal`]: the file is
 //! larger than `[show] max_bytes`, a scan errors, times out, or reads only
-//! part of the content, or a rule matched the content without a location
-//! (path rules, which describe the file's name, are not content). A text
+//! part of the content, a step panics, a rule matched the content without a location
+//! (path rules, which describe the file's name, are not content), or a rule
+//! marked `unmaskable` matched, one whose locations do not cover its secrets
+//! (a password export located by its header row). A text
 //! file no rule matched in its content is refused too: there is nothing to
 //! mask, and the command is not a way to read ordinary files. A refusal
 //! carries a reason and never file content. Formats read by structure
@@ -27,7 +31,7 @@
 use crate::classify::{FileClass, Known, Limits};
 use crate::config::{Config, ShowConfig};
 use crate::model::{round1, Evidence, ShapeFacts, TargetReport, TargetStatus};
-use crate::scanner::RiskGrep;
+use crate::scanner::{announce, contained, RiskGrep, Stage, AFTER_READ, PANICKED};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -72,7 +76,7 @@ pub enum Shown {
         /// Markers in the whole view (not only in the selected lines).
         masks: usize,
         /// Lines in the whole view (a last line without a line feed
-        /// counts), the file's own line count.
+        /// counts), the file's own line count as far as the view goes.
         lines: u64,
     },
     /// A structural summary of a file that is not text, one fact per line.
@@ -410,18 +414,40 @@ pub fn show_file(
         return Err(too_large());
     }
     drop(file);
+    contained(|| show_read(cfg, path, &real, bytes, opts, cache_dir))
+        .unwrap_or_else(|| refuse_other(format!("could not scan ({PANICKED})")))
+}
+
+/// [`show_file`] for `bytes`, the content read from `real`. Nothing of it is
+/// returned unless every step ends, so a panic in one is a refusal.
+fn show_read(
+    cfg: &ShowConfig,
+    path: &Path,
+    real: &Path,
+    bytes: Vec<u8>,
+    opts: &ShowOptions,
+    cache_dir: Option<PathBuf>,
+) -> Result<Shown, Refusal> {
     let name = real
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    if let Some(hook) = AFTER_READ.get() {
+        hook(real);
+    }
     let head = &bytes[..bytes.len().min(Limits::default().sniff)];
-    let class = crate::classify::settle_npz(
-        crate::scanner::classify(&name, head, bytes.len() as u64),
-        bytes.as_slice(),
-        bytes.len() as u64,
-        &Limits::default(),
-    );
-    let text = matches!(class, FileClass::Text | FileClass::EncodedText(_));
+    let mut class = crate::scanner::classify(&name, head, bytes.len() as u64);
+    let named = (&*name, head);
+    // Text is shown as text, whatever archive it ends with, unless the scan
+    // reads it as a document too: what the masked text prints may hold a secret
+    // that only a page's text shows.
+    let text =
+        class.is_any_text() && crate::classify::late_pdf(&name, head, class.clone()).is_any_text();
+    if !text {
+        let size = bytes.len() as u64;
+        let limits = Limits::default();
+        class = crate::classify::settle_named(named, class, bytes.as_slice(), size, &limits);
+    }
     // A format read from disk by structure keeps the size cap as its text
     // limit, should the file grow before that read.
     let text_max = if text { u64::MAX } else { cfg.max_bytes };
@@ -432,7 +458,7 @@ pub fn show_file(
         masked(
             &mut rg,
             &target,
-            &real,
+            real,
             &bytes,
             &class,
             opts,
@@ -446,7 +472,7 @@ pub fn show_file(
                 f();
             }
         });
-        summary(&mut rg, &real, &class)
+        summary(&mut rg, real, &class)
     }
 }
 
@@ -494,6 +520,13 @@ fn spans_of(
     path_rules: &HashSet<String>,
     len: usize,
 ) -> Result<Vec<Span>, Refusal> {
+    if let Some(e) = evidence.iter().find(|e| rg.unmaskable(&e.rule)) {
+        return refuse(format!(
+            "rule {} matched this file but cannot locate everything sensitive in it, so a \
+             masked view could print some; open the file in your own editor if you need it",
+            e.rule
+        ));
+    }
     let mut spans = Vec::new();
     for e in evidence {
         if !e.shape.is_empty() {
@@ -541,12 +574,24 @@ fn masked(
         return refuse_other(status_reason(t));
     }
     let path_rules = path_rules(rg, real)?;
-    let spans = spans_of(rg, &t.evidence, &path_rules, bytes.len())?;
-    if spans.is_empty() {
-        return refuse(
-            "no rule matched the content, so there is nothing to mask; read the file directly",
-        );
+    let mut spans = spans_of(rg, &t.evidence, &path_rules, bytes.len())?;
+    // Where an archive starts, the text ends: what masks its stored bytes
+    // leaves a compressed member whole.
+    let end = crate::classify::archive_start(bytes).unwrap_or(bytes.len());
+    let left_out = bytes.len() - end;
+    let bytes = &bytes[..end];
+    spans.retain(|s| s.start < end);
+    for s in &mut spans {
+        s.end = s.end.min(end);
     }
+    if spans.is_empty() {
+        return refuse(if left_out == 0 {
+            "no rule matched the content, so there is nothing to mask; read the file directly"
+        } else {
+            "no rule matched the text ahead of the archive in the file, so there is nothing to mask"
+        });
+    }
+    announce(Stage::Mask, target);
     let mut pieces = match class {
         FileClass::EncodedText(e) => {
             let bom = usize::from(e.bom).min(bytes.len());
@@ -588,10 +633,16 @@ fn masked(
             let masks = marks.len();
             let lines =
                 newlines(&text) as u64 + u64::from(!text.is_empty() && !text.ends_with(b"\n"));
-            let text = match opts.lines {
+            let mut text = match opts.lines {
                 Some((a, b)) => select_lines(&text, a, b).to_vec(),
                 None => text,
             };
+            if left_out > 0 && opts.lines.is_none_or(|(a, b)| a <= lines && lines <= b) {
+                if !text.is_empty() && !text.ends_with(b"\n") {
+                    text.push(b'\n');
+                }
+                text.extend(format!("<{left_out} bytes of an archive left out>\n").bytes());
+            }
             return Ok(Shown::Masked { text, masks, lines });
         }
         pieces = remask(&pieces, outside, opts.marker);

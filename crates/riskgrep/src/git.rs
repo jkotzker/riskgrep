@@ -370,6 +370,7 @@ fn pre_commit(a: PreCommitArgs) -> Result<i32, CliError> {
     let cfg = config::load(Mode::Git, Some(&root), Overrides::default())?;
     let git_cfg = cfg.git.clone();
     let full_files = a.full_files || git_cfg.full_files;
+    let time_budget = cfg.limits.time_budget.as_millis();
 
     let staged = staged_files(&root)?;
     if staged.is_empty() {
@@ -391,6 +392,7 @@ fn pre_commit(a: PreCommitArgs) -> Result<i32, CliError> {
     let mut messages: Vec<String> = Vec::new();
     let mut offended = false;
     let mut read_in_part = false;
+    let mut out_of_time = false;
 
     let result = (|| -> Result<(), CliError> {
         for (f, only) in staged.iter().zip(&ranges) {
@@ -450,6 +452,7 @@ fn pre_commit(a: PreCommitArgs) -> Result<i32, CliError> {
                     };
                     messages.push(unscanned_line(&shown, status, not_read));
                     read_in_part = true;
+                    out_of_time |= t.out_of_time();
                 }
             }
             let lines = offences(&shown, &t, &git_cfg);
@@ -478,10 +481,17 @@ fn pre_commit(a: PreCommitArgs) -> Result<i32, CliError> {
             "To ignore a path: add it to [ignore] in .riskgrep.toml"
         )?;
     }
+    // First, since it loses no finding.
+    if out_of_time {
+        writeln!(
+            err,
+            "To have a target that ran out of time checked whole: raise time_budget_ms (now {time_budget}) under [limits] in .riskgrep.toml"
+        )?;
+    }
     if read_in_part {
         writeln!(
             err,
-            "To accept every target read in part: set on_partial = \"allow\" under [git] in .riskgrep.toml"
+            "To accept every target read in part, although findings can then be missed: set on_partial = \"allow\" under [git] in .riskgrep.toml"
         )?;
     }
     Ok(EXIT_THRESHOLD)

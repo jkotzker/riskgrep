@@ -272,6 +272,7 @@ fn meta(weight: f64) -> RuleMeta {
         line_complete: false,
         low_entropy: false,
         path_allowlist: false,
+        unmaskable: false,
     }
 }
 

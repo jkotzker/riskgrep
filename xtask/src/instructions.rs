@@ -1,8 +1,8 @@
 //! `cargo xtask instructions`: instruction counts of the benchmark cases.
 //!
-//! Runs every case of `cargo xtask bench` (the same fixtures, isolated HOME,
-//! and warm rules bundle) under an instruction counter, and compares the
-//! smallest count of each case with
+//! Runs every case of `cargo xtask bench` but [`bench::NOT_COUNTED`] (the same
+//! fixtures, isolated HOME, and warm rules bundle) under an instruction
+//! counter, and compares the smallest count of each case with
 //! `bench/instructions-<os>-<arch>-<counter>.json`. Instruction counts depend
 //! far less on what else the machine is doing than wall-clock time does, so
 //! this answers "did this change make it slower?"; whether it is fast enough
@@ -304,25 +304,14 @@ fn auto_counter(scratch: &Path) -> Result<Counter, String> {
     Err("no instruction counter: install valgrind, or perf with a hardware counter and kernel.perf_event_paranoid at most 2, or name one with --counter".into())
 }
 
-/// Runs `case` once, counted when `counter` is set.
-fn run_case(
-    p: &Prepared,
-    case: &CaseSpec,
-    counter: Option<Counter>,
-) -> Result<Option<u64>, String> {
+/// Runs `case` once under `counter`.
+fn run_case(p: &Prepared, case: &CaseSpec, counter: Counter) -> Result<u64, String> {
     if case.wipe {
         p.bench.wipe()?;
     }
     let report = p.bench.out.join(format!("{}.count", case.name));
     clear_report(&report)?;
-    let mut c = match counter {
-        Some(k) => k.command(&case.program, &case.args, &report),
-        None => {
-            let mut c = Command::new(&case.program);
-            c.args(&case.args);
-            c
-        }
-    };
+    let mut c = counter.command(&case.program, &case.args, &report);
     p.bench.env(&mut c);
     c.current_dir(&case.cwd)
         .stdout(Stdio::null())
@@ -337,8 +326,7 @@ fn run_case(
         return Err(format!("{}: {} ({})", case.name, out.status, stderr.trim()));
     }
     counter
-        .map(|k| k.read(&stderr, &report))
-        .transpose()
+        .read(&stderr, &report)
         .map_err(|e| format!("{}: {e}", case.name))
 }
 
@@ -400,12 +388,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
     );
 
     let mut counts: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-    for case in &p.cases {
+    let counted = |c: &&CaseSpec| !bench::NOT_COUNTED.contains(&c.name);
+    for case in p.cases.iter().filter(counted) {
         // One uncounted run first, as the wall-clock benchmark warms up.
-        run_case(&p, case, None)?;
+        p.bench.check_case(case)?;
         let mut v = Vec::with_capacity(runs as usize);
         for _ in 0..runs {
-            v.extend(run_case(&p, case, Some(counter))?);
+            v.push(run_case(&p, case, counter)?);
         }
         counts.insert(case.name.to_string(), v);
     }
@@ -622,6 +611,7 @@ mod tests {
         let b: BTreeMap<String, u64> =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let mut ours: Vec<&str> = bench::CASE_NAMES.to_vec();
+        ours.retain(|name| !bench::NOT_COUNTED.contains(name));
         ours.sort();
         assert_eq!(b.keys().map(String::as_str).collect::<Vec<_>>(), ours);
         assert!(b.values().all(|n| *n > 0));

@@ -9,6 +9,7 @@ rule ofx_statement {
   meta:
     category = "financial"
     weight = 85
+    unmaskable = true
   strings:
     $hdr_sgml = "OFXHEADER:100"
     $hdr_xml = /<\?OFX[ \t]+OFXHEADER="?200/
@@ -23,6 +24,7 @@ rule qif_file {
   meta:
     category = "financial"
     weight = 85
+    unmaskable = true
   strings:
     $hdr = /!Type:(Bank|Cash|CCard|Invst|Oth A|Oth L)[ \t]*\r?\n/
     $end = /\n\^[ \t]*\r?\n/
@@ -42,6 +44,7 @@ rule statement_csv_header {
   meta:
     category = "financial"
     weight = 70
+    unmaskable = true
   strings:
     $hdr = /(\xEF\xBB\xBF)?[^\r\n]{10,600}\r?\n[^\r\n]/
     $sep = /[,;\t]/

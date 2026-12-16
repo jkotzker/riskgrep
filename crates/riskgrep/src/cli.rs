@@ -43,8 +43,11 @@ Values the rules do not detect are printed.\n\n\
 Exit codes: 0 printed; 2 refused, with the reason on standard error and nothing on \
 standard output (the file is larger than `[show] max_bytes`, 64 MiB by default, a scan \
 failed, timed out, or read only part of it, including a format it cannot read, a rule \
-matched without a location, or no rule matched a text file's content, so there is \
-nothing to mask); 3 usage or configuration error."
+matched without a location, a rule matched that cannot locate everything sensitive in \
+what it matches (a password-manager export, a key file, a bank statement, a list of \
+recovery codes, or a named group of credentials such as `credentials:` or `secrets:`), \
+or no rule matched a text file's content, so there is nothing to mask); 3 usage or \
+configuration error."
     )]
     Show(ShowArgs),
     /// Git integration: pre-commit check and hook installation
@@ -122,14 +125,15 @@ pub struct ScanArgs {
     pub on_error: Option<OnError>,
     /// What a target with content that was not read (status partial: text
     /// sampled at its ends, a key store or tensor header past its limit,
-    /// standard input past 64 MiB, an archive with a member not read whole,
-    /// or an `.npz` member that cannot be read) does to the exit status,
+    /// standard input past 64 MiB, an archive with a member not read whole or
+    /// of unknown binary format, or an `.npz` member that cannot be read) does
+    /// to the exit status,
     /// unless a score already met --fail-at: `block` exits 2; `error` follows
     /// --on-error
     #[arg(long, value_enum, default_value = "error")]
     pub on_partial: OnPartial,
     /// What a skipped target (status skipped: an image, a binary of unknown
-    /// format, an archive holding nothing else, a symlink met in a directory
+    /// format, an archive of nothing but binary files, a symlink met in a directory
     /// walk, or a file that is not regular) does to the exit status, unless a
     /// score already met --fail-at: `block` exits 2. A symlink named on the
     /// command line is followed

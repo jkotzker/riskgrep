@@ -500,6 +500,37 @@ fn baseline_roundtrip() {
         .stdout(predicate::str::contains("1 fingerprint"));
 }
 
+/// What went unread or unchecked in a file is not in its baseline, so the
+/// command says that there are such files.
+#[test]
+fn baseline_names_files_read_in_part() {
+    let (dir, _, _) = key_dir();
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
+        .status()
+        .unwrap();
+    let note = "riskgrep: 1 target(s) were not read or checked whole";
+    riskgrep(dir.path())
+        .args(["baseline", "key.txt"])
+        .assert()
+        .code(0)
+        .stderr(predicate::str::contains(note).not());
+    fs::write(dir.path().join("long.txt"), "a line of text\n".repeat(1000)).unwrap();
+    fs::write(
+        dir.path().join(".riskgrep.toml"),
+        "[limits]\ntext_max = 4096\nsample = 1024\n",
+    )
+    .unwrap();
+    riskgrep(dir.path())
+        .args(["baseline", "key.txt", "long.txt"])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::contains("1 fingerprint"))
+        .stderr(predicate::str::contains(note));
+}
+
 #[test]
 fn rules_list_names_both_rulesets() {
     let dir = tempfile::tempdir().unwrap();
@@ -1263,6 +1294,38 @@ fn show_lines_and_rule_ids() {
         .args(["show", "key.txt", "--lines", "3:1"])
         .assert()
         .code(3);
+}
+
+/// A password export is located by its header alone, so it is not shown.
+#[test]
+fn show_refuses_a_password_export_and_prints_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let password = format!("pw-{}", std::process::id());
+    let text = format!(
+        "url,username,password,totp,extra,name,grouping,fav\nhttps://a.example,u,{password},,,n,,0\n"
+    );
+    fs::write(dir.path().join("vault.csv"), text).unwrap();
+    riskgrep(dir.path())
+        .args(["show", "vault.csv"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "rule lastpass_csv_export matched this file but cannot locate everything sensitive",
+        ))
+        .stderr(predicate::str::contains(password).not());
+}
+
+#[test]
+fn show_help_names_the_files_whose_secrets_are_not_all_located() {
+    let dir = tempfile::tempdir().unwrap();
+    riskgrep(dir.path())
+        .args(["show", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "cannot locate everything sensitive",
+        ));
 }
 
 #[test]

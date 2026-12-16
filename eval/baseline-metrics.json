@@ -1,9 +1,9 @@
 {
-  "files.oss": 55902.0,
+  "files.oss": 55904.0,
   "files.oss.timed_out": 0.0,
-  "files.oss.unscanned": 4.0,
-  "files.synthetic.negative": 455.0,
-  "files.synthetic.positive": 1494.0,
+  "files.oss.unscanned": 2.0,
+  "files.synthetic.negative": 478.0,
+  "files.synthetic.positive": 1629.0,
   "fp_per_1000.oss.biometric": 0.0894,
   "fp_per_1000.oss.financial": 0.0,
   "fp_per_1000.oss.secret": 0.5724,
@@ -36,6 +36,7 @@
   "recall.biometric.npz": 1.0,
   "recall.biometric.safetensors_named": 1.0,
   "recall.biometric.safetensors_unnamed": 1.0,
+  "recall.biometric.typographic_text": 1.0,
   "recall.financial": 1.0,
   "recall.financial.card_json": 1.0,
   "recall.financial.card_labelled": 1.0,
@@ -51,6 +52,7 @@
   "recall.financial.statement_csv_en": 1.0,
   "recall.financial.statement_csv_fintech": 1.0,
   "recall.financial.statement_csv_nl": 1.0,
+  "recall.financial.typographic_text": 1.0,
   "recall.generic": 1.0,
   "recall.provider": 1.0,
   "recall.provider.anthropic_key": 1.0,
@@ -77,6 +79,7 @@
   "recall.provider.lastpass_csv": 1.0,
   "recall.provider.npm_token": 1.0,
   "recall.provider.onepassword_1pif": 1.0,
+  "recall.provider.onepassword_1pux": 1.0,
   "recall.provider.onepassword_json": 1.0,
   "recall.provider.openai_key": 1.0,
   "recall.provider.opvault": 1.0,
@@ -92,5 +95,6 @@
   "recall.provider.recovery_codes_headed": 1.0,
   "recall.provider.recovery_codes_named": 1.0,
   "recall.provider.slack_bot_token": 1.0,
-  "recall.provider.stripe_key": 1.0
+  "recall.provider.stripe_key": 1.0,
+  "recall.provider.typographic_text": 1.0
 }

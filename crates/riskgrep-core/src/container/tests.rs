@@ -119,17 +119,23 @@ fn lookup(kind: ContainerKind) -> Option<&'static dyn Extractor> {
     (kind == ContainerKind::Zip).then_some(&Test as &'static dyn Extractor)
 }
 
-fn run_with(entries: &[Entry], limits: &Limits, deadline: Instant) -> Extracted {
+fn first(entries: &[Entry], limits: &Limits, deadline: Instant) -> Extracted {
     let bytes = build(entries);
     extract_with(
         &Test,
         lookup,
         "",
-        &&bytes[..],
-        bytes.len() as u64,
+        (&&bytes[..], bytes.len() as u64),
+        false,
         limits,
         deadline,
     )
+}
+
+fn run_with(entries: &[Entry], limits: &Limits, deadline: Instant) -> Extracted {
+    let mut x = first(entries, limits, deadline);
+    x.resume(limits, deadline, Late::Behind);
+    x
 }
 
 fn run(entries: &[Entry], limits: &Limits) -> Extracted {
@@ -158,15 +164,49 @@ fn unscanned(x: &Extracted) -> String {
     }
 }
 
-const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0, 0, 0, 0];
+/// The scans of the members can end past the deadline without one of them
+/// being cut: the archive is then no less whole for its images.
+#[test]
+fn binary_members_are_told_after_the_time_is_spent() {
+    let limits = Limits::default();
+    let entries = [
+        Entry::Data("a.txt", text("hello\n")),
+        Entry::Data("logo.png", crate::synth::png_1x1()),
+    ];
+    let mut x = first(&entries, &limits, Instant::now() + Duration::from_secs(60));
+    assert!(x.is_pending());
+    x.resume(&limits, Instant::now(), Late::Behind);
+    assert_eq!(x.status(), TargetStatus::Scanned);
+    assert_eq!(x.skipped_kinds.get("png"), Some(&1));
+    // Reading it all at once tells them too.
+    let bytes = build(&entries);
+    let until = Instant::now() + Duration::from_secs(60);
+    let x = extract(&Test, &&bytes[..], bytes.len() as u64, &limits, until);
+    assert!(!x.is_pending());
+    assert_eq!(x.skipped_kinds.get("png"), Some(&1));
+}
+
+/// Members left out after a panic stay in the counts, as not read.
+#[test]
+fn members_dropped_after_a_panic_count_as_not_read() {
+    let entries = ["a.txt", "b.txt", "c.txt"].map(|n| Entry::Data(n, text("hello\n")));
+    let mut x = run(&entries, &Limits::default());
+    x.fail(1);
+    assert_eq!(paths(&x), ["a.txt"]);
+    assert_eq!((x.total, unread_counts(&x.unread).0), (3, 2));
+    let TargetStatus::Partial { not_read } = x.status() else {
+        panic!("{:?}", x.status());
+    };
+    assert!(not_read.starts_with("members 2..3 not scanned (scan failed unexpectedly)"));
+}
 
 #[test]
 fn scanned_reads_every_member_and_skips_unscannable_ones() {
     let x = run(
         &[
             Entry::Data("config/.env", text("A=1\n")),
-            Entry::Data("logo.png", PNG.to_vec()),
-            Entry::Data("bin.dat", vec![0, 1, 2, 0]),
+            Entry::Data("logo.png", crate::synth::png_1x1()),
+            Entry::Data("A.class", crate::synth::class_file("A")),
             Entry::Data("notes.txt", text("hello\n")),
         ],
         &Limits::default(),
@@ -325,8 +365,8 @@ fn an_unreadable_structure_is_unscanned() {
         &Test,
         lookup,
         "",
-        &&bytes[..],
-        bytes.len() as u64,
+        (&&bytes[..], bytes.len() as u64),
+        false,
         &Limits::default(),
         Instant::now() + Duration::from_secs(60),
     );
@@ -507,6 +547,12 @@ impl Walk for Expiring {
     fn rest(&mut self, n: u64) {
         self.rest = n;
     }
+    fn rest_because(&mut self, n: u64, _: Cause) {
+        self.rest = n;
+    }
+    fn deadline(&self) -> Instant {
+        Instant::now()
+    }
     fn expired(&self) -> bool {
         let left = self.checks.get();
         self.checks.set(left.saturating_sub(1));
@@ -524,6 +570,12 @@ impl Walk for Expiring {
     }
     fn own_name(&self) -> &str {
         ""
+    }
+    fn scanned_as_text(&self) -> bool {
+        false
+    }
+    fn prefix(&mut self, _: &mut dyn Read) -> Flow {
+        panic!("offered a prefix past the deadline");
     }
     fn region(&mut self, _: Region<'_>, _: &mut dyn Read) -> Flow {
         panic!("offered a region past the deadline");
@@ -738,4 +790,88 @@ fn a_member_read_in_part_whose_scan_failed_counts_as_not_read() {
     ]);
     assert_eq!(none, 4);
     assert_eq!(in_part.into_iter().collect::<Vec<_>>(), vec![3]);
+}
+
+#[test]
+fn a_structure_that_fails_after_only_unknown_members_is_unscanned() {
+    let unread = [Unread {
+        seq: 1,
+        last: 1,
+        path: Some("x.bin".into()),
+        cause: Cause::UnknownBinary,
+        partly: false,
+    }];
+    let none = BTreeMap::new();
+    assert_eq!(
+        status(false, &unread, 0, &none, None),
+        TargetStatus::Scanned
+    );
+    assert!(matches!(
+        status(false, &unread, 0, &none, Some("tar header unreadable")),
+        TargetStatus::Unscanned { reason } if reason.contains("tar header unreadable")
+    ));
+    assert!(matches!(
+        status(true, &unread, 0, &none, Some("tar header unreadable")),
+        TargetStatus::Partial { .. }
+    ));
+}
+
+/// A container of a slow format, with one member.
+struct Slow;
+
+impl Extractor for Slow {
+    fn id(&self) -> &'static str {
+        "slow"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn slow(&self) -> bool {
+        true
+    }
+
+    fn extract(&self, _: &dyn Source, _: u64, walk: &mut dyn Walk) -> Result<(), ContainerError> {
+        walk.region(Region::Stored("page"), &mut &b"text"[..]);
+        Ok(())
+    }
+}
+
+/// The caller scans what one gave before it asks for the next, and none is
+/// started on once the time is over.
+#[test]
+fn slow_members_are_read_one_at_a_time_while_there_is_time() {
+    let lookup = |kind| match kind {
+        ContainerKind::Pdf => Some(&Slow as &'static dyn Extractor),
+        _ => None,
+    };
+    let names = ["a.pdf", "b.pdf", "c.pdf", "d.pdf"];
+    let mut entries: Vec<Entry> = names.map(|n| Entry::Data(n, b"%PDF-1.7".to_vec())).into();
+    entries.push(Entry::Data("z.txt", b"notes".to_vec()));
+    let bytes = build(&entries);
+    let (limits, now) = (Limits::default(), Instant::now());
+    let later = now + Duration::from_secs(60);
+    let src = (&&bytes[..] as &dyn Source, bytes.len() as u64);
+    let mut x = extract_with(&Test, lookup, "", src, false, &limits, later);
+    let paths = |x: &Extracted| -> Vec<String> {
+        let paths = x.members.iter().map(|m| m.path.clone());
+        paths.collect()
+    };
+    assert_eq!(paths(&x), ["z.txt"]);
+    assert!(x.has(Late::Slow) && !x.has(Late::Behind));
+    x.resume(&limits, later, Late::Slow);
+    assert_eq!(paths(&x), ["z.txt", "a.pdf!/page"]);
+    x.resume(&limits, later, Late::Slow);
+    assert_eq!(paths(&x), ["z.txt", "a.pdf!/page", "b.pdf!/page"]);
+    x.resume(&limits, now, Late::Slow);
+    assert!(!x.is_pending());
+    assert_eq!(x.opened, 2);
+    let why = "members 3..4 not read (limits.time_budget_ms)";
+    assert_eq!(
+        x.status(),
+        TargetStatus::Partial {
+            not_read: why.into()
+        }
+    );
 }

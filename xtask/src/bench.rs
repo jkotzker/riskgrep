@@ -9,11 +9,12 @@
 //! ever contains file content.
 
 use crate::eval::workspace_root;
+use riskgrep_core::scanner::PANICKED;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: cargo xtask bench [--write-baseline] [--runs N]";
@@ -119,6 +120,18 @@ fn borrowed(members: &[(String, Vec<u8>)]) -> Vec<(&str, Vec<u8>)> {
 /// A deflated zip of [`archive_members`].
 fn zip_fixture() -> Vec<u8> {
     riskgrep_core::synth::zip(&borrowed(&archive_members()))
+}
+
+/// Pages of the `claude_read_pdf_uncached` document.
+const PDF_PAGES: usize = 20;
+
+/// A PDF of [`PDF_PAGES`] pages of filler text, about 64 KiB of text in all.
+fn pdf_fixture() -> Vec<u8> {
+    let pages: Vec<String> = (0..PDF_PAGES)
+        .map(|i| filler((64 << 10) / PDF_PAGES, 300 + i))
+        .collect();
+    let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+    riskgrep_core::synth::pdf(&pages)
 }
 
 /// A gzip-compressed tar of [`archive_members`].
@@ -289,6 +302,23 @@ impl Bench {
         Ok(())
     }
 
+    /// Runs `case` once, unmeasured, and fails when its scan did not end as
+    /// it should (see [`check_output`]).
+    pub(crate) fn check_case(&self, case: &CaseSpec) -> Result<(), String> {
+        if case.wipe {
+            self.wipe()?;
+        }
+        let mut c = Command::new(&case.program);
+        c.args(&case.args).current_dir(&case.cwd);
+        match &case.input {
+            Some(i) => c.stdin(fs::File::open(i).map_err(|e| format!("{}: {e}", i.display()))?),
+            None => c.stdin(Stdio::null()),
+        };
+        self.env(&mut c);
+        let out = c.output().map_err(|e| format!("{}: {e}", case.name))?;
+        check_output(case.name, &out)
+    }
+
     /// Runs one case and returns the p95 in milliseconds.
     fn measure(
         &self,
@@ -354,6 +384,23 @@ impl Bench {
     }
 }
 
+/// An error when a case's run failed, or when its scan panicked or its PDF was
+/// not read: that can leave the exit status at 0, and the work left out would
+/// be measured as a faster run.
+fn check_output(name: &str, out: &Output) -> Result<(), String> {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(format!("{name}: {} ({})", out.status, stderr.trim()));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for failure in [PANICKED, "pdf reader"] {
+        if stderr.contains(failure) || stdout.contains(failure) {
+            return Err(format!("{name}: {failure}"));
+        }
+    }
+    Ok(())
+}
+
 fn hook_input(tool_cwd: &Path, file: &Path) -> String {
     serde_json::json!({
         "hook_event_name": "PreToolUse",
@@ -366,7 +413,7 @@ fn hook_input(tool_cwd: &Path, file: &Path) -> String {
 
 /// The cases, in run order. Every case in `bench/targets.toml` must be here,
 /// and nothing else (`cases_match_targets` checks it).
-pub(crate) const CASE_NAMES: [&str; 7] = [
+pub(crate) const CASE_NAMES: [&str; 8] = [
     "claude_read_cached",
     "claude_read_uncached",
     "claude_read_zip_uncached",
@@ -374,7 +421,13 @@ pub(crate) const CASE_NAMES: [&str; 7] = [
     "scan_stdin_4kb",
     "scan_stdin_1mb",
     "git_pre_commit_20_files",
+    "claude_read_pdf_uncached",
 ];
+
+/// Cases that `cargo xtask instructions` leaves out. Reading a PDF is the work
+/// of a second process, which the counters do not follow, and how often the
+/// first one wakes to collect the answer depends on timing.
+pub(crate) const NOT_COUNTED: [&str; 1] = ["claude_read_pdf_uncached"];
 
 /// One benchmark case: a release binary run in `cwd` with `args`, standard
 /// input from `input`, after an evidence-cache wipe when `wipe` is set.
@@ -463,22 +516,26 @@ pub(crate) fn prepare(build: bool) -> Result<Prepared, String> {
     let read_uncached = b.work.join("uncached.rs");
     let read_zip = b.work.join("uncached.zip");
     let read_tar_gz = b.work.join("uncached.tar.gz");
+    let read_pdf = b.work.join("uncached.pdf");
     let stdin_4k = b.work.join("stdin-4kb.txt");
     let stdin_1m = b.work.join("stdin-1mb.txt");
     fs::write(&read_cached, filler(8 * 1024, 2)).map_err(|e| e.to_string())?;
     fs::write(&read_uncached, filler(64 * 1024, 3)).map_err(|e| e.to_string())?;
     fs::write(&read_zip, zip_fixture()).map_err(|e| e.to_string())?;
     fs::write(&read_tar_gz, tar_gz_fixture()).map_err(|e| e.to_string())?;
+    fs::write(&read_pdf, pdf_fixture()).map_err(|e| e.to_string())?;
     fs::write(&stdin_4k, filler(4 * 1024, 4)).map_err(|e| e.to_string())?;
     fs::write(&stdin_1m, filler(1024 * 1024, 5)).map_err(|e| e.to_string())?;
     let hook_cached = b.out.join("hook-cached.json");
     let hook_uncached = b.out.join("hook-uncached.json");
     let hook_zip = b.out.join("hook-zip.json");
     let hook_tar_gz = b.out.join("hook-tar-gz.json");
+    let hook_pdf = b.out.join("hook-pdf.json");
     fs::write(&hook_cached, hook_input(&b.work, &read_cached)).map_err(|e| e.to_string())?;
     fs::write(&hook_uncached, hook_input(&b.work, &read_uncached)).map_err(|e| e.to_string())?;
     fs::write(&hook_zip, hook_input(&b.work, &read_zip)).map_err(|e| e.to_string())?;
     fs::write(&hook_tar_gz, hook_input(&b.work, &read_tar_gz)).map_err(|e| e.to_string())?;
+    fs::write(&hook_pdf, hook_input(&b.work, &read_pdf)).map_err(|e| e.to_string())?;
 
     let git = |args: &[&str]| -> Result<(), String> {
         let mut c = Command::new("git");
@@ -570,6 +627,14 @@ pub(crate) fn prepare(build: bool) -> Result<Prepared, String> {
             None,
             true,
         ),
+        case(
+            CASE_NAMES[7],
+            &b.work,
+            &b.claude,
+            &[],
+            Some(&hook_pdf),
+            true,
+        ),
     ];
     debug_assert!(cases.iter().map(|c| c.name).eq(CASE_NAMES));
     Ok(Prepared {
@@ -618,6 +683,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let wipe = b.wipe_command();
     let mut measured: BTreeMap<&str, f64> = BTreeMap::new();
     for c in &cases {
+        b.check_case(c)?;
         let p95 = b.measure(
             c.name,
             &c.cwd,
@@ -686,6 +752,28 @@ pub fn run(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_case_whose_scan_panicked_is_not_measured() {
+        use std::os::unix::process::ExitStatusExt;
+        let out = |code: i32, stdout: &str, stderr: &str| Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        };
+        let scanned = "<stdin>  secret 0.0\n";
+        assert!(check_output("c", &out(0, scanned, "")).is_ok());
+        assert!(check_output("c", &out(2, scanned, "")).is_err());
+        let panicked = "<stdin>  unscanned: scan failed unexpectedly\n";
+        assert!(check_output("c", &out(0, panicked, "")).is_err());
+        let hook = r#"{"permissionDecisionReason":"RiskGrep: scan failed unexpectedly"}"#;
+        assert!(check_output("c", &out(0, hook, "")).is_err());
+        let pdf =
+            r#"{"permissionDecisionReason":"RiskGrep: could not scan a.pdf (pdf reader crashed)"}"#;
+        assert!(check_output("c", &out(0, pdf, "")).is_err());
+        let commit = "riskgrep: a.rs: not scanned (scan failed unexpectedly)\n";
+        assert!(check_output("c", &out(0, "", commit)).is_err());
+    }
 
     #[test]
     fn cases_match_targets() {

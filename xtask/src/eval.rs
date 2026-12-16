@@ -11,6 +11,7 @@
 //! Output carries rule ids, paths, lines, and scores only, never file content.
 
 use riskgrep_core::config::Config;
+use riskgrep_core::scanner::PANICKED;
 use riskgrep_core::synth::{self, FloatStyle, Rng};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -118,6 +119,7 @@ pub const CREDENTIAL_FILE_KINDS: &[&str] = &[
     "password_safe",
     "opvault",
     "onepassword_1pif",
+    "onepassword_1pux",
     "firefox_csv",
     "keepass_xml",
     "keepass_csv",
@@ -267,6 +269,7 @@ pub fn corpus() -> Vec<Sample> {
     let mut out = Vec::new();
     provider_secrets(&mut out);
     encoded_text(&mut out);
+    typographic_text(&mut out);
     generic_secrets(&mut out);
     biometric(&mut out);
     financial(&mut out);
@@ -473,6 +476,189 @@ fn encoded_text(out: &mut Vec<Sample>) {
     }
 }
 
+/// Characters that rich text, word processors, and HTML put into a copied
+/// value: invisible ones, typographic forms of `-`, and no-break spaces.
+const INVISIBLE: [char; 6] = [
+    '\u{ad}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}',
+];
+const DASHES: [char; 7] = [
+    '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}', '\u{2212}',
+];
+const NO_BREAK_SPACES: [char; 2] = ['\u{a0}', '\u{202f}'];
+
+/// Provider formats that hold a `-`.
+const DASHED_KINDS: [&str; 4] = [
+    "anthropic_key",
+    "pem_private_key",
+    "slack_bot_token",
+    "openai_key",
+];
+
+/// `s` with `c` inside it, at a position that varies with `i`.
+fn split_by(s: &str, c: char, i: usize) -> String {
+    let at = 1 + (i * 7 + 5) % (s.len() - 1);
+    format!("{}{c}{}", &s[..at], &s[at..])
+}
+
+/// Kind `typographic_text`: values of every category with an invisible
+/// character inside them, with their `-` as each dash, or with no-break
+/// spaces around or between their parts, and ordinary text that holds the
+/// same characters (hard negatives).
+fn typographic_text(out: &mut Vec<Sample>) {
+    const KIND: &str = "typographic_text";
+    let provider = |i: usize, kind: &str, value: String| {
+        let (name, text) = if kind == "pem_private_key" {
+            embed_pem(i, &value)
+        } else {
+            embed_token(i, &value)
+        };
+        // Names the path rules flag would hide what the content rules find.
+        let name = match name.as_str() {
+            ".env" => "app.env".to_string(),
+            "id_rsa" => "key.txt".to_string(),
+            _ => name,
+        };
+        sample(Group::Provider, KIND, name, text)
+    };
+    for (k, kind) in PROVIDER_KINDS.iter().enumerate() {
+        for (j, &c) in INVISIBLE.iter().enumerate() {
+            let i = k * INVISIBLE.len() + j;
+            let s = synth::fake_secret(kind, 4200 + i as u64);
+            out.push(provider(i + k, kind, split_by(&s, c, i)));
+        }
+    }
+    for (k, kind) in DASHED_KINDS.iter().enumerate() {
+        for (j, &c) in DASHES.iter().enumerate() {
+            let i = k * DASHES.len() + j;
+            let s = synth::fake_secret(kind, 4300 + i as u64);
+            out.push(provider(i + k, kind, s.replace('-', &c.to_string())));
+        }
+    }
+    for i in 0..PER_FORMAT {
+        let line = synth::fake_secret("generic_api_key_assignment", 4400 + i as u64);
+        let value = quoted(&line);
+        let inv = INVISIBLE[i % INVISIBLE.len()];
+        let sp = NO_BREAK_SPACES[i % NO_BREAK_SPACES.len()];
+        let text = match i % 3 {
+            0 => format!("api_key = \"{}\"\n", split_by(value, inv, i)),
+            1 => format!("password:{sp}{value}{sp}\n"),
+            _ => format!(
+                "client_sec{inv}ret{sp}={sp}\"{}\"\n",
+                split_by(value, inv, i)
+            ),
+        };
+        out.push(sample(Group::Generic, KIND, "notes.md".into(), text));
+    }
+    for (i, &c) in NO_BREAK_SPACES.iter().chain(&DASHES).enumerate() {
+        let card = synth::fake_card("visa", 4500 + i as u64);
+        let text = format!(
+            "Card number: {}\n",
+            synth::group_card(&card, &c.to_string())
+        );
+        out.push(sample(Group::Financial, KIND, "order.txt".into(), text));
+    }
+    for (i, &dim) in EMBED_DIMS.iter().enumerate() {
+        let floats = synth::printed_floats(dim as usize, FloatStyle::PythonList);
+        let text = if i % 2 == 0 {
+            floats.replace(", 0", &format!(", {}0", '\u{2212}'))
+        } else {
+            floats.replace(' ', &NO_BREAK_SPACES[i / 2 % 2].to_string())
+        };
+        out.push(sample(
+            Group::Biometric,
+            KIND,
+            "values.txt".into(),
+            format!("x = {text}\n"),
+        ));
+    }
+    let mut r = Rng::new(4600);
+    let below = |r: &mut Rng, n: u32| (r.next_f64() * f64::from(n)) as u32;
+    for i in 0..PER_FORMAT {
+        let d = DASHES[i % DASHES.len()];
+        let sp = NO_BREAK_SPACES[i % NO_BREAK_SPACES.len()];
+        let inv = INVISIBLE[i % INVISIBLE.len()];
+        let (name, text) = match i % 10 {
+            0 => (
+                "article.md",
+                format!(
+                    "The token{d}a short string{d}is sent with each request. See pages 10{d}24, \
+                     and the password {d} if any {d} is asked for once.\n"
+                ),
+            ),
+            1 => (
+                "guide.md",
+                format!(
+                    "Mot de passe{sp}: voir ci{d}dessous{sp}; jeton{sp}: aucun.\n\
+                     password{sp}: see the page on single{d}sign{d}on{sp}!\n"
+                ),
+            ),
+            2 => (
+                "page.html",
+                format!(
+                    "<p>An authen{inv}tica{inv}tion to{inv}ken is needed for adminis{inv}tra\
+                     {inv}tion.</p>\n<p>secret: re{inv}trieval{inv}instructions</p>\n"
+                ),
+            ),
+            3 => (
+                "chat.txt",
+                "\u{1f469}\u{200d}\u{1f4bb} token \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\n\
+                 \u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645} password\n"
+                    .to_string(),
+            ),
+            4 => (
+                "setup.md",
+                format!(
+                    "api_key = \"your{d}api{d}key{d}here\"\ntoken:{sp}<your{d}token>\n\
+                     client_secret{sp}={sp}\"{}\"\n",
+                    "x".repeat(24)
+                ),
+            ),
+            5 => (
+                "records.txt",
+                (0..20)
+                    .map(|_| format!("id {}\n", uuid(&mut r).replace('-', &d.to_string())))
+                    .collect(),
+            ),
+            6 => (
+                "table.txt",
+                (0..40)
+                    .map(|n| {
+                        format!(
+                            "2026{d}12{d}{:02}\t{}{sp}{:03}{sp}{:03},50\t{d}{}.{:02}\n",
+                            n % 28 + 1,
+                            below(&mut r, 900) + 1,
+                            below(&mut r, 1000),
+                            below(&mut r, 1000),
+                            below(&mut r, 90),
+                            below(&mut r, 100)
+                        )
+                    })
+                    .collect(),
+            ),
+            7 => {
+                let card = synth::break_check_digit(&synth::fake_card("visa", 4700 + i as u64));
+                let shown = synth::group_card(&card, &sp.to_string());
+                ("ticket.txt", format!("Card reference:{sp}{shown}\n"))
+            }
+            8 => (
+                "style.css",
+                format!(
+                    "/* key:{sp}primary{d}navigation{d}item{d}2 */\n\
+                     .token{d}list{d}item {{ margin: {d}4px; }}\n"
+                ),
+            ),
+            _ => (
+                "lib.rs",
+                format!(
+                    "// auth{d}free paths{inv} only{sp}{d} see the notes\n{}",
+                    synth::source_text(3000, 4800 + i as u64)
+                ),
+            ),
+        };
+        out.push(sample(Group::Negative, KIND, name.into(), text));
+    }
+}
+
 /// Credential files in every format of `CREDENTIAL_FILE_KINDS`, with
 /// fake credentials, and near misses that must stay unflagged.
 fn credential_files(out: &mut Vec<Sample>) {
@@ -502,6 +688,22 @@ fn credential_files(out: &mut Vec<Sample>) {
             "onepassword_json",
             "export.data",
             file("onepassword_json", i),
+        );
+        // A `.1pux` archive, with the secrets in each place an export holds
+        // them; the last is read by its archive and member names.
+        let member = [
+            "onepassword_json",
+            "onepassword_json_password_item",
+            "onepassword_json_concealed",
+            "onepassword_json_history",
+            "onepassword_json_typed_field",
+            "onepassword_json_totp",
+            "onepassword_json_reordered",
+        ][i % 7];
+        push(
+            "onepassword_1pux",
+            "account.1pux",
+            synth::zip(&[("export.data", file(member, i))]),
         );
         let dir = if i % 2 == 0 { "" } else { "backup/" };
         push(
@@ -635,6 +837,7 @@ fn credential_files(out: &mut Vec<Sample>) {
         ("otpauth_encoded_example_secret", "README.md"),
         ("otpauth_encoded_no_secret", "qr.html"),
         ("onepassword_1pif_no_password", "export.1pif"),
+        ("onepassword_json_no_password", "export.data"),
         ("firefox_csv_header_only", "logins.csv"),
         ("keepass_xml_no_password", "Database.xml"),
         ("keepass_csv_header_only", "Database.csv"),
@@ -1914,6 +2117,22 @@ pub fn shortfalls(c: &[Sample]) -> Vec<String> {
         n(Group::Provider, "encoded_text"),
         PROVIDER_KINDS.len() * ENCODINGS.len(),
     );
+    for (group, min) in [
+        (
+            Group::Provider,
+            PROVIDER_KINDS.len() * INVISIBLE.len() + DASHED_KINDS.len() * DASHES.len(),
+        ),
+        (Group::Generic, PER_FORMAT),
+        (Group::Biometric, EMBED_DIMS.len()),
+        (Group::Financial, NO_BREAK_SPACES.len() + DASHES.len()),
+        (Group::Negative, PER_FORMAT),
+    ] {
+        need(
+            format!("{group:?} typographic_text"),
+            n(group, "typographic_text"),
+            min,
+        );
+    }
     need(
         "generic_api_key".into(),
         n(Group::Generic, "generic_api_key"),
@@ -2101,6 +2320,9 @@ pub struct Target {
     pub status: String,
     #[serde(default)]
     pub reason: Option<String>,
+    /// What a `partial` target did not have read.
+    #[serde(default)]
+    pub not_read: Option<String>,
     #[serde(default)]
     pub scores: BTreeMap<String, f64>,
     #[serde(default)]
@@ -2180,8 +2402,8 @@ impl Unscanned {
     }
 }
 
-/// `files.oss.unscanned` (every unscanned file, including archives, which
-/// are never scanned), `files.oss.timed_out`, and one
+/// `files.oss.unscanned` (every unscanned file, including those of formats
+/// that are not read), `files.oss.timed_out`, and one
 /// `timed_out.oss.<repo>/<path>` key per timed-out file (value 1), so the
 /// baseline lists them. All are informational: neither gated nor compared.
 pub fn record_unscanned(list: &[Unscanned], metrics: &mut BTreeMap<String, f64>) {
@@ -2344,7 +2566,23 @@ fn scan(ctx: &Ctx, cwd: &Path, args: &[String], save: &Path) -> Result<ScanRepor
         ));
     }
     fs::write(save, &out.stdout).map_err(|e| format!("{}: {e}", save.display()))?;
-    serde_json::from_slice(&out.stdout).map_err(|e| format!("riskgrep report: {e}"))
+    let report =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("riskgrep report: {e}"))?;
+    no_panics(&report)?;
+    Ok(report)
+}
+
+/// An error when the scan of some target panicked, or that of its normalized
+/// view or of a member's. `riskgrep` reports that as one more unscanned or
+/// partial file, but it is a defect in the build under test.
+fn no_panics(report: &ScanReport) -> Result<(), String> {
+    match report.targets.iter().find(|t| {
+        let notes = [&t.reason, &t.not_read];
+        notes.into_iter().flatten().any(|n| n.contains(PANICKED))
+    }) {
+        Some(t) => Err(format!("riskgrep scan of {}: {PANICKED}", t.target)),
+        None => Ok(()),
+    }
 }
 
 /// `rule@line` list of the hits behind a category score.
@@ -3162,9 +3400,32 @@ mod tests {
             target: "src/a.py".into(),
             status: "scanned".into(),
             reason: None,
+            not_read: None,
             scores: BTreeMap::from([(SECRET.into(), 95.0)]),
             evidence,
         }
+    }
+
+    #[test]
+    fn a_target_whose_scan_panicked_fails_the_evaluation() {
+        let report = |reason: &str| -> ScanReport {
+            serde_json::from_value(serde_json::json!({"targets": [
+                {"target": "a.txt", "status": "scanned"},
+                {"target": "b.txt", "status": "unscanned", "reason": reason},
+            ]}))
+            .unwrap()
+        };
+        assert!(no_panics(&report("timeout")).is_ok());
+        let e = no_panics(&report("scan failed unexpectedly")).unwrap_err();
+        assert!(e.contains("b.txt"), "{e}");
+        let partial: ScanReport = serde_json::from_value(serde_json::json!({"targets": [
+            {"target": "c.txt", "status": "partial", "not_read": "timeout"},
+            {"target": "d.zip", "status": "partial",
+             "not_read": "member 2 read in part (view not scanned: scan failed unexpectedly)"},
+        ]}))
+        .unwrap();
+        let e = no_panics(&partial).unwrap_err();
+        assert!(e.contains("d.zip"), "{e}");
     }
 
     #[test]
