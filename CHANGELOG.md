@@ -11,6 +11,7 @@ All notable changes to RiskGrep are recorded here. The format follows [Keep a Ch
 ### Fixed
 
 - PDFs that use up the time of a Claude Code hook call no longer hide a secret in a later PDF of the same call (#199). With the default budget of 2 seconds, a small PDF after 8 or more documents that never end was not read, so the call was asked about, or allowed with `on_error` and `on_partial` set to `allow`. Now the PDF files are also read from the last one on, each with an equal share of the time that is left, besides the time that its place in the call gave it before. With more than some 30 files that use up their time, one in the middle can still be missed. Documents inside one archive are still read one after the other (see [Known limitations](docs/known-limitations.md#pdfs-are-read-for-their-text-layer-by-a-second-program)).
+- On macOS, the helper program that reads PDFs ends when the program that started it is killed, as it does on Linux (#200). It went on until its own time was up, for up to half of `limits.time_budget_ms`, and kept a processor core busy.
 
 ## [1.5.0] – 2026-12-15
 
