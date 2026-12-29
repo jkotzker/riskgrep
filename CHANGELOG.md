@@ -4,6 +4,10 @@ All notable changes to RiskGrep are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Fixed
+
+- Damage to the compiled rules in the cache, by a fault of the disk or of memory, could keep a rule from matching without a word: with one flipped bit in the right place, a file with a GitHub token or an AWS access key ID scored 0 and was reported `scanned`. The compiled rules and the rule metadata stored beside them now end with a CRC-32, which is checked on every load. Rules that are damaged, cut short, or without a checksum are compiled again and replaced, with one line on standard error (`cached bundle … is damaged`); metadata like that is written again from the compiled rules. Results cached by an earlier version are not used, so none found with damaged rules is kept. 1.5.0 and earlier are affected (`cargo test -p riskgrep-core --test bundle damage` and `--test scanner damaged`) (#201).
+
 ## [1.5.0] – 2026-12-15
 
 ### Upgrading

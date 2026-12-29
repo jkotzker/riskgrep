@@ -308,6 +308,194 @@ fn meta_sidecar_written_private_and_read_back() {
     assert!(riskgrep_core::bundle::load_meta_sidecar(c.path(), &b.hash).is_some());
 }
 
+// ---- damage to the cached files ----
+
+mod damage {
+    use super::{write_ruleset, RULE};
+    use riskgrep_core::bundle::{load_meta_sidecar, load_or_compile, Bundle};
+    use riskgrep_core::meta::RuleMeta;
+    use riskgrep_core::ruleset::Ruleset;
+    use std::collections::{BTreeMap, HashMap};
+    use std::fs;
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    /// One rule compiled into a cache of its own, and the two files written.
+    struct Cached {
+        dir: TempDir,
+        _source: TempDir,
+        ruleset: Ruleset,
+        first: Bundle,
+        rules: Vec<u8>,
+        metadata: Vec<u8>,
+    }
+
+    impl Cached {
+        fn new() -> Cached {
+            Cached::of(RULE)
+        }
+
+        fn of(rule: &str) -> Cached {
+            let source = tempfile::tempdir().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let ruleset = write_ruleset(source.path(), "t1", rule);
+            let first = load_or_compile(&[&ruleset], dir.path()).unwrap();
+            assert!(first.compiled && first.cache_warning.is_none());
+            let file = |ext| {
+                dir.path()
+                    .join("bundles")
+                    .join(format!("{}.{ext}", first.hash))
+            };
+            let rules = fs::read(file("yxb")).unwrap();
+            let metadata = fs::read(file("meta.json")).unwrap();
+            Cached {
+                dir,
+                _source: source,
+                ruleset,
+                first,
+                rules,
+                metadata,
+            }
+        }
+
+        fn load(&self) -> Bundle {
+            load_or_compile(&[&self.ruleset], self.dir.path()).unwrap()
+        }
+
+        fn file(&self, ext: &str) -> PathBuf {
+            let name = format!("{}.{ext}", self.first.hash);
+            self.dir.path().join("bundles").join(name)
+        }
+
+        /// With `bytes` as the compiled rules, a load compiles them again and
+        /// says so, and both files are those of the first load: nothing of
+        /// `bytes` was used.
+        fn recompiles(&self, bytes: &[u8], what: &str) {
+            fs::write(self.file("yxb"), bytes).unwrap();
+            let b = self.load();
+            assert!(b.compiled, "{what}: used as it was");
+            assert!(b.cache_warning.is_some(), "{what}: not said");
+            let written = |ext, first: &[u8]| fs::read(self.file(ext)).unwrap() == first;
+            assert!(written("yxb", &self.rules), "{what}: other rules");
+            assert!(written("meta.json", &self.metadata), "{what}: metadata");
+            let again = self.load();
+            assert!(!again.compiled, "{what}: compiled each time");
+            assert!(again.cache_warning.is_none(), "{what}");
+        }
+
+        fn metadata(&self) -> Option<HashMap<String, RuleMeta>> {
+            load_meta_sidecar(self.dir.path(), &self.first.hash)
+        }
+
+        /// With `bytes` as the metadata, none is read.
+        fn ignores_metadata(&self, bytes: &[u8], what: &str) {
+            fs::write(self.file("meta.json"), bytes).unwrap();
+            assert!(self.metadata().is_none(), "{what}: used as it was");
+        }
+
+        /// Then a load writes it again from the compiled rules.
+        fn rewrites_metadata(&self, bytes: &[u8], what: &str) {
+            self.ignores_metadata(bytes, what);
+            assert!(!self.load().compiled, "{what}: the rules are whole");
+            assert_eq!(self.metadata().as_ref(), Some(&self.first.meta), "{what}");
+        }
+    }
+
+    /// `bytes` with `mask` flipped at `at`.
+    fn flipped(bytes: &[u8], at: usize, mask: u8) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        out[at] ^= mask;
+        out
+    }
+
+    #[test]
+    fn a_flipped_bit_in_the_text_of_a_rule_recompiles() {
+        let c = Cached::new();
+        let whole = &c.rules;
+        let places: Vec<usize> = (0..whole.len() - 4)
+            .filter(|&i| &whole[i..i + 4] == b"AKIA")
+            .collect();
+        assert!(!places.is_empty());
+        for at in places {
+            c.recompiles(&flipped(whole, at, 1), &format!("bit at {at}"));
+        }
+    }
+
+    #[test]
+    fn an_inverted_byte_anywhere_recompiles() {
+        let c = Cached::new();
+        let whole = &c.rules;
+        let spread = (0..whole.len()).step_by(whole.len() / 40);
+        // The last bytes are the checksum.
+        for at in spread.chain(whole.len() - 20..whole.len()) {
+            c.recompiles(&flipped(whole, at, 0xff), &format!("byte at {at}"));
+        }
+    }
+
+    #[test]
+    fn a_bundle_cut_short_or_grown_recompiles() {
+        let c = Cached::new();
+        let whole = &c.rules;
+        for len in [0, 1, whole.len() / 2, whole.len() - 1] {
+            c.recompiles(&whole[..len], &format!("first {len} bytes"));
+        }
+        let grown = [&whole[..], &[0; 512]].concat();
+        c.recompiles(&grown, "zeros behind it");
+        let mut zeros = whole.clone();
+        zeros.fill(0);
+        c.recompiles(&zeros, "all zeros");
+    }
+
+    #[test]
+    fn a_bundle_without_a_checksum_recompiles() {
+        // What 1.5.0 and earlier wrote: the serialized rules and nothing else.
+        let c = Cached::new();
+        c.recompiles(&c.first.rules.serialize().unwrap(), "no checksum");
+    }
+
+    #[test]
+    fn damage_to_both_files_leaves_two_whole_ones() {
+        let c = Cached::new();
+        fs::write(c.file("meta.json"), &c.metadata[..9]).unwrap();
+        c.recompiles(&flipped(&c.rules, 99, 1), "both");
+    }
+
+    #[test]
+    fn the_whole_files_of_other_rules_are_not_used() {
+        let c = Cached::new();
+        let other = Cached::of(&RULE.replace("AKIA", "ASIA").replace("50", "10"));
+        c.recompiles(&other.rules, "other rules");
+        c.rewrites_metadata(&other.metadata, "metadata of other rules");
+    }
+
+    #[test]
+    fn damaged_metadata_is_not_used_and_written_again() {
+        let c = Cached::new();
+        let whole = &c.metadata;
+        // Still metadata that parses, with another weight.
+        let weight = b"\"weight\":50";
+        let at = (0..whole.len())
+            .find(|&i| whole[i..].starts_with(weight))
+            .expect("the weight of the rule");
+        let lower = flipped(whole, at + weight.len() - 2, b'5' ^ b'1');
+        c.rewrites_metadata(&lower, "another weight");
+        for at in 0..whole.len() {
+            c.ignores_metadata(&flipped(whole, at, 1), &format!("bit at {at}"));
+        }
+        for len in 0..whole.len() {
+            c.ignores_metadata(&whole[..len], &format!("first {len} bytes"));
+        }
+    }
+
+    #[test]
+    fn metadata_without_a_checksum_is_written_again() {
+        // What 1.5.0 and earlier wrote: the JSON and nothing else.
+        let c = Cached::new();
+        let sorted: BTreeMap<_, _> = c.first.meta.iter().collect();
+        c.rewrites_metadata(&serde_json::to_vec(&sorted).unwrap(), "no checksum");
+    }
+}
+
 // ---- pruning ----
 
 mod pruning {
