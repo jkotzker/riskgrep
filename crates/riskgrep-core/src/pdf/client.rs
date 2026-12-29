@@ -54,6 +54,24 @@ pub enum Fault {
 }
 
 impl Fault {
+    const ALL: [Fault; 10] = [
+        Fault::NotSet,
+        Fault::NotFound,
+        Fault::NotStarted,
+        Fault::Version,
+        Fault::Input,
+        Fault::Crashed,
+        Fault::Killed,
+        Fault::Memory,
+        Fault::Time,
+        Fault::Answer,
+    ];
+
+    /// The fault that gave this reason.
+    pub(crate) fn of_reason(why: &str) -> Option<Fault> {
+        Fault::ALL.into_iter().find(|f| f.reason() == why)
+    }
+
     /// How the fault reads in a reason.
     pub fn reason(self) -> &'static str {
         match self {

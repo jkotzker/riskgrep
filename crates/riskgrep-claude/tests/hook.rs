@@ -2534,6 +2534,44 @@ fn slow_pdfs_leave_time_for_the_files_after_them() {
     }
 }
 
+/// The findings of a PDF count however many before it take all the time they
+/// get, and the call ends in time.
+#[test]
+fn slow_pdfs_leave_time_for_the_pdf_after_them() {
+    let reader = env!("CARGO_BIN_EXE_riskgrep-claude-pdf-reader");
+    output(&mut Command::new(reader));
+    let slow = synth::pdf_endless("Cover");
+    let slow_with_key = synth::pdf_endless(&aws_line(80));
+    let decide = |allow: &str| {
+        let e = Env::new();
+        e.user_config(&format!(
+            "[limits]\ntime_budget_ms = 60000\n[claude_code]\ntime_budget_ms = 12000\n{allow}"
+        ));
+        let mut command = "cat".to_string();
+        for i in 1..=12 {
+            // What was read of a document before its time was up counts.
+            let doc = if i == 8 { &slow_with_key } else { &slow };
+            e.write(&format!("{i}.pdf"), doc);
+            command.push_str(&format!(" {i}.pdf"));
+        }
+        e.write("key.pdf", &synth::pdf(&["Cover", &aws_file()]));
+        command.push_str(" key.pdf");
+        let start = std::time::Instant::now();
+        let (d, reason) = e
+            .run_with(hook_exe(), "Bash", json!({ "command": command }))
+            .decision();
+        assert!(start.elapsed().as_secs() < 14, "{allow}");
+        assert_eq!(d, "deny", "{allow}: {reason}");
+        assert!(reason.contains("key.pdf!/page/2"), "{allow}: {reason}");
+        assert!(reason.contains("8.pdf!/page/1"), "{allow}: {reason}");
+    };
+    // Together, since each call takes most of its time.
+    std::thread::scope(|s| {
+        s.spawn(|| decide(""));
+        s.spawn(|| decide("on_error = \"allow\"\non_partial = \"allow\"\n"));
+    });
+}
+
 #[test]
 fn pdfs_are_read_whatever_is_slow_beside_them() {
     // Not counted in the reader's time: loading it from a busy disk.
