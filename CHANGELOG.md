@@ -4,6 +4,14 @@ All notable changes to RiskGrep are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Upgrading
+
+- A zip archive whose entry has a truncated ZIP64 extra field is now `unscanned` (`zip central directory unreadable`), so `on_error` applies; it was read. `zip` 9.9.0 rejects it.
+
+### Changed
+
+- `Cargo.lock` moves to `wasmtime` 48.0.12 (from 48.0.11), which fixes RUSTSEC-2026-0691, RUSTSEC-2026-0692, and RUSTSEC-2026-0693 (#207). RiskGrep does not build the affected features: they need WebAssembly on async fibers with the component model, the Winch compiler, or a `wasmtime` store with garbage collection, and `yara-x` 1.25.0 enables only the `cranelift` and `runtime` features (`cargo tree -e features -i wasmtime`). `zip` moves to 9.9.0 (from 9.6.1), with upstream fixes to how record lengths and end-of-central-directory records are checked; `blake3` to 1.8.9 (from 1.8.8), which fixes out-of-bounds reads in its AVX2 and AVX-512 code; `getrandom` to 0.4.4 (from 0.4.3); and `sha2` to 0.11.3 (from 0.11.1). Installing without `--locked` already resolves to these versions or newer. Scores on the evaluation corpora are unchanged (`cargo xtask eval`).
+
 ## [1.5.0] – 2026-12-15
 
 ### Upgrading
