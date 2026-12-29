@@ -242,6 +242,12 @@ impl Stored {
         (self.waits && self.scan.not_read.is_none()).then_some(&self.scan)
     }
 
+    /// Whether time ended before all of its matches were checked.
+    pub(crate) fn unchecked(&self) -> bool {
+        let note = self.scan.not_read.as_deref();
+        note.is_some_and(|n| n.starts_with(UNCHECKED))
+    }
+
     /// Whether the text has a view that is still to be scanned.
     pub(crate) fn waits(&self) -> bool {
         self.waits

@@ -4,6 +4,14 @@ All notable changes to RiskGrep are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- The Claude Code hook reads and scans two PDFs at a time when a call names several PDF files, on a machine with more than one processor. Each of the two helper programs may use 512 MiB of memory.
+
+### Fixed
+
+- PDFs that use up the time of a Claude Code hook call no longer hide a secret in a later PDF of the same call (#199). With the default budget of 2 seconds, a small PDF after 8 or more documents that never end was not read, so the call was asked about, or allowed with `on_error` and `on_partial` set to `allow`. Now the PDF files are also read from the last one on, each with an equal share of the time that is left, besides the time that its place in the call gave it before. With more than some 30 files that use up their time, one in the middle can still be missed. Documents inside one archive are still read one after the other (see [Known limitations](docs/known-limitations.md#pdfs-are-read-for-their-text-layer-by-a-second-program)).
+
 ## [1.5.0] – 2026-12-15
 
 ### Upgrading

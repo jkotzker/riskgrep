@@ -15,6 +15,7 @@
 
 use crate::classify::{self, Content, FileClass, Limits, Source};
 use crate::model::TargetStatus;
+use crate::pdf::client::Fault;
 use crate::scanner::{announce, contained, Stage, PANICKED};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -456,6 +457,34 @@ pub(crate) enum Late {
     Slow,
 }
 
+/// Why a document was not read whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unfinished {
+    /// Its time was up.
+    Time,
+    /// Reading it failed. The cause can be the machine rather than the document.
+    Failed,
+}
+
+impl Unfinished {
+    fn of_reason(why: &str) -> Option<Unfinished> {
+        match Fault::of_reason(why) {
+            Some(Fault::Time) => Some(Unfinished::Time),
+            Some(_) => Some(Unfinished::Failed),
+            None if why == PANICKED => Some(Unfinished::Failed),
+            None => (why == "timeout").then_some(Unfinished::Time),
+        }
+    }
+
+    pub(crate) fn of(cause: &Cause) -> Option<Unfinished> {
+        match cause {
+            Cause::Scan(why) => Unfinished::of_reason(why),
+            Cause::Limit(key) => (key == "limits.time_budget_ms").then_some(Unfinished::Time),
+            _ => None,
+        }
+    }
+}
+
 /// Work that only adds to what the members read so far say: opening the
 /// archives found behind other data in a member and the members of a slow
 /// format ([`Late`]), and telling which format a binary member is of. It is put
@@ -580,6 +609,13 @@ impl Extracted {
     /// of the members read: tell the formats of the binary ones.
     pub(crate) fn tell_formats(&mut self, limits: &Limits, deadline: Instant) {
         self.do_later(limits, deadline, None);
+    }
+
+    /// Why there can be more in a document than was read, if another turn at it
+    /// could show that.
+    pub(crate) fn unfinished(&self) -> Option<Unfinished> {
+        let error = self.error.as_deref().and_then(Unfinished::of_reason);
+        error.or_else(|| self.unread.iter().find_map(|u| Unfinished::of(&u.cause)))
     }
 
     /// The members whose archives are still to be opened, as not read.
