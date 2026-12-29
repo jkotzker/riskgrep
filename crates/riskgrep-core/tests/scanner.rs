@@ -375,6 +375,83 @@ fn missing_sidecar_falls_back_to_full_load() {
     assert!(!h.bundle_loaded(), "the full load rewrote the sidecar");
 }
 
+/// A private copy of the default rules in the shared cache, where other tests
+/// leave rules of their own, without cached evidence.
+fn copied_rules() -> TempDir {
+    let key = scanner()
+        .scan_bytes("a.txt", b"nothing here\n")
+        .rules_bundle;
+    let cache = tempfile::tempdir().unwrap();
+    let to = cache.path().join("bundles");
+    fs::create_dir(&to).unwrap();
+    for e in fs::read_dir(shared_cache().join("bundles")).unwrap() {
+        let e = e.unwrap();
+        if [".yxb", ".meta.json"]
+            .map(|x| format!("{key}{x}").into())
+            .contains(&e.file_name())
+        {
+            fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+    cache
+}
+
+fn rules_file(cache: &Path, ext: &str) -> PathBuf {
+    let files = fs::read_dir(cache.join("bundles")).unwrap();
+    let mut files = files.map(|e| e.unwrap().path());
+    let file = files.find(|p| p.to_string_lossy().ends_with(ext));
+    file.expect("a file of the rules cache")
+}
+
+/// A flipped bit in a rule's text in the cached file kept the rule from
+/// matching, and the file with the secret scored 0 as `scanned`. The text is
+/// there more than once, and each is damaged here.
+#[test]
+fn a_secret_is_found_with_damaged_compiled_rules() {
+    for (text, kind) in [("ghp_", "github_pat"), ("AKIA", "aws_access_key")] {
+        let line = format!("let id = \"{}\";\n", synth::fake_secret(kind, 41));
+        let cache = copied_rules();
+        let file = rules_file(cache.path(), ".yxb");
+        let whole = fs::read(&file).unwrap();
+        let mut damaged = whole.clone();
+        for i in 0..whole.len() {
+            if whole[i..].starts_with(text.as_bytes()) {
+                damaged[i] ^= 1;
+            }
+        }
+        assert!(damaged != whole, "{text} is not in the rules");
+        fs::write(&file, &damaged).unwrap();
+        let r = scanner_in(cache.path()).scan_bytes("id.rs", line.as_bytes());
+        let t = only(&r);
+        assert_eq!(t.status, TargetStatus::Scanned);
+        assert_eq!(t.scores[&secret()], 95.0, "{text}");
+    }
+}
+
+/// A cached result is scored with the stored metadata alone, so damage to a
+/// weight there would change the score of a file scanned before.
+#[test]
+fn a_cached_result_keeps_its_score_with_damaged_metadata() {
+    let cache = copied_rules();
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("creds.rs");
+    fs::write(&f, aws_line(42)).unwrap();
+    age(&f);
+    let first = scanner_in(cache.path()).scan_paths(std::slice::from_ref(&f));
+    assert_eq!(only(&first).scores[&secret()], 95.0);
+    let side = rules_file(cache.path(), ".meta.json");
+    let whole = fs::read_to_string(&side).unwrap();
+    let damaged = whole.replace("\"weight\":95", "\"weight\":15");
+    assert!(damaged != whole, "no weight of 95");
+    fs::write(&side, damaged).unwrap();
+    let mut g = scanner_in(cache.path());
+    assert_eq!(g.scan_paths(std::slice::from_ref(&f)), first);
+    assert!(g.bundle_loaded(), "the metadata came from the rules");
+    let mut h = scanner_in(cache.path());
+    assert_eq!(h.scan_paths(std::slice::from_ref(&f)), first);
+    assert!(!h.bundle_loaded(), "the metadata was written again");
+}
+
 static HOOK_TARGET: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Path whose read time the hook records, and the recorded time.
 static TIME_TARGET: Mutex<Option<(PathBuf, Option<SystemTime>)>> = Mutex::new(None);
@@ -898,13 +975,7 @@ fn untrusted_baseline_ignored_for_claude_code_honoured_for_git() {
 
 #[test]
 fn close_cache_checkpoints_and_keeps_scanning() {
-    let cache = tempfile::tempdir().unwrap();
-    for e in fs::read_dir(shared_cache().join("bundles")).unwrap() {
-        let p = e.unwrap().path();
-        let dest = cache.path().join("bundles");
-        fs::create_dir_all(&dest).unwrap();
-        fs::copy(&p, dest.join(p.file_name().unwrap())).unwrap();
-    }
+    let cache = copied_rules();
     let d = tempfile::tempdir().unwrap();
     let f = d.path().join("creds.rs");
     fs::write(&f, aws_line(34)).unwrap();

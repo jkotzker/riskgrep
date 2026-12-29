@@ -1895,6 +1895,7 @@ version = "1.5.0"
 dependencies = [
  "blake3",
  "brush-parser",
+ "crc32fast",
  "flate2",
  "getrandom",
  "glob",

@@ -16,7 +16,7 @@ RiskGrep scores files with rules and simple structural checks, not with a model 
 ### Accidental exposure by a cooperative agent, not an adversary
 
 - **Not covered:** an agent or user who works around the checks on purpose. An agent with shell access running as the same user can edit the user configuration, write cache rows, replace the compiled rules bundle, or read a file through a path RiskGrep does not see.
-- **Why:** RiskGrep protects against accidental exposure. Ownership and mode checks on the cache directory keep other users out, but nothing stops a process with the same user's rights. A keyed integrity check on the bundle was considered and not adopted: a same-user attacker can read any key stored where the hook can read it. Accidental damage to the bundle, by a fault of the disk or of memory, is not always noticed either, and can keep a rule from matching ([#201](https://github.com/jkotzker/riskgrep/issues/201)).
+- **Why:** RiskGrep protects against accidental exposure. Ownership and mode checks on the cache directory keep other users out, but nothing stops a process with the same user's rights. A keyed integrity check on the bundle was considered and not adopted: a same-user attacker can read any key stored where the hook can read it. The checksum in the files of the compiled rules and of their metadata is for accidental damage to those files, by a fault of the disk or of memory; whoever changes a file on purpose can write a new one.
 - **How it shows up:** nothing is reported; the protection is absent by design.
 
 ### Files are checked, command output is not
@@ -274,9 +274,9 @@ Setting `on_unresolved = "ask"` or `"deny"` under `[claude_code]` prompts or blo
 
 ### The cache is trusted when it passes ownership and mode checks
 
-- **Not covered:** a same-user process writing cache rows or replacing the rules bundle (see the threat model above).
-- **Why:** cache integrity beyond ownership and mode checks is outside the threat model.
-- **How it shows up:** forged evidence rows are believed.
+- **Not covered:** a same-user process writing cache rows or replacing the rules bundle (see the threat model above), and accidental damage to the evidence database, whose rows have no checksum. The compiled rules and their metadata have one: damaged rules are compiled again, and damaged metadata is written again from the rules (`cargo test -p riskgrep-core --test bundle damage`).
+- **Why:** protection against changes made on purpose, beyond ownership and mode checks, is outside the threat model.
+- **How it shows up:** forged evidence rows are believed. Damaged compiled rules give one line on standard error (`cached bundle … is damaged`), which Claude Code shows only in its debug log when the hook prints it, and the scan that finds them takes as long as the first one after an install. If that is too long for the time budget of the Claude Code hook, calls that need the rules run out of time (`scan exceeded time budget`, so `on_error` applies unless a finding already decides), without that line, until `riskgrep rules compile` replaces them ([Cold rules cache](claude-code.md#cold-rules-cache)).
 
 ### Digests of files that hold low-entropy values
 
