@@ -602,6 +602,62 @@ fn rules_compile_warms_the_bundle_cache() {
     assert_eq!(bundle_files(home.path()), (1, 1));
 }
 
+/// Damaged compiled rules are compiled again, and one line says so; the
+/// result and the exit status are those of whole ones.
+#[test]
+fn damaged_compiled_rules_are_said_and_compiled_again() {
+    let home = tempfile::tempdir().unwrap();
+    let (dir, _, _) = key_dir();
+    let cache = riskgrep_core::paths::cache_dir_for(
+        Some(home.path().into()),
+        Some(home.path().join(".cache").into()),
+        cfg!(target_os = "macos"),
+    )
+    .unwrap();
+    let scan = || {
+        // Without the cached result, a scan needs the compiled rules.
+        for name in [
+            "evidence.sqlite",
+            "evidence.sqlite-wal",
+            "evidence.sqlite-shm",
+        ] {
+            let _ = fs::remove_file(cache.join(name));
+        }
+        let args = ["scan", "key.txt", "--fail-at", "secret=80"];
+        let mut c = riskgrep_in(home.path(), dir.path());
+        c.args(args).assert().code(1)
+    };
+    let whole = scan().get_output().stdout.clone();
+    let mut files = fs::read_dir(cache.join("bundles"))
+        .unwrap()
+        .map(|e| e.unwrap().path());
+    let file = files.find(|p| p.extension().is_some_and(|x| x == "yxb"));
+    let file = file.expect("the compiled rules");
+    let damage = || {
+        let mut bytes = fs::read(&file).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"AKIA").unwrap();
+        bytes[at] ^= 1;
+        fs::write(&file, bytes).unwrap();
+    };
+    let is_said = || predicate::str::is_match("cached bundle .*[.]yxb is damaged: ").unwrap();
+    damage();
+    let said = scan().stdout(whole.clone()).stderr(is_said());
+    let lines = said.get_output().stderr.split(|&b| b == b'\n').count();
+    assert_eq!(lines, 2, "one line");
+    scan().stdout(whole).stderr("");
+    damage();
+    let compile = || {
+        let mut c = riskgrep_in(home.path(), dir.path());
+        c.args(["rules", "compile"]).assert().code(0)
+    };
+    compile()
+        .stdout(predicate::str::starts_with("compiled "))
+        .stderr(is_said());
+    compile()
+        .stdout(predicate::str::starts_with("already compiled "))
+        .stderr("");
+}
+
 /// Runs `git` in `dir` with a clean environment, for fixtures.
 #[test]
 fn walk_limit_follows_on_error() {

@@ -219,6 +219,26 @@ impl Env {
             .expect("a cache")
     }
 
+    /// Changes the files of the rules cache whose names end with `ext`, and
+    /// gives those that it changed with what they held.
+    fn damage_rules(&self, ext: &str, change: fn(&mut Vec<u8>)) -> Vec<(PathBuf, Vec<u8>)> {
+        let dirs = CACHE_SUBDIRS.map(|d| self.home.path().join(d).join("bundles"));
+        let files = dirs.iter().flat_map(fs::read_dir).flatten();
+        let files = files.map(|e| e.unwrap().path());
+        let files = files.filter(|p| p.to_string_lossy().ends_with(ext));
+        let damaged = files.filter_map(|p| {
+            let whole = fs::read(&p).unwrap();
+            let mut bytes = whole.clone();
+            change(&mut bytes);
+            let changed = bytes != whole;
+            fs::write(&p, bytes).unwrap();
+            changed.then_some((p, whole))
+        });
+        let damaged: Vec<_> = damaged.collect();
+        assert!(!damaged.is_empty(), "no {ext} file was changed");
+        damaged
+    }
+
     fn git_init(&self) {
         let ok = start(
             Command::new("git")
@@ -289,6 +309,40 @@ impl Env {
         });
         self.run_bin(bin, input.to_string().as_bytes())
     }
+}
+
+/// Damage to the compiled rules, or to the metadata that scores a cached
+/// result, does not change a decision, and the file read is made whole.
+#[test]
+fn damaged_rules_files_do_not_change_a_decision() {
+    let e = Env::new();
+    e.long_budget();
+    let line = format!("id = \"{}\"\n", synth::fake_secret("aws_access_key", 61));
+    let f = e.write("id.txt", line.as_bytes());
+    let read = || e.run("Read", json!({ "file_path": f }));
+    let whole_again = |files: Vec<(PathBuf, Vec<u8>)>| {
+        let whole = files.iter().filter(|(p, b)| fs::read(p).unwrap() == *b);
+        assert!(whole.count() > 0, "no file is whole again");
+    };
+    let rules = e.damage_rules(".yxb", |bytes| {
+        for i in 0..bytes.len() - 4 {
+            if bytes[i..].starts_with(b"AKIA") {
+                bytes[i] ^= 1;
+            }
+        }
+    });
+    let scanned = read();
+    let (word, reason) = scanned.decision();
+    assert_eq!(word, "deny");
+    assert!(scanned.stderr.contains(" is damaged: "), "not said");
+    whole_again(rules);
+    let metadata = e.damage_rules(".meta.json", |bytes| {
+        let text = String::from_utf8(std::mem::take(bytes)).unwrap();
+        *bytes = text.replace("\"weight\":95", "\"weight\":15").into();
+    });
+    let cached = read();
+    assert_eq!(cached.decision(), (word, reason));
+    whole_again(metadata);
 }
 
 /// Starts executables the moment they are written while other threads keep

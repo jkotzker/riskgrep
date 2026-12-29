@@ -4,12 +4,18 @@ All notable changes to RiskGrep are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Upgrading
+
+- A zip archive whose entry has a truncated ZIP64 extra field is now `unscanned` (`zip central directory unreadable`), so `on_error` applies; it was read. `zip` 9.9.0 rejects it.
+
 ### Changed
 
+- `Cargo.lock` moves to `wasmtime` 48.0.12 (from 48.0.11), which fixes RUSTSEC-2026-0691, RUSTSEC-2026-0692, and RUSTSEC-2026-0693 (#207). RiskGrep does not build the affected features: they need WebAssembly on async fibers with the component model, the Winch compiler, or a `wasmtime` store with garbage collection, and `yara-x` 1.25.0 enables only the `cranelift` and `runtime` features (`cargo tree -e features -i wasmtime`). `zip` moves to 9.9.0 (from 9.6.1), with upstream fixes to how record lengths and end-of-central-directory records are checked; `blake3` to 1.8.9 (from 1.8.8), which fixes out-of-bounds reads in its AVX2 and AVX-512 code; `getrandom` to 0.4.4 (from 0.4.3); and `sha2` to 0.11.3 (from 0.11.1). Installing without `--locked` already resolves to these versions or newer. Scores on the evaluation corpora are unchanged (`cargo xtask eval`).
 - The Claude Code hook reads and scans two PDFs at a time when a call names several PDF files, on a machine with more than one processor. Each of the two helper programs may use 512 MiB of memory.
 
 ### Fixed
 
+- Damage to the compiled rules in the cache, by a fault of the disk or of memory, could keep a rule from matching without a word: with one flipped bit in the right place, a file with a GitHub token or an AWS access key ID scored 0 and was reported `scanned`. The compiled rules and the rule metadata stored beside them now end with a CRC-32, which is checked on every load. Rules that are damaged, cut short, or without a checksum are compiled again and replaced, with one line on standard error (`cached bundle … is damaged`); metadata like that is written again from the compiled rules. Results cached by an earlier version are not used, so none found with damaged rules is kept. 1.5.0 and earlier are affected (`cargo test -p riskgrep-core --test bundle damage` and `--test scanner damaged`) (#201).
 - PDFs that use up the time of a Claude Code hook call no longer hide a secret in a later PDF of the same call (#199). With the default budget of 2 seconds, a small PDF after 8 or more documents that never end was not read, so the call was asked about, or allowed with `on_error` and `on_partial` set to `allow`. Now the PDF files are also read from the last one on, each with an equal share of the time that is left, besides the time that its place in the call gave it before. With more than some 30 files that use up their time, one in the middle can still be missed. Documents inside one archive are still read one after the other (see [Known limitations](docs/known-limitations.md#pdfs-are-read-for-their-text-layer-by-a-second-program)).
 - On macOS, the helper program that reads PDFs ends when the program that started it is killed, as it does on Linux (#200). It went on until its own time was up, for up to half of `limits.time_budget_ms`, and kept a processor core busy.
 
