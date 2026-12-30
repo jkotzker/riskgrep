@@ -15,6 +15,8 @@ use riskgrep_core::synth::{self, pdf_lines, PdfDoc};
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
+#[cfg(target_os = "macos")]
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Once, OnceLock};
@@ -2541,6 +2543,47 @@ fn the_reader_ends_with_the_program_that_started_it() {
         program.wait().unwrap();
         wait("the reader goes on", &|| !runs(&pid));
         fs::remove_file(&pid_file).unwrap();
+    }
+}
+
+/// For a moment after the kill the program is no longer there to be watched,
+/// and still the reader's parent. When a reader starts just then, the pipes
+/// that break with the program can hide that it was not told, so here the test
+/// holds them, and a shell is the program. A slower machine has that moment
+/// later and for longer, so each delay is a part longer than the one before it.
+/// On Linux nothing but the pipes tells a reader that starts so late.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_reader_that_starts_while_its_program_ends_does_too() {
+    warm_up();
+    let start = "exec 3<&0; \"$0\" --serve <&3 2>/dev/null & echo $! >&2; wait";
+    for trial in 0..310 {
+        let after = Duration::from_micros(500).mul_f64(1.055f64.powi(trial / 5));
+        let mut program = Command::new("/bin/sh")
+            .args(["-c", start, HELPER])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _pipes = (program.stdin.take(), program.stdout.take());
+        let mut pid = String::new();
+        BufReader::new(program.stderr.take().unwrap())
+            .read_line(&mut pid)
+            .unwrap();
+        let pid: libc::pid_t = pid.trim().parse().unwrap();
+        std::thread::sleep(after);
+        program.kill().unwrap();
+        program.wait().unwrap();
+        let killed = Instant::now();
+        // SAFETY: signal 0 only asks whether the process is there.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                killed.elapsed() < Duration::from_secs(15),
+                "the reader goes on after a kill at {after:?}"
+            );
+            std::thread::sleep(Duration::from_micros(200));
+        }
     }
 }
 
