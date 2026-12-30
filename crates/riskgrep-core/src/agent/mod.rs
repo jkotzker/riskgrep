@@ -35,4 +35,4 @@ pub mod show;
 pub mod view;
 
 /// The stack size of the threads that scan and make views.
-pub const WORKER_STACK: usize = 16 << 20;
+pub const WORKER_STACK: usize = crate::scanner::WORKER_STACK;

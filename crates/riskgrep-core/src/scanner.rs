@@ -103,6 +103,10 @@ struct ScoringMeta {
     keys: HashMap<String, String>,
 }
 
+/// The stack size of the threads that scan for an agent hook, and of the one
+/// that reads documents ahead for them.
+pub(crate) const WORKER_STACK: usize = 16 << 20;
+
 /// No longer time budget is honoured; keeps deadline arithmetic far from
 /// overflow.
 const BUDGET_MAX: Duration = Duration::from_secs(24 * 60 * 60);

@@ -12,6 +12,7 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender};
+use std::thread::{Scope, ScopedJoinHandle};
 
 /// The least a document gets is the time of all divided by this: less may not
 /// be enough to start the reader. Of more documents than this that never end,
@@ -70,6 +71,18 @@ impl Shared {
 fn held(s: &Started) -> u64 {
     let members = s.p.container.iter().flat_map(|w| &w.extracted.members);
     members.map(|m| m.content.bytes.len() as u64).sum()
+}
+
+/// Start the thread that does `work` ahead, with the stack of the one that
+/// scans the rest.
+pub(super) fn start<'s, 'e>(
+    scope: &'s Scope<'s, 'e>,
+    work: impl FnOnce() + Send + 's,
+) -> io::Result<ScopedJoinHandle<'s, ()>> {
+    std::thread::Builder::new()
+        .name("riskgrep-ahead".into())
+        .stack_size(WORKER_STACK)
+        .spawn_scoped(scope, work)
 }
 
 /// Read and scan `docs` from the last one on until `end`. One that could not be
