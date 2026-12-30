@@ -167,9 +167,7 @@ impl Rest<'_, '_> {
         let mut had = HashMap::new();
         std::thread::scope(|scope| {
             // Without the thread the documents are read in their order alone.
-            let _ = std::thread::Builder::new()
-                .name("riskgrep-ahead".into())
-                .spawn_scoped(scope, move || ahead::read_all(docs, texts, end, shared, tx));
+            let _ = ahead::start(scope, move || ahead::read_all(docs, texts, end, shared, tx));
             for at in 0..waiting.len() {
                 shared.reaches(at);
                 while let Some(read) = shared.next(&rx, None) {

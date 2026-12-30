@@ -1019,3 +1019,29 @@ fn a_document_read_ahead_has_an_equal_share() {
     assert_eq!(ahead::share(all, all, 1, most), secs(16));
     assert_eq!(ahead::share(all, all, 4, secs(10)), secs(5));
 }
+
+/// The thread that scans as stored has the same room, so what it can scan the
+/// other one can.
+#[test]
+fn the_second_reader_has_the_stack_of_the_first() {
+    /// Goes down the stack from `top` until `room` bytes of it are used.
+    #[inline(never)]
+    fn deep(top: usize, room: usize) -> usize {
+        let frame = [0u8; 1024];
+        let here = std::hint::black_box(&frame).as_ptr() as usize;
+        match top.abs_diff(here) {
+            used if used < room => deep(top, room).max(used),
+            used => used,
+        }
+    }
+    // The rest is for what is in use already.
+    let room = WORKER_STACK / 4 * 3;
+    std::thread::scope(|scope| {
+        let work = move || {
+            let top = 0u8;
+            let top = std::hint::black_box(&top) as *const u8 as usize;
+            assert!(deep(top, room) >= room);
+        };
+        assert!(ahead::start(scope, work).unwrap().join().is_ok());
+    });
+}
