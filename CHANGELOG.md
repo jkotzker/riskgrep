@@ -4,9 +4,11 @@ All notable changes to RiskGrep are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [1.5.1] – 2026-12-29
+
 ### Upgrading
 
-- A zip archive whose entry has a truncated ZIP64 extra field is now `unscanned` (`zip central directory unreadable`), so `on_error` applies; it was read. `zip` 9.9.0 rejects it.
+- A zip archive with a truncated ZIP64 extra field in its central directory, on an entry that does not need the field, is now `unscanned` (`zip central directory unreadable`), so `on_error` applies; it was read. `zip` 9.9.0 rejects it.
 
 ### Changed
 
@@ -16,8 +18,8 @@ All notable changes to RiskGrep are recorded here. The format follows [Keep a Ch
 ### Fixed
 
 - Damage to the compiled rules in the cache, by a fault of the disk or of memory, could keep a rule from matching without a word: with one flipped bit in the right place, a file with a GitHub token or an AWS access key ID scored 0 and was reported `scanned`. The compiled rules and the rule metadata stored beside them now end with a CRC-32, which is checked on every load. Rules that are damaged, cut short, or without a checksum are compiled again and replaced, with one line on standard error (`cached bundle … is damaged`); metadata like that is written again from the compiled rules. Results cached by an earlier version are not used, so none found with damaged rules is kept. 1.5.0 and earlier are affected (`cargo test -p riskgrep-core --test bundle damage` and `--test scanner damaged`) (#201).
-- PDFs that use up the time of a Claude Code hook call no longer hide a secret in a later PDF of the same call (#199). With the default budget of 2 seconds, a small PDF after 8 or more documents that never end was not read, so the call was asked about, or allowed with `on_error` and `on_partial` set to `allow`. Now the PDF files are also read from the last one on, each with an equal share of the time that is left, besides the time that its place in the call gave it before. With more than some 30 files that use up their time, one in the middle can still be missed. Documents inside one archive are still read one after the other (see [Known limitations](docs/known-limitations.md#pdfs-are-read-for-their-text-layer-by-a-second-program)).
-- On macOS, the helper program that reads PDFs ends when the program that started it is killed, as it does on Linux (#200). It went on until its own time was up, for up to half of `limits.time_budget_ms`, and kept a processor core busy.
+- PDFs that use up the time of a Claude Code hook call no longer hide a secret in a later PDF of the same call, on a machine with more than one processor (#199). With the default budget of 2 seconds, a small PDF after 8 or more documents that never end was not read, so the call was asked about, or allowed with `on_error` and `on_partial` set to `allow`. Now the PDF files are also read from the last one on, each with an equal share of the time that is left, besides the time that its place in the call gave it before. With more than some 30 files that use up their time, one in the middle can still be missed. Documents inside one archive are still read one after the other, as are all documents on a machine with one processor (see [Known limitations](docs/known-limitations.md#pdfs-are-read-for-their-text-layer-by-a-second-program); `cargo test -p riskgrep-claude --test hook slow_pdfs` and `cargo test -p riskgrep-core --features agent --lib order_tests::a_document`).
+- On macOS, the helper program that reads PDFs ends when the program that started it is killed, as it does on Linux (#200). It went on until its own time was up, for up to half of `limits.time_budget_ms`, and kept a processor core busy (`cargo test -p riskgrep --test pdf the_reader_ends_with`).
 
 ## [1.5.0] – 2026-12-15
 
@@ -248,7 +250,8 @@ p95 latency targets, checked by `cargo xtask bench` on the release build with a 
 | `riskgrep scan -`, 1 MB | 50 ms | 17.05 ms |
 | `riskgrep git pre-commit`, 20 staged text files, uncached | 100 ms | 90.15 ms |
 
-[Unreleased]: https://github.com/jkotzker/riskgrep/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/jkotzker/riskgrep/compare/v1.5.1...HEAD
+[1.5.1]: https://github.com/jkotzker/riskgrep/releases/tag/v1.5.1
 [1.5.0]: https://github.com/jkotzker/riskgrep/releases/tag/v1.5.0
 [1.4.0]: https://github.com/jkotzker/riskgrep/releases/tag/v1.4.0
 [1.3.0]: https://github.com/jkotzker/riskgrep/releases/tag/v1.3.0

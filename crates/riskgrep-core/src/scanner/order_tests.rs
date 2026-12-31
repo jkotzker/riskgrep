@@ -553,7 +553,9 @@ fn a_call_with_time_reports_what_a_scan_does() {
 const PDF: &[u8] = b"%PDF-1.7\n";
 
 /// One of two pages that never ends. The first reader gives the one with the
-/// keys. The next gives none, or the file is gone when its `path` is given.
+/// keys. The next gives none, or the file is gone when its `path` is given. A
+/// reader notes that the page was given only once it has given it: one that is
+/// stopped before then, on a busy machine, leaves the page to the next.
 fn shrinking_pdf(name: &str, path: Option<&Path>) -> Vec<u8> {
     let path = path.map_or("", |p| p.to_str().unwrap());
     [PDF, format!("SHRINKS:{name}:{path};").as_bytes()].concat()
@@ -608,7 +610,9 @@ case $doc in
 *LATE:*) doc=${doc#*LATE:}; mkdir \"$0.${doc%%;*}\" && exec sleep 60 ;;
 *TAKES:*) doc=${doc#*TAKES:}; sleep \"${doc%%;*}\" ;;
 *SHRINKS:*) doc=${doc#*SHRINKS:}; doc=${doc%%;*}
-  if mkdir \"$0.${doc%%:*}\"; then rm -f \"${doc#*:}\"; printf \"$1\"; fi
+  if ! test -d \"$0.${doc%%:*}\"; then
+    printf \"$1\"; rm -f \"${doc#*:}\"; mkdir \"$0.${doc%%:*}\"
+  fi
   exec sleep 60 ;;
 esac";
         let body = format!("#!/bin/sh\nset -- '{part}'\n{takes}\nprintf '{whole}'\n");
@@ -960,14 +964,14 @@ fn much_text_read_ahead_takes_no_time_from_a_document_before_it() {
 fn what_was_read_ahead_stays_when_a_longer_turn_gives_less() {
     let check = |gone: bool| {
         let d = tempfile::tempdir().unwrap();
-        let mut files: Vec<_> = (0..13)
-            .map(|i| (format!("{i}.pdf"), PDF.to_vec()))
-            .collect();
+        // Read ahead, the last one gets a sixth of the 8 seconds, which is
+        // enough to start its reader on a busy machine. Its own turn is 2.
+        let mut files: Vec<_> = (0..7).map(|i| (format!("{i}.pdf"), PDF.to_vec())).collect();
         files[0].1 = slow_pdf(None);
-        let path = d.path().join("12.pdf");
+        let path = d.path().join("6.pdf");
         let name = if gone { "GONE" } else { "LESS" };
-        files[12].1 = shrinking_pdf(name, gone.then_some(&path));
-        let t = &documents_in(&d, &files, secs(8)).targets[12];
+        files[6].1 = shrinking_pdf(name, gone.then_some(&path));
+        let t = &documents_in(&d, &files, secs(8)).targets[6];
         assert_eq!(path.exists(), !gone);
         assert!(partial(t) && secret(t) >= 80.0, "{gone}: {:?}", t.status);
     };
