@@ -4,7 +4,7 @@ All notable changes to RiskGrep are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
-## [1.5.1] – 2026-12-29
+## [1.5.1] – 2026-12-31
 
 ### Upgrading
 
