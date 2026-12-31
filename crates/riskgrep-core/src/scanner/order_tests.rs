@@ -376,7 +376,7 @@ fn text_is_dropped_once_its_scan_is_final() {
         let Step::Scan(p) = g.prepare(job, true) else {
             panic!("the text is to be scanned");
         };
-        let mut started = g.start(engine, &mut yara, *p, None);
+        let mut started = g.texts(engine).start(&mut yara, *p, None);
         assert_eq!(!started.p.content.bytes.is_empty(), waits);
         for work in REST {
             g.work(engine, &mut yara, &mut started, work, None);
@@ -548,23 +548,74 @@ fn a_call_with_time_reports_what_a_scan_does() {
     assert_eq!(alone, call);
 }
 
-/// A document whose reader, a script, finds one page with this text in it.
+/// A document whose reader, a script, finds one page with a key, and one more
+/// that only the page's view shows.
 const PDF: &[u8] = b"%PDF-1.7\n";
+
+/// One of two pages that never ends. The first reader gives the one with the
+/// keys. The next gives none, or the file is gone when its `path` is given. A
+/// reader notes that the page was given only once it has given it: one that is
+/// stopped before then, on a busy machine, leaves the page to the next.
+fn shrinking_pdf(name: &str, path: Option<&Path>) -> Vec<u8> {
+    let path = path.map_or("", |p| p.to_str().unwrap());
+    [PDF, format!("SHRINKS:{name}:{path};").as_bytes()].concat()
+}
+
+/// One with a MiB of text that takes about as long to scan as to read.
+const HEAVY: &[u8] = b"%PDF-1.7\nHEAVY";
+
+/// One whose first reader never ends.
+fn late_pdf(name: &str) -> Vec<u8> {
+    [PDF, format!("LATE:{name};").as_bytes()].concat()
+}
+
+/// One whose first reader is killed.
+fn unlucky_pdf(name: &str) -> Vec<u8> {
+    [PDF, format!("ONCE:{name};").as_bytes()].concat()
+}
+
+/// One whose reader takes `seconds` for that, or never ends.
+fn slow_pdf(seconds: Option<f64>) -> Vec<u8> {
+    let takes = seconds.map_or("ENDLESS".into(), |s| format!("TAKES:{s};"));
+    [PDF, takes.as_bytes()].concat()
+}
 
 fn use_script() {
     static HELPER: OnceLock<TempDir> = OnceLock::new();
     HELPER.get_or_init(|| {
         use std::os::unix::fs::PermissionsExt;
-        let page = split_key(40);
+        let page = key(39) + &split_key(40);
         let octal = |b: &[u8]| b.iter().map(|b| format!("\\{b:03o}")).collect::<String>();
-        let mut answer = crate::pdf::GREETING.to_vec();
-        answer.extend(b"N\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0T\0");
-        answer.extend((page.len() as u32).to_le_bytes());
-        answer.extend(page.as_bytes());
-        answer.push(b'D');
+        let answer = |pages: u8, page: &str, end: &[u8]| {
+            let mut answer = crate::pdf::GREETING.to_vec();
+            answer.extend([b'N', pages, 0, 0, 0]);
+            answer.extend([0; 12]);
+            answer.extend(b"T\0");
+            answer.extend((page.len() as u32).to_le_bytes());
+            [&answer, page.as_bytes(), end].concat()
+        };
+        let (whole, part) = (answer(1, &page, b"D"), answer(2, &page, b""));
+        let (whole, part) = (octal(&whole), octal(&part));
         let d = tempfile::tempdir().unwrap();
+        let heavy: String = (0..40_000).map(key).collect();
+        fs::write(d.path().join("heavy"), answer(1, &heavy, b"D")).unwrap();
         let script = d.path().join("helper");
-        let body = format!("#!/bin/sh\nprintf '{}'\n", octal(&answer));
+        let takes = "doc=$(tr -cd 'A-Za-z0-9.:;/_-')
+case $doc in
+*HEAVY*) exec cat \"${0%/*}/heavy\" ;;
+*ENDLESS*) exec sleep 60 ;;
+*ONCE:*) doc=${doc#*ONCE:}; mkdir \"$0.${doc%%;*}\" && kill -KILL $$ ;;
+*LEAVES:*) doc=${doc#*LEAVES:}; rm \"${doc%%;*}\"; sleep 1.5 ;;
+*EARLY:*) doc=${doc#*EARLY:}; mkdir \"$0.${doc%%;*}\" || exec sleep 60 ;;
+*LATE:*) doc=${doc#*LATE:}; mkdir \"$0.${doc%%;*}\" && exec sleep 60 ;;
+*TAKES:*) doc=${doc#*TAKES:}; sleep \"${doc%%;*}\" ;;
+*SHRINKS:*) doc=${doc#*SHRINKS:}; doc=${doc%%;*}
+  if ! test -d \"$0.${doc%%:*}\"; then
+    printf \"$1\"; rm -f \"${doc#*:}\"; mkdir \"$0.${doc%%:*}\"
+  fi
+  exec sleep 60 ;;
+esac";
+        let body = format!("#!/bin/sh\nset -- '{part}'\n{takes}\nprintf '{whole}'\n");
         fs::write(&script, body).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         crate::pdf::use_helper_at(&script);
@@ -667,4 +718,334 @@ fn documents_in_archives_are_held_up_to_a_size() {
         assert_eq!(t.status, released);
         assert!(secret(t) >= 80.0);
     }
+}
+
+/// A call on `files` that has `time` for its documents, on the real clock.
+fn documents(files: &[(String, Vec<u8>)], time: Duration) -> Report {
+    documents_in(&tempfile::tempdir().unwrap(), files, time)
+}
+
+fn documents_in(d: &TempDir, files: &[(String, Vec<u8>)], time: Duration) -> Report {
+    use_script();
+    let paths: Vec<PathBuf> = files.iter().map(|(n, _)| d.path().join(n)).collect();
+    for (p, (_, data)) in paths.iter().zip(files) {
+        fs::write(p, data).unwrap();
+    }
+    // Compiling the rules is not what takes the time here.
+    let mut g = scanner();
+    g.load_engine();
+    g.ensure_meta();
+    let until = Instant::now() + time;
+    let call = Call {
+        until,
+        end: until,
+        tell: &mut |_| until,
+    };
+    let report = g.scan_files(&paths, Some(call));
+    let late = Instant::now().saturating_duration_since(until);
+    assert!(late < secs(1), "{late:?} over the time of the call");
+    report
+}
+
+/// Documents that take all the time they get leave some for each of the
+/// others, wherever it is, and take none that it had before from one that is
+/// slow and does end: half of what is left when its turn comes.
+#[test]
+fn a_document_is_read_among_others_that_never_end() {
+    let among = |at: usize| {
+        let mut files: Vec<_> = (0..13)
+            .map(|i| (format!("{i}.pdf"), slow_pdf(None)))
+            .collect();
+        files[at].1 = PDF.to_vec();
+        // Of 16 seconds the third in turn gets 2, and an equal share is 1.27.
+        let slow = if at == 0 { 3 } else { 2 };
+        files[slow].1 = slow_pdf(Some(1.4));
+        let report = documents(&files, secs(16));
+        for (i, t) in report.targets.iter().enumerate() {
+            if i == at || i == slow {
+                assert_eq!(t.status, TargetStatus::Scanned, "{at}: {i}");
+                assert!(secret(t) >= 80.0, "{at}: {i}");
+            } else {
+                let TargetStatus::Unscanned { reason } = &t.status else {
+                    panic!("{at}: {i}: {:?}", t.status);
+                };
+                assert_eq!(reason, "pdf reader ran out of time", "{at}: {i}");
+            }
+        }
+    };
+    // Together, since each of them waits for most of its 16 seconds.
+    std::thread::scope(|s| {
+        for at in [0, 6, 12] {
+            s.spawn(move || among(at));
+        }
+    });
+}
+
+/// A document that needs more than an equal share of the time is read again
+/// when its turn comes, as long as others leave it.
+#[test]
+fn a_document_cut_short_has_its_turn_in_the_order_of_the_call() {
+    let mut files: Vec<_> = (0..13)
+        .map(|i| (format!("{i}.pdf"), PDF.to_vec()))
+        .collect();
+    files[0].1 = slow_pdf(None);
+    // Of 8 seconds it gets 2, and an equal share is 0.5.
+    files[12].1 = slow_pdf(Some(1.0));
+    let report = documents(&files, secs(8));
+    for (i, t) in report.targets.iter().enumerate().skip(1) {
+        assert_eq!(t.status, TargetStatus::Scanned, "{i}");
+        assert!(secret(t) >= 80.0, "{i}");
+    }
+}
+
+/// An archive of documents that never end does not hold up the scan of one
+/// after it, nor is what it gave lost.
+#[test]
+fn a_document_is_scanned_while_those_of_an_archive_are_read() {
+    let mut members: Vec<(&str, Vec<u8>)> = vec![("first.pdf", PDF.to_vec())];
+    let names: Vec<String> = (0..12).map(|i| format!("{i}.pdf")).collect();
+    members.extend(names.iter().map(|n| (n.as_str(), slow_pdf(None))));
+    let files = [
+        ("docs.zip".to_string(), zip_of(&members)),
+        ("key.pdf".to_string(), PDF.to_vec()),
+    ];
+    for t in &documents(&files, secs(8)).targets {
+        assert!(secret(t) >= 80.0, "{}: {:?}", t.target, t.status);
+    }
+}
+
+/// Only the thread that scans reads the documents of an archive, so they have
+/// all of the time they would have without another document in the call.
+#[test]
+fn a_document_beside_an_archive_takes_no_time_from_it() {
+    let names: Vec<String> = (0..5).map(|i| format!("{i}.pdf")).collect();
+    let mut members: Vec<(&str, Vec<u8>)> =
+        names.iter().map(|n| (n.as_str(), slow_pdf(None))).collect();
+    // Of 20 seconds, 0.6 are left for it.
+    members.push(("last.pdf", PDF.to_vec()));
+    let files = [
+        ("docs.zip".to_string(), zip_of(&members)),
+        ("b.pdf".to_string(), PDF.to_vec()),
+    ];
+    for t in &documents(&files, secs(20)).targets {
+        assert!(secret(t) >= 80.0, "{}: {:?}", t.target, t.status);
+    }
+}
+
+/// Documents read by either thread give what a scan of each alone does, and
+/// are cached.
+#[test]
+fn documents_of_a_call_are_cached_whoever_reads_them() {
+    use_script();
+    let d = tempfile::tempdir().unwrap();
+    let texts: Vec<String> = (0..9).map(|i| format!("%PDF-1.7\n{i}")).collect();
+    let paths = old_files(d.path(), &texts);
+    let open = || {
+        let cfg = Config {
+            no_cache: false,
+            ..config()
+        };
+        RiskGrep::with_cache_dir(cfg, None, Some(d.path().join("cache"))).unwrap()
+    };
+    let until = clock::now() + secs(600);
+    let scan = |g: &mut RiskGrep| {
+        let call = Call {
+            until,
+            end: until,
+            tell: &mut |_| until,
+        };
+        g.scan_files(&paths, Some(call))
+    };
+    let mut g = open();
+    let report = scan(&mut g);
+    drop(g);
+    let alone = scanner().scan_paths(&paths);
+    assert_eq!(report.targets, alone.targets);
+    let mut g = open();
+    let (again, scans) = with_cost(|_, _| secs(1), || scan(&mut g));
+    assert_eq!(again.targets, alone.targets);
+    assert_eq!(scans, []);
+    assert!(!g.bundle_loaded(), "a document was not cached");
+}
+
+/// A document that was cut short has its turn in the order of the call when
+/// that is as long, as it is when the time budget of a target sets both.
+#[test]
+fn a_document_cut_short_is_read_again_in_a_turn_as_long() {
+    use_script();
+    let d = tempfile::tempdir().unwrap();
+    let paths = ["0.pdf", "1.pdf", "2.pdf"].map(|n| d.path().join(n));
+    for (path, doc) in paths
+        .iter()
+        .zip([slow_pdf(None), slow_pdf(None), late_pdf("B")])
+    {
+        fs::write(path, doc).unwrap();
+    }
+    let mut cfg = config();
+    cfg.limits.time_budget = secs(3);
+    let mut g = RiskGrep::new(cfg, None).unwrap();
+    g.load_engine();
+    g.ensure_meta();
+    let until = Instant::now() + secs(12);
+    let call = Call {
+        until,
+        end: until,
+        tell: &mut |_| until,
+    };
+    let t = &g.scan_files(&paths, Some(call)).targets[2];
+    assert_eq!(t.status, TargetStatus::Scanned);
+    assert!(secret(t) >= 80.0);
+}
+
+/// What the cache has of a document counts however short its turn is, when
+/// only the file's time has changed and the other thread cut it short.
+#[test]
+fn a_cached_document_cut_short_is_answered_from_the_cache() {
+    use_script();
+    let d = tempfile::tempdir().unwrap();
+    // Only its first reader ever ends.
+    let early = "%PDF-1.7\nEARLY:D;".to_string();
+    let doc = old_files(d.path(), &[early]).remove(0);
+    let cfg = Config {
+        no_cache: false,
+        ..config()
+    };
+    let cache = Some(d.path().join("cache"));
+    let mut g = RiskGrep::with_cache_dir(cfg, None, cache).unwrap();
+    assert!(secret(&g.scan_paths(std::slice::from_ref(&doc)).targets[0]) >= 80.0);
+    let file = File::options().write(true).open(&doc).unwrap();
+    file.set_modified(SystemTime::now() - secs(1800)).unwrap();
+    let mut paths: Vec<PathBuf> = (0..4).map(|i| d.path().join(format!("{i}.pdf"))).collect();
+    for p in &paths {
+        fs::write(p, slow_pdf(None)).unwrap();
+    }
+    paths.push(doc);
+    let until = Instant::now() + secs(8);
+    let call = Call {
+        until,
+        end: until,
+        tell: &mut |_| until,
+    };
+    let t = &g.scan_files(&paths, Some(call)).targets[4];
+    assert_eq!(t.status, TargetStatus::Scanned);
+    assert!(secret(t) >= 80.0);
+}
+
+/// Two readers at once can be more than the machine has memory for. One that
+/// is killed then costs no document: it is read again in its turn.
+#[test]
+fn a_document_whose_reader_was_killed_beside_another_is_read_again() {
+    let files = [
+        ("0.pdf".to_string(), slow_pdf(Some(1.0))),
+        ("1.pdf".to_string(), unlucky_pdf("A")),
+    ];
+    for t in &documents(&files, secs(20)).targets {
+        assert_eq!(t.status, TargetStatus::Scanned, "{}", t.target);
+        assert!(secret(t) >= 80.0, "{}", t.target);
+    }
+}
+
+/// Scanning what was read ahead does not take the time of a document before it.
+#[test]
+fn much_text_read_ahead_takes_no_time_from_a_document_before_it() {
+    let mut files: Vec<_> = (0..14)
+        .map(|i| (format!("{i}.pdf"), HEAVY.to_vec()))
+        .collect();
+    // Of 12 seconds it gets 6, the next one 3, and an equal share is 0.9.
+    files[0].1 = slow_pdf(None);
+    files[1].1 = slow_pdf(Some(1.5));
+    let t = &documents(&files, secs(12)).targets[1];
+    assert!(secret(t) >= 80.0, "{:?}", t.status);
+}
+
+/// What a document gave when it was read ahead stays when it gives less, or
+/// is gone, in its own turn.
+#[test]
+fn what_was_read_ahead_stays_when_a_longer_turn_gives_less() {
+    let check = |gone: bool| {
+        let d = tempfile::tempdir().unwrap();
+        // Read ahead, the last one gets a sixth of the 8 seconds, which is
+        // enough to start its reader on a busy machine. Its own turn is 2.
+        let mut files: Vec<_> = (0..7).map(|i| (format!("{i}.pdf"), PDF.to_vec())).collect();
+        files[0].1 = slow_pdf(None);
+        let path = d.path().join("6.pdf");
+        let name = if gone { "GONE" } else { "LESS" };
+        files[6].1 = shrinking_pdf(name, gone.then_some(&path));
+        let t = &documents_in(&d, &files, secs(8)).targets[6];
+        assert_eq!(path.exists(), !gone);
+        assert!(partial(t) && secret(t) >= 80.0, "{gone}: {:?}", t.status);
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| check(false));
+        s.spawn(|| check(true));
+    });
+}
+
+/// What the second thread is still reading counts when the first finds the
+/// file gone meanwhile.
+#[test]
+fn a_document_being_read_ahead_counts_when_its_file_is_gone() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("1.pdf");
+    let leaves = format!("LEAVES:{};", path.to_str().unwrap());
+    let files = [
+        ("0.pdf".to_string(), slow_pdf(Some(0.7))),
+        ("1.pdf".to_string(), [PDF, leaves.as_bytes()].concat()),
+    ];
+    let t = &documents_in(&d, &files, secs(12)).targets[1];
+    assert!(!path.exists());
+    assert_eq!(t.status, TargetStatus::Scanned);
+    assert!(secret(t) >= 80.0);
+}
+
+/// What the first thread has read whole stays when the second was cut short
+/// at the same document.
+#[test]
+fn a_document_read_whole_stays_when_the_other_thread_is_cut_short() {
+    let files = [
+        ("0.pdf".to_string(), slow_pdf(Some(0.7))),
+        ("1.pdf".to_string(), late_pdf("C")),
+    ];
+    // The second thread begins first, and never has an end of it.
+    let t = &documents(&files, secs(6)).targets[1];
+    assert_eq!(t.status, TargetStatus::Scanned);
+    assert!(secret(t) >= 80.0);
+}
+
+/// Each document has an equal share of the time left, but enough for a reader
+/// among very many, and never more than its turn alone would be.
+#[test]
+fn a_document_read_ahead_has_an_equal_share() {
+    let (all, most) = (secs(32), secs(100));
+    assert_eq!(ahead::share(all, all, 4, most), secs(8));
+    assert_eq!(ahead::share(secs(9), all, 3, most), secs(3));
+    assert_eq!(ahead::share(all, all, 320, most), secs(1));
+    assert_eq!(ahead::share(all, all, 1, most), secs(16));
+    assert_eq!(ahead::share(all, all, 4, secs(10)), secs(5));
+}
+
+/// The thread that scans as stored has the same room, so what it can scan the
+/// other one can.
+#[test]
+fn the_second_reader_has_the_stack_of_the_first() {
+    /// Goes down the stack from `top` until `room` bytes of it are used.
+    #[inline(never)]
+    fn deep(top: usize, room: usize) -> usize {
+        let frame = [0u8; 1024];
+        let here = std::hint::black_box(&frame).as_ptr() as usize;
+        match top.abs_diff(here) {
+            used if used < room => deep(top, room).max(used),
+            used => used,
+        }
+    }
+    // The rest is for what is in use already.
+    let room = WORKER_STACK / 4 * 3;
+    std::thread::scope(|scope| {
+        let work = move || {
+            let top = 0u8;
+            let top = std::hint::black_box(&top) as *const u8 as usize;
+            assert!(deep(top, room) >= room);
+        };
+        assert!(ahead::start(scope, work).unwrap().join().is_ok());
+    });
 }

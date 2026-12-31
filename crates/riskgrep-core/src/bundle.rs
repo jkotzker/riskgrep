@@ -133,6 +133,35 @@ fn collect_meta(rules: &yara_x::Rules, rulesets: &[&Ruleset]) -> Result<HashMap<
 
 type Cached = (yara_x::Rules, HashMap<String, RuleMeta>);
 
+/// The length of [`checksum_line`].
+const CHECKSUM_LEN: usize = 16;
+
+/// The line that ends each file of the rules cache: the CRC-32 of the bundle's
+/// key and of what comes before the line, so that a whole file of another
+/// bundle under this one's name does not pass either. YARA-X loads many
+/// damaged rules as they are, and a rule can then stop matching. The checksum
+/// is there for a fault of the disk or of memory, not for a change made on
+/// purpose, and it is cheap because the metadata is read on every cached
+/// result: a CRC-32 finds any damage within 32 bits in a row, and misses other
+/// damage about once in 2^32.
+fn checksum_line(key: &str, content: &[u8]) -> [u8; CHECKSUM_LEN] {
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(key.as_bytes());
+    crc.update(content);
+    let mut line = *b"\ncrc32:........\n";
+    let hex = format!("{:08x}", crc.finalize());
+    line[7..15].copy_from_slice(hex.as_bytes());
+    line
+}
+
+/// The content of a file of the rules cache for the bundle `key`, without its
+/// checksum. `None` when that is missing, as in a file cut short or written by
+/// 1.5.0 or earlier, or does not match.
+fn checked<'a>(key: &str, bytes: &'a [u8]) -> Option<&'a [u8]> {
+    let (content, line) = bytes.split_last_chunk::<CHECKSUM_LEN>()?;
+    (*line == checksum_line(key, content)).then_some(content)
+}
+
 /// Check that `cache_dir` and `dir` are directories owned by the current user
 /// (tightening a loose mode) and that `file`, if present, is a private
 /// regular file owned by the current user. `Ok(false)` means something does
@@ -180,18 +209,29 @@ fn check_private(
 fn read_cached(
     cache_dir: &Path,
     dir: &Path,
-    file: &Path,
+    key: &str,
     rulesets: &[&Ruleset],
 ) -> std::result::Result<Option<Cached>, String> {
+    let file = &rules_path(dir, key);
     if !check_private(cache_dir, dir, file, "cached bundle")? {
         return Ok(None);
     }
     let bytes = fs::read(file).map_err(|e| format!("cached bundle {}: {e}", file.display()))?;
-    let rules = yara_x::Rules::deserialize(&bytes)
+    let content = checked(key, &bytes).ok_or_else(|| {
+        format!(
+            "cached bundle {} is damaged: its checksum is missing or does not match",
+            file.display()
+        )
+    })?;
+    let rules = yara_x::Rules::deserialize(content)
         .map_err(|e| format!("cached bundle {} is invalid: {e}", file.display()))?;
     let meta = collect_meta(&rules, rulesets)
         .map_err(|e| format!("cached bundle {} is invalid: {e}", file.display()))?;
     Ok(Some((rules, meta)))
+}
+
+fn rules_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.yxb"))
 }
 
 fn sidecar_path(dir: &Path, key: &str) -> std::path::PathBuf {
@@ -200,8 +240,8 @@ fn sidecar_path(dir: &Path, key: &str) -> std::path::PathBuf {
 
 /// The rule metadata stored beside the bundle `key`, so scoring cached
 /// evidence needs no compiled rules. `None` when the sidecar is missing,
-/// fails the privacy checks, or does not parse; the caller then loads the
-/// full bundle (which rewrites the sidecar).
+/// fails the privacy checks, is damaged, or does not parse; the caller then
+/// loads the full bundle (which rewrites the sidecar).
 pub fn load_meta_sidecar(cache_dir: &Path, key: &str) -> Option<HashMap<String, RuleMeta>> {
     let dir = cache_dir.join("bundles");
     let file = sidecar_path(&dir, key);
@@ -212,7 +252,7 @@ pub fn load_meta_sidecar(cache_dir: &Path, key: &str) -> Option<HashMap<String, 
         return None;
     }
     let bytes = fs::read(&file).ok()?;
-    let meta: BTreeMap<String, RuleMeta> = serde_json::from_slice(&bytes).ok()?;
+    let meta: BTreeMap<String, RuleMeta> = serde_json::from_slice(checked(key, &bytes)?).ok()?;
     let valid = |m: &RuleMeta| {
         (-100.0..=100.0).contains(&m.weight)
             && m.family_cap.is_none_or(|c| (0.0..=100.0).contains(&c))
@@ -233,20 +273,24 @@ pub(crate) struct Unsaved {
 }
 
 impl Unsaved {
-    /// Write it, which waits for the disk. Each file is synced before it gets
-    /// its name: yara-x checks the structure of the rules it reads back, not
-    /// every byte, so a file torn by a crash could load as other rules. Cut off
-    /// at any moment, it leaves whole files and perhaps a temporary one, which
+    /// Write it, which waits for the disk. Each file ends with its checksum
+    /// ([`checksum_line`]) and is synced before it gets its name, so that a
+    /// crash does not leave a torn one to compile again. Cut off at any moment,
+    /// it leaves whole files and perhaps a temporary one, which
     /// [`prune_bundles`] removes. The error is the warning to give.
     pub(crate) fn save(self) -> std::result::Result<(), String> {
         if let Some(bytes) = &self.rules {
-            let file = self.dir.join(format!("{}.yxb", self.key));
-            write_atomic(&self.dir, &file, bytes).map_err(|e| format!("cache not written: {e}"))?;
+            let file = rules_path(&self.dir, &self.key);
+            write_atomic(&self.dir, &file, &self.key, bytes)
+                .map_err(|e| format!("cache not written: {e}"))?;
         }
         let sorted: BTreeMap<&String, &RuleMeta> = self.meta.iter().collect();
         serde_json::to_vec(&sorted)
             .map_err(|e| err(format!("rule metadata: {e}")))
-            .and_then(|json| write_atomic(&self.dir, &sidecar_path(&self.dir, &self.key), &json))
+            .and_then(|json| {
+                let file = sidecar_path(&self.dir, &self.key);
+                write_atomic(&self.dir, &file, &self.key, &json)
+            })
             .map_err(|e| format!("rule metadata not written: {e}"))
     }
 }
@@ -316,10 +360,9 @@ pub(crate) fn load_or_compile_unsaved(
     let hash = key.to_string();
     let stopwords = merge_stopwords(rulesets)?;
     let dir = cache_dir.join("bundles");
-    let file = dir.join(format!("{hash}.yxb"));
 
     let mut cache_warning = None;
-    match read_cached(cache_dir, &dir, &file, rulesets) {
+    match read_cached(cache_dir, &dir, key, rulesets) {
         Ok(Some((rules, meta))) => {
             let b = Bundle {
                 rules,
@@ -388,7 +431,8 @@ fn compile_bundle(
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn write_atomic(dir: &Path, file: &Path, bytes: &[u8]) -> Result<()> {
+/// Write `content` and its checksum to `file` in `dir`, whole or not at all.
+fn write_atomic(dir: &Path, file: &Path, key: &str, content: &[u8]) -> Result<()> {
     let io = |e: std::io::Error| err(format!("{}: {e}", file.display()));
     ensure_private_dir(dir).map_err(io)?;
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -402,7 +446,8 @@ fn write_atomic(dir: &Path, file: &Path, bytes: &[u8]) -> Result<()> {
         .open(&tmp)
         .map_err(io)?;
     let res = f
-        .write_all(bytes)
+        .write_all(content)
+        .and_then(|_| f.write_all(&checksum_line(key, content)))
         .and_then(|_| f.sync_all())
         .and_then(|_| fs::set_permissions(&tmp, Permissions::from_mode(0o600)))
         .and_then(|_| fs::rename(&tmp, file));
@@ -543,7 +588,26 @@ pub fn prune_bundles(
 
 #[cfg(test)]
 mod tests {
-    use super::YARA_X_VERSION;
+    use super::{checked, checksum_line, YARA_X_VERSION};
+
+    #[test]
+    fn any_flipped_bit_or_cut_is_found_by_the_checksum() {
+        let content = b"some rules\n";
+        let whole = [&content[..], &checksum_line("key", content)].concat();
+        assert!(whole.ends_with(b"\ncrc32:a924c4ba\n"));
+        assert_eq!(checked("key", &whole), Some(&content[..]));
+        assert_eq!(checked("kex", &whole), None);
+        for bit in 0..whole.len() * 8 {
+            let mut bytes = whole.clone();
+            bytes[bit / 8] ^= 1 << (bit % 8);
+            assert_eq!(checked("key", &bytes), None, "bit {bit}");
+        }
+        for len in 0..whole.len() {
+            assert_eq!(checked("key", &whole[..len]), None, "first {len} bytes");
+        }
+        assert_eq!(checked("key", content), None);
+        assert_eq!(checked("key", &checksum_line("key", b"")), Some(&b""[..]));
+    }
 
     /// The cache key must change whenever the engine does, so the constant
     /// has to track the exact `yara-x` pin in `Cargo.toml`.

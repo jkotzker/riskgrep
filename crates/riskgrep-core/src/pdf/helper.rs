@@ -20,6 +20,8 @@
 use super::{exit, frame, text, Refusal, Request, GREETING, SERVE};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs::File;
+#[cfg(target_os = "macos")]
+use std::io::ErrorKind;
 use std::io::{Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::fd::FromRawFd;
@@ -29,7 +31,8 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 /// helper, as intended.
 const STACK: usize = 16 << 20;
 
-/// Descriptors this process has: its three standard streams.
+/// Descriptors this process has: its three standard streams. On macOS there is
+/// one more, opened before the limit, that opens nothing ([`Parent`]).
 const DESCRIPTORS: u64 = 3;
 
 /// Descriptors above those that a program may have passed on.
@@ -97,6 +100,78 @@ extern "C" fn on_signal(signal: libc::c_int) {
     })
 }
 
+/// The end of the program that started this one. Linux ends the helper with it
+/// ([`confine`]); macOS only tells, through a descriptor that has to be there
+/// before the limits are.
+#[cfg(target_os = "macos")]
+struct Parent {
+    queue: libc::c_int,
+}
+
+#[cfg(target_os = "macos")]
+impl Parent {
+    /// `None` when the system does not say. Its own timer ends the helper then.
+    fn watched() -> Option<Parent> {
+        // SAFETY: a plain system call.
+        let parent = || unsafe { libc::getppid() };
+        let first = parent();
+        let watched = Parent::of(first);
+        if Parent::ended(first, watched.as_ref().err(), parent()) {
+            leave(exit::USAGE);
+        }
+        watched.ok()
+    }
+
+    /// Ask to be told of the end of the process `parent`.
+    fn of(parent: libc::pid_t) -> std::io::Result<Parent> {
+        // SAFETY: plain system calls; `ends` lives through the call.
+        unsafe {
+            let queue = libc::kqueue();
+            if queue < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let ends = libc::kevent {
+                ident: parent as libc::uintptr_t,
+                filter: libc::EVFILT_PROC,
+                flags: libc::EV_ADD,
+                fflags: libc::NOTE_EXIT,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            let none = std::ptr::null_mut();
+            match libc::kevent(queue, &ends, 1, none, 0, std::ptr::null()) {
+                0 => Ok(Parent { queue }),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        }
+    }
+
+    /// Whether the program had ended by the time it was watched: the parent
+    /// was `first`, watching it failed with `error`, and it is `now` after.
+    fn ended(first: libc::pid_t, error: Option<&std::io::Error>, now: libc::pid_t) -> bool {
+        // One that ended leaves the helper to `launchd`, which starts none, but
+        // only a moment after there is no such process to watch any more.
+        let gone = error.is_some_and(|e| e.raw_os_error() == Some(libc::ESRCH));
+        gone || first == 1 || now != first
+    }
+
+    /// End this process when the program ends.
+    fn follow(self) {
+        // SAFETY: `event` lives through the calls, and there is room for one.
+        unsafe {
+            let mut event: libc::kevent = std::mem::zeroed();
+            loop {
+                let none = std::ptr::null();
+                match libc::kevent(self.queue, none, 0, &mut event, 1, none.cast()) {
+                    1 if event.flags & libc::EV_ERROR == 0 => leave(exit::USAGE),
+                    -1 if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted => {}
+                    _ => return,
+                }
+            }
+        }
+    }
+}
+
 /// Set the limits that do not depend on the request.
 fn confine() {
     // SAFETY: plain system calls on values that live through them; the
@@ -125,6 +200,11 @@ fn confine() {
         libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
         for fd in DESCRIPTORS as libc::c_int..INHERITED_MAX {
             libc::close(fd);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(parent) = Parent::watched() {
+            // Without the thread the timer ends the helper.
+            let _ = std::thread::Builder::new().spawn(|| parent.follow());
         }
         #[cfg(target_os = "linux")]
         {
@@ -306,4 +386,40 @@ pub fn serve(read: fn(Vec<u8>, &mut Answer)) -> ! {
         .spawn(move || read(data, &mut answer));
     let finished = reader.is_ok_and(|thread| thread.join().is_ok());
     leave(if finished { 0 } else { exit::CRASHED })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::io::Error;
+
+    /// A program that is killed is gone for the system a moment before its
+    /// helper gets another parent.
+    #[test]
+    fn a_parent_that_can_no_longer_be_watched_has_ended() {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        // Ended, and still there until it is waited for.
+        // SAFETY: `info` lives through the call.
+        let done = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let how = libc::WEXITED | libc::WNOWAIT;
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, how)
+        };
+        assert_eq!(done, 0);
+        let error = Parent::of(pid).err();
+        child.wait().unwrap();
+        assert_eq!(error.as_ref().unwrap().raw_os_error(), Some(libc::ESRCH));
+        assert!(Parent::ended(pid, error.as_ref(), pid));
+    }
+
+    #[test]
+    fn a_parent_is_there_unless_the_system_says_that_it_ended() {
+        assert!(!Parent::ended(7, None, 7));
+        for other in [libc::EACCES, libc::EMFILE, libc::ENOMEM, libc::EPERM] {
+            assert!(!Parent::ended(7, Some(&Error::from_raw_os_error(other)), 7));
+        }
+        assert!(Parent::ended(7, None, 1));
+        assert!(Parent::ended(1, None, 1));
+    }
 }

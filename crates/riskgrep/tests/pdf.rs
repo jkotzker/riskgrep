@@ -15,6 +15,8 @@ use riskgrep_core::synth::{self, pdf_lines, PdfDoc};
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
+#[cfg(target_os = "macos")]
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Once, OnceLock};
@@ -1626,6 +1628,13 @@ const SHORT: u32 = 8_000;
 /// `riskgrep scan` of `files` in `dir` within `budget`, with the evidence cache
 /// when `cached`.
 fn scan_files(dir: &Path, budget: u32, cached: bool, files: &[&str]) -> Output {
+    let mut scan = scan_command(dir, budget, files);
+    scan.args((!cached).then_some("--no-cache"));
+    scan.output().unwrap()
+}
+
+/// That scan, with the evidence cache.
+fn scan_command(dir: &Path, budget: u32, files: &[&str]) -> Command {
     // Compiling the rules takes longer than everything else here, so the runs
     // with one budget share one cache of them.
     static HOMES: OnceLock<tempfile::TempDir> = OnceLock::new();
@@ -1640,16 +1649,14 @@ fn scan_files(dir: &Path, budget: u32, cached: bool, files: &[&str]) -> Output {
         homes
     });
     let home = homes.path().join(budget.to_string());
-    Command::new(dir.join("riskgrep"))
-        .arg("scan")
+    let mut scan = Command::new(dir.join("riskgrep"));
+    scan.arg("scan")
         .args(files)
         .args(["--format", "json"])
-        .args((!cached).then_some("--no-cache"))
         .current_dir(dir)
         .env("HOME", &home)
-        .env("XDG_CACHE_HOME", home.join(".cache"))
-        .output()
-        .unwrap()
+        .env("XDG_CACHE_HOME", home.join(".cache"));
+    scan
 }
 
 /// The report in the output of a scan.
@@ -2493,6 +2500,91 @@ fn the_reader_can_open_no_file_and_no_socket() {
         a.text(at),
         b"file false socket false left open false core 0"
     );
+}
+
+/// Whether the process `pid` is there and has not ended.
+fn runs(pid: &str) -> bool {
+    let out = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+    let state = String::from_utf8(out.unwrap().stdout).unwrap();
+    !state.trim().is_empty() && !state.trim().starts_with('Z')
+}
+
+/// The program can be killed at any time, as a hook is when its agent waits no
+/// longer. The reader has 30 s for the document, which never ends.
+#[test]
+fn the_reader_ends_with_the_program_that_started_it() {
+    let dir = installed(Some(&format!(
+        "echo $$ > \"${{0%/*}}/pid\"; exec '{HELPER}' \"$@\""
+    )));
+    fs::write(dir.path().join("a.pdf"), synth::pdf_endless("Cover")).unwrap();
+    // The rules are there, so that the reader starts soon.
+    fs::write(dir.path().join("b.txt"), "notes").unwrap();
+    scan_files(dir.path(), LONG, false, &["b.txt"]);
+    let pid_file = dir.path().join("pid");
+    let wait = |what: &str, until: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !until() {
+            assert!(start.elapsed() < Duration::from_secs(15), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    for after in [0, 50, 500] {
+        let mut program = scan_command(dir.path(), LONG, &["a.pdf"])
+            .arg("--no-cache")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = || fs::read_to_string(&pid_file).unwrap_or_default();
+        wait("no reader", &|| pid().ends_with('\n'));
+        let pid = pid().trim().to_string();
+        std::thread::sleep(Duration::from_millis(after));
+        assert!(after == 0 || runs(&pid), "{after} ms");
+        program.kill().unwrap();
+        program.wait().unwrap();
+        wait("the reader goes on", &|| !runs(&pid));
+        fs::remove_file(&pid_file).unwrap();
+    }
+}
+
+/// For a moment after the kill the program is no longer there to be watched,
+/// and still the reader's parent. When a reader starts just then, the pipes
+/// that break with the program can hide that it was not told, so here the test
+/// holds them, and a shell is the program. A slower machine has that moment
+/// later and for longer, so each delay is a part longer than the one before it.
+/// On Linux nothing but the pipes tells a reader that starts so late.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_reader_that_starts_while_its_program_ends_does_too() {
+    warm_up();
+    let start = "exec 3<&0; \"$0\" --serve <&3 2>/dev/null & echo $! >&2; wait";
+    for trial in 0..310 {
+        let after = Duration::from_micros(500).mul_f64(1.055f64.powi(trial / 5));
+        let mut program = Command::new("/bin/sh")
+            .args(["-c", start, HELPER])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _pipes = (program.stdin.take(), program.stdout.take());
+        let mut pid = String::new();
+        BufReader::new(program.stderr.take().unwrap())
+            .read_line(&mut pid)
+            .unwrap();
+        let pid: libc::pid_t = pid.trim().parse().unwrap();
+        std::thread::sleep(after);
+        program.kill().unwrap();
+        program.wait().unwrap();
+        let killed = Instant::now();
+        // SAFETY: signal 0 only asks whether the process is there.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                killed.elapsed() < Duration::from_secs(15),
+                "the reader goes on after a kill at {after:?}"
+            );
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
 }
 
 #[test]

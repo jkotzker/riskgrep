@@ -875,3 +875,38 @@ fn slow_members_are_read_one_at_a_time_while_there_is_time() {
         }
     );
 }
+
+/// Whether a document is worth another turn: when time ended, wherever that
+/// was noticed, or when its reader failed, but not when it cannot be read.
+#[test]
+fn a_document_not_read_for_lack_of_time_or_a_reader_is_unfinished() {
+    use crate::pdf::client::Fault;
+    let with = |cause: Cause| {
+        let mut x = Extracted::new("pdf");
+        x.unread.push(Unread {
+            seq: 2,
+            last: 9,
+            path: None,
+            cause,
+            partly: false,
+        });
+        x.unfinished()
+    };
+    let failed = |why: &str| Extracted::failed("pdf", why.into()).unfinished();
+    let time = Fault::Time.reason();
+    assert_eq!(failed("timeout"), Some(Unfinished::Time));
+    assert_eq!(failed(time), Some(Unfinished::Time));
+    assert_eq!(with(Cause::Scan(time.into())), Some(Unfinished::Time));
+    let limit = |key: &str| with(Cause::Limit(key.into()));
+    assert_eq!(limit("limits.time_budget_ms"), Some(Unfinished::Time));
+    assert_eq!(limit("limits.container_members"), None);
+    for fault in [Fault::Killed, Fault::NotStarted, Fault::Memory] {
+        assert_eq!(failed(fault.reason()), Some(Unfinished::Failed));
+        let cause = Cause::Scan(fault.reason().into());
+        assert_eq!(with(cause), Some(Unfinished::Failed));
+    }
+    assert_eq!(failed(PANICKED), Some(Unfinished::Failed));
+    assert_eq!(failed("pdf is encrypted"), None);
+    assert_eq!(with(Cause::Corrupt), None);
+    assert_eq!(Extracted::new("pdf").unfinished(), None);
+}

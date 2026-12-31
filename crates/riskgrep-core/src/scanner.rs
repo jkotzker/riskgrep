@@ -10,7 +10,7 @@ use crate::cache::{Cache, ContainerRow, Entry, StatKey};
 use crate::classify::{self, Content, FileClass, Known, Limits, Source, Tail};
 use crate::clock;
 use crate::config::{self, Config};
-use crate::container::{self, Cause, Extracted, Extractor, Late, Unread};
+use crate::container::{self, Cause, Extracted, Extractor, Late, Unfinished, Unread};
 use crate::engine::{Engine, Scan, ScanError};
 use crate::meta::RuleMeta;
 use crate::model::{
@@ -30,9 +30,14 @@ use std::ops::RangeInclusive;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{mpsc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
+
+mod ahead;
+mod rest;
+
+use rest::{Documents, Rest};
 
 /// Test hook: called with the resolved path after a file's content has been
 /// read and before the file is re-examined for changes.
@@ -97,6 +102,10 @@ struct ScoringMeta {
     meta: HashMap<String, RuleMeta>,
     keys: HashMap<String, String>,
 }
+
+/// The stack size of the threads that scan for an agent hook, and of the one
+/// that reads documents ahead for them.
+pub(crate) const WORKER_STACK: usize = 16 << 20;
 
 /// No longer time budget is honoured; keeps deadline arithmetic far from
 /// overflow.
@@ -469,7 +478,7 @@ enum Own {
     Done(OwnScan),
 }
 
-/// A target whose scan has begun. [`RiskGrep::start`] scans its content and
+/// A target whose scan has begun. [`Texts::start`] scans its content and
 /// the members of an ordinary container as stored. What is left to do is
 /// [`Work`] that never takes away from what that found.
 struct Started {
@@ -500,7 +509,8 @@ enum Work {
 /// the scans already made, while one archive can take all the time there is.
 /// The members of the archives have views too, after all of the archives.
 /// Containers of a slow format come after all of that, so that one which takes
-/// all the time left costs nothing but others of its kind.
+/// all the time left costs nothing but others of its kind, which a second
+/// thread reads meanwhile ([`ahead`]).
 const REST: [Work; 5] = [
     Work::Views,
     Work::Read(Late::Behind),
@@ -575,8 +585,9 @@ impl Started {
 
 /// A file of a call whose result is not final yet.
 enum Waiting {
-    /// Nothing of it is read but that it holds a container to read late.
-    Job(Job, Late),
+    /// Nothing of it is read but that it holds a container to read late (see
+    /// [`PutOff`]).
+    Job(Job, Late, Option<Box<Pending>>),
     Started(Box<Started>),
     No,
 }
@@ -608,10 +619,14 @@ pub(crate) struct Call<'t> {
     pub(crate) tell: &'t mut dyn FnMut(Progress) -> Instant,
 }
 
+/// When a container is read, and for one of a slow format what is known of it,
+/// so that another thread can open it at its path ([`ahead`]).
+type PutOff = (Late, Option<Box<Pending>>);
+
 enum Step {
     Done(Raw),
     /// A container to read late, and no content to scan before it.
-    Wait(Job, Late),
+    Wait(Job, PutOff),
     Scan(Box<Pending>),
 }
 
@@ -1060,6 +1075,118 @@ fn rules_saved(result: Result<(), String>) {
 
 const NO_CACHE_DIR: &str = "riskgrep: cache disabled: no absolute cache directory";
 
+/// Scans texts as stored. Holds nothing that only one thread may use, unlike
+/// [`RiskGrep`] with its caches.
+#[derive(Clone, Copy)]
+struct Texts<'c, 'e> {
+    cfg: &'c Config,
+    engine: &'e Engine,
+}
+
+impl<'e> Texts<'_, 'e> {
+    /// Scan a target's content, or each member of a walked container, as
+    /// stored. Members are scanned in the time left before the container's
+    /// deadline. `until` is the end of the time that the target shares with
+    /// others, if it does: no more matches are checked after it.
+    fn start(
+        &self,
+        scanner: &mut yara_x::Scanner<'e>,
+        p: Pending,
+        until: Option<Instant>,
+    ) -> Started {
+        let budget = self.cfg.limits.time_budget.min(BUDGET_MAX);
+        let spent = p.container.as_ref().map_or(Duration::ZERO, |w| w.spent);
+        let own = clock::now() + budget.saturating_sub(spent);
+        let limit = first_of(own, until);
+        let is_text = match (&p.container, &p.behind) {
+            (Some(_), _) => false,
+            (None, behind) => behind.as_ref().is_none_or(|b| b.after_content),
+        };
+        let mut s = Started {
+            own: is_text.then(|| {
+                let (name, path) = (&p.target, &p.path_ext);
+                Own::Text(match &p.seen {
+                    Some(scan) => Text::Stored {
+                        text: text_view::Stored::seen(scan.clone()),
+                        viewed: None,
+                    },
+                    None => self.stored(scanner, name, path, &p.content, p.text, limit),
+                })
+            }),
+            p,
+            members: Vec::new(),
+            kept: 0,
+            left: Duration::ZERO,
+            views_left: budget,
+        };
+        if s.p.container.is_some() {
+            announce(Stage::Scan, &s.p.target);
+            self.scan_members(scanner, &mut s, own, limit);
+            s.kept = s.members.len();
+            if let Some(w) = &mut s.p.container {
+                w.extracted.tell_formats(&self.cfg.limits, own);
+            }
+        }
+        s.settle_own();
+        s.left = own.saturating_duration_since(clock::now());
+        s
+    }
+
+    /// Scan one text as stored. `name` is the one to announce it by, and
+    /// `limit` the end of the time for its matches, with what sets it. A panic
+    /// costs this text alone.
+    fn stored(
+        &self,
+        scanner: &mut yara_x::Scanner<'e>,
+        name: &str,
+        path: &str,
+        content: &Content,
+        is_text: bool,
+        limit: (Instant, &str),
+    ) -> Text {
+        let scan = contained(|| {
+            announce(Stage::Scan, name);
+            let is_text = is_text || content.decoded.is_some();
+            text_view::Stored::of(self.engine, scanner, path, &content.bytes, is_text, limit)
+        });
+        let failed = |why: &str| Text::Failed(Cause::Scan(why.into()));
+        match scan {
+            Some(Ok(text)) => Text::Stored { text, viewed: None },
+            Some(Err(ScanError::Timeout)) => failed("timeout"),
+            Some(Err(ScanError::Yara(_))) => failed("scan error"),
+            None => {
+                *scanner = new_scanner(self.engine, self.cfg);
+                failed(PANICKED)
+            }
+        }
+    }
+
+    /// Scan the members of a started target that are not scanned yet, as
+    /// stored, until `deadline`.
+    fn scan_members(
+        &self,
+        scanner: &mut yara_x::Scanner<'e>,
+        s: &mut Started,
+        deadline: Instant,
+        limit: (Instant, &str),
+    ) {
+        let Some(w) = &s.p.container else {
+            return;
+        };
+        for m in &w.extracted.members[s.members.len()..] {
+            let left = deadline.saturating_duration_since(clock::now());
+            s.members.push(if left.is_zero() {
+                Text::Failed(Cause::Limit("limits.time_budget_ms".into()))
+            } else {
+                scanner.set_timeout(left);
+                let path = member_path(&s.p, m);
+                self.stored(scanner, &m.path, &path, &m.content, m.text, limit)
+            });
+        }
+        scanner.set_timeout(self.cfg.limits.time_budget);
+    }
+}
+
 impl RiskGrep {
     /// Opens the evidence cache and resolves the enabled rulesets; the rules
     /// bundle is loaded on the first cache miss. `repo_root` anchors the
@@ -1250,9 +1377,9 @@ impl RiskGrep {
             now + u.saturating_duration_since(now) / 2
         });
         let mut waiting: Vec<(usize, Waiting)> = Vec::new();
-        let wait = |job: Job, kind: Late, at: usize, waiting: &mut Vec<(usize, Waiting)>| {
+        let wait = |job: Job, (kind, known): PutOff, waiting: &mut Vec<_>, at: usize| {
             let raw = Raw::status(job.target().to_string(), unscanned("timeout"));
-            waiting.push((at, Waiting::Job(job, kind)));
+            waiting.push((at, Waiting::Job(job, kind, known)));
             raw
         };
         let jobs = self.expand(paths);
@@ -1262,7 +1389,7 @@ impl RiskGrep {
         for job in jobs.by_ref() {
             match self.prepare(job, shared) {
                 Step::Done(r) => raws.push(r),
-                Step::Wait(job, kind) => raws.push(wait(job, kind, raws.len(), &mut waiting)),
+                Step::Wait(job, why) => raws.push(wait(job, why, &mut waiting, raws.len())),
                 Step::Scan(p) => {
                     first = Some(*p);
                     break;
@@ -1357,7 +1484,7 @@ impl RiskGrep {
                 }
                 let raw = match self.prepare(job, shared) {
                     Step::Done(r) => r,
-                    Step::Wait(job, kind) => wait(job, kind, at, &mut waiting),
+                    Step::Wait(job, why) => wait(job, why, &mut waiting, at),
                     Step::Scan(p) => finish(*p, at, &mut waiting),
                 };
                 if let (Some(call), true) = (&mut call, begun) {
@@ -1416,46 +1543,23 @@ impl RiskGrep {
         self.load_engine();
         self.ensure_meta();
         let engine = self.engine();
-        let mut scanner = engine.map(|e| new_scanner(e, &self.cfg));
+        let mut rest = Rest {
+            g: self,
+            engine: engine.map(|e| (e, new_scanner(e, &self.cfg))),
+            targets,
+            tell,
+        };
         for work in REST {
+            let slow = work == Work::Read(Late::Slow) && engine.is_some();
+            if let Some(docs) = slow.then(|| Documents::of(&mut waiting)).flatten() {
+                rest.documents(&mut waiting, docs, until);
+                continue;
+            }
             for (at, w) in &mut waiting {
                 if clock::now() >= until {
                     return;
                 }
-                let begun = match std::mem::replace(w, Waiting::No) {
-                    Waiting::Job(job, kind) if work == Work::Read(kind) => {
-                        match (self.prepare(job, false), engine.zip(scanner.as_mut())) {
-                            (Step::Done(raw), _) => Err(raw),
-                            (Step::Wait(..), _) => continue,
-                            (Step::Scan(p), None) => Err(self.finish(None, *p)),
-                            (Step::Scan(p), Some((engine, scanner))) => self
-                                .begin(engine, scanner, *p, Some(until))
-                                .map(|(started, _)| Box::new(started)),
-                        }
-                    }
-                    Waiting::Started(started) if started.has(work) => Ok(started),
-                    other => {
-                        *w = other;
-                        continue;
-                    }
-                };
-                let report = |raw| self.finalize_one(raw);
-                let target = match (begun, engine.zip(scanner.as_mut())) {
-                    (Ok(mut s), Some((engine, scanner))) => {
-                        let t = self.go_on(engine, scanner, &mut s, work, Some(until), report);
-                        if s.waits() {
-                            *w = Waiting::Started(s);
-                        }
-                        t
-                    }
-                    (Ok(_), None) => continue,
-                    (Err(raw), _) => contained(|| report(raw)),
-                };
-                match target {
-                    Some(target) => targets[*at] = target,
-                    None => note_panic(&mut targets[*at].status),
-                }
-                tell(Progress::Viewed(*at, Box::new(targets[*at].clone())));
+                rest.step(*at, w, work, until);
             }
         }
     }
@@ -1848,27 +1952,27 @@ impl RiskGrep {
         };
         match contained(|| self.prepare_file(&target, &input, explicit, shared)) {
             Some(Ok(Ok(step))) => step,
-            Some(Ok(Err(kind))) => {
+            Some(Ok(Err(why))) => {
                 let job = Job::File {
                     target,
                     input,
                     explicit,
                 };
-                Step::Wait(job, kind)
+                Step::Wait(job, why)
             }
             Some(Err(e)) => Step::Done(Raw::status(target, unreadable(&e))),
             None => Step::Done(panicked(target)),
         }
     }
 
-    /// The error within is when to do it instead.
+    /// The error within is for a container to read late.
     fn prepare_file(
         &self,
         target: &str,
         input: &Path,
         explicit: bool,
         shared: bool,
-    ) -> io::Result<Result<Step, Late>> {
+    ) -> io::Result<Result<Step, PutOff>> {
         let done = |s: TargetStatus| Ok(Ok(Step::Done(Raw::status(target.to_string(), s))));
         let mut md = fs::symlink_metadata(input)?;
         if md.file_type().is_symlink() {
@@ -1934,7 +2038,30 @@ impl RiskGrep {
         let own = first.is_scanned_itself();
         let put_off = ext.filter(|x| x.slow() || first.may_end_as_zip()).map(late);
         if let (Some(kind), false, true) = (put_off, own, shared) {
-            return Ok(Err(kind));
+            let slow = ext.filter(|x| x.slow() && beside.is_empty());
+            let known = slow.map(|ext| {
+                Box::new(Pending {
+                    target: target.to_string(),
+                    rel,
+                    path_ext,
+                    ekey,
+                    content: Content::default(),
+                    text,
+                    hash: None,
+                    stat: Some((key, now)),
+                    seen: None,
+                    real: None,
+                    container: None,
+                    behind: Some(Box::new(Behind {
+                        ext,
+                        name,
+                        after_content: false,
+                        bytes: Bytes::At(real),
+                        size,
+                    })),
+                })
+            });
+            return Ok(Err((kind, known)));
         }
         if let Some(ext) = ext {
             let start = Instant::now();
@@ -2115,7 +2242,7 @@ impl RiskGrep {
         raw
     }
 
-    /// [`RiskGrep::start`], with the result so far, or the result of a target
+    /// [`Texts::start`], with the result so far, or the result of a target
     /// whose start panicked. A panic can leave the scanner with the timeout or
     /// the matches of the text that caused it, so here and wherever else one
     /// is contained the next text gets a new one.
@@ -2128,7 +2255,7 @@ impl RiskGrep {
     ) -> Result<(Started, Raw), Raw> {
         let target = p.target.clone();
         let begun = contained(|| {
-            let started = self.start(engine, scanner, p, until);
+            let started = self.texts(engine).start(scanner, p, until);
             let raw = self.settle(&started);
             (started, raw)
         });
@@ -2138,110 +2265,15 @@ impl RiskGrep {
         })
     }
 
-    /// Scan a target's content, or each member of a walked container, as
-    /// stored. Members are scanned in the time left before the container's
-    /// deadline. `until` is the end of the time that the target shares with
-    /// others, if it does: no more matches are checked after it.
-    fn start<'e>(
-        &self,
-        engine: &'e Engine,
-        scanner: &mut yara_x::Scanner<'e>,
-        p: Pending,
-        until: Option<Instant>,
-    ) -> Started {
-        let budget = self.cfg.limits.time_budget.min(BUDGET_MAX);
-        let spent = p.container.as_ref().map_or(Duration::ZERO, |w| w.spent);
-        let own = clock::now() + budget.saturating_sub(spent);
-        let limit = first_of(own, until);
-        let is_text = match (&p.container, &p.behind) {
-            (Some(_), _) => false,
-            (None, behind) => behind.as_ref().is_none_or(|b| b.after_content),
-        };
-        let mut s = Started {
-            own: is_text.then(|| {
-                let (name, path) = (&p.target, &p.path_ext);
-                Own::Text(match &p.seen {
-                    Some(scan) => Text::Stored {
-                        text: text_view::Stored::seen(scan.clone()),
-                        viewed: None,
-                    },
-                    None => self.stored(engine, scanner, name, path, &p.content, p.text, limit),
-                })
-            }),
-            p,
-            members: Vec::new(),
-            kept: 0,
-            left: Duration::ZERO,
-            views_left: budget,
-        };
-        if s.p.container.is_some() {
-            announce(Stage::Scan, &s.p.target);
-            self.scan_members(engine, scanner, &mut s, own, limit);
-            s.kept = s.members.len();
-            if let Some(w) = &mut s.p.container {
-                w.extracted.tell_formats(&self.cfg.limits, own);
-            }
-        }
-        s.settle_own();
-        s.left = own.saturating_duration_since(clock::now());
-        s
+    /// Whether the result of an earlier scan of these bytes is cached.
+    fn has_cached(&self, p: &Pending) -> bool {
+        let found = self.cache.as_ref().zip(p.hash);
+        found.is_some_and(|(c, hash)| c.entry(hash, &p.ekey).is_some())
     }
 
-    /// Scan one text as stored. `name` is the one to announce it by, and
-    /// `limit` the end of the time for its matches, with what sets it. A panic
-    /// costs this text alone.
-    #[allow(clippy::too_many_arguments)]
-    fn stored<'e>(
-        &self,
-        engine: &'e Engine,
-        scanner: &mut yara_x::Scanner<'e>,
-        name: &str,
-        path: &str,
-        content: &Content,
-        is_text: bool,
-        limit: (Instant, &str),
-    ) -> Text {
-        let scan = contained(|| {
-            announce(Stage::Scan, name);
-            let is_text = is_text || content.decoded.is_some();
-            text_view::Stored::of(engine, scanner, path, &content.bytes, is_text, limit)
-        });
-        let failed = |why: &str| Text::Failed(Cause::Scan(why.into()));
-        match scan {
-            Some(Ok(text)) => Text::Stored { text, viewed: None },
-            Some(Err(ScanError::Timeout)) => failed("timeout"),
-            Some(Err(ScanError::Yara(_))) => failed("scan error"),
-            None => {
-                *scanner = new_scanner(engine, &self.cfg);
-                failed(PANICKED)
-            }
-        }
-    }
-
-    /// Scan the members of a started target that are not scanned yet, as
-    /// stored, until `deadline`.
-    fn scan_members<'e>(
-        &self,
-        engine: &'e Engine,
-        scanner: &mut yara_x::Scanner<'e>,
-        s: &mut Started,
-        deadline: Instant,
-        limit: (Instant, &str),
-    ) {
-        let Some(w) = &s.p.container else {
-            return;
-        };
-        for m in &w.extracted.members[s.members.len()..] {
-            let left = deadline.saturating_duration_since(clock::now());
-            s.members.push(if left.is_zero() {
-                Text::Failed(Cause::Limit("limits.time_budget_ms".into()))
-            } else {
-                scanner.set_timeout(left);
-                let path = member_path(&s.p, m);
-                self.stored(engine, scanner, &m.path, &path, &m.content, m.text, limit)
-            });
-        }
-        scanner.set_timeout(self.cfg.limits.time_budget);
+    fn texts<'e>(&self, engine: &'e Engine) -> Texts<'_, 'e> {
+        let cfg = &self.cfg;
+        Texts { cfg, engine }
     }
 
     /// Do `work` for a started target and give what `then` makes of the result
@@ -2334,11 +2366,11 @@ impl RiskGrep {
                         spent: Duration::ZERO,
                     }));
                     s.p.behind = None;
-                    self.scan_members(engine, scanner, s, deadline, limit);
+                    self.texts(engine).scan_members(scanner, s, deadline, limit);
                 }
                 while let Some(w) = (s.p.container.as_mut()).filter(|w| w.extracted.has(kind)) {
                     w.extracted.resume(limits, deadline, kind);
-                    self.scan_members(engine, scanner, s, deadline, limit);
+                    self.texts(engine).scan_members(scanner, s, deadline, limit);
                 }
                 if let Some(w) = &mut s.p.container {
                     w.extracted.tell_formats(limits, deadline);
